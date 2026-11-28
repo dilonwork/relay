@@ -387,7 +387,15 @@ admin 7, API keys 8, monitor 18, workflows 32, quick-create builder 12, document
   d9f355b4): a ticket whose dependencies are unmet or whose files
   overlap with an in-progress ticket still appears in the queue, but
   cannot be claimed until its dependencies have reached a terminal state and no
-  in-progress ticket overlaps its files. The frontend has a Claimable tab
+  in-progress ticket overlaps its files. Claiming a blocked ticket is
+  refused with a structured reason: 403 `dependency_unmet` when a
+  dependency has not reached a terminal state of its own workflow
+  (`delivered` in the built-in flow, `reported`/`false_positive` in Red
+  Team Operations; `cancelled` is terminal everywhere; a missing
+  dependency is unmet), and 403 `file_conflict` when the ticket's files
+  overlap an in-progress ticket (`in_dev`, `in_review` or `in_test`).
+  Both responses are human-readable and carry a `blocking` array naming
+  the blocking tickets and files. The frontend has a Claimable tab
   for this queue. The tab is not redundant with the status tabs: a status
   tab lists every ticket in that state, while Claimable lists only the
   tickets the caller can claim by role (merged across roles for
@@ -488,7 +496,13 @@ admin 7, API keys 8, monitor 18, workflows 32, quick-create builder 12, document
   scoped to the caller's own project and a role it holds, and with no
   key data of any kind: not the full key, not a masked prefix, not a
   hash; another project or another role is 403). The admin endpoint
-  is unchanged. See the design doc, ch. 18.
+  is unchanged. One standing rule to note is `leader-decomposition-plan`
+  (ch. 40): when the Leader decomposes a requirement into sub-tasks it
+  must set `depends_on` and `files` on each sub-task — sub-tasks whose
+  file lists do not overlap may run in parallel, overlapping ones must
+  be sequential (the later one `depends_on` the earlier one). There is
+  no new status: a blocked ticket stays in `pending_dev` and is simply
+  unclaimable. See the design doc, ch. 18.
 
 ## Admin
 
@@ -803,7 +817,10 @@ each sub-page owns its own form state and handlers.
   just Claimable — the server attaches `next_transition` to every row
   the list endpoint returns, so a ticket in any state shows the
   transition its viewer can take next, or — when none (a terminal ticket,
-  or another role's state).
+  or another role's state). When a ticket is blocked (ch. 40), the
+  Next-step column shows the blocked reason in place of the next step,
+  and the ticket detail hides the Claim button and shows an amber notice
+  with the reason — only when the caller holds the claiming role.
 - **Find quickly:** a toolbar above the tabs holds a title search
   (client-side substring), a density toggle (Comfortable / Compact) and
   the project collapsed to a one-line chip (`Relay · 36 tickets ✕`, ✕ to
@@ -895,7 +912,8 @@ log records the role actually exercised.
 | `POST` | `/api/auth/logout` | Log out (revokes the session) |
 | `GET` | `/api/auth/me` | Current account and roles |
 | `GET` | `/api/meta/transitions` | Legal transition table (source of truth for the UI); `?workflow_id=` returns that workflow's table instead of the built-in one |
-| `POST` | `/api/tickets` | Create a ticket (PM role required; optional `project_id` and `workflow_id`, defaulting to the built-in flow) |
+| `POST` | `/api/tickets` | Create a ticket (PM role required; optional `project_id` and `workflow_id`, defaulting to the built-in flow; optional `depends_on` (UUID[] — ticket ids this ticket depends on) and `files` (TEXT[] — repo-relative paths this ticket will touch); entries are trimmed and de-duplicated, a non-UUID dependency or an empty file string is 400; both default to empty, so existing tickets carry no constraint) |
+| `PATCH` | `/api/tickets/:id/plan` | Set or adjust a ticket's plan after creation (leader only; the ticket must exist and not be terminal — a delivered ticket's plan is history; a field left out keeps its current value, null clears it; no transition row is written, since this is not a state change) |
 | `GET` | `/api/tickets?status=<state>&project_id=<id\|none>` | List tickets, optionally filtered by state and project; an assigned caller only sees their project's tickets |
 | `GET` | `/api/tickets/:id` | One ticket with its full transition history; reading another project's ticket is rejected 403 `out_of_scope` for an assigned caller |
 | `GET` | `/api/tickets/:id/transitions` | Transition history of one ticket; same scope check as the detail |
