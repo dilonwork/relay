@@ -60,6 +60,7 @@ Tickets carry project development work through a pipeline: the PM creates a requ
 38. Task Sub-Dimension: Tasks under Tickets, Progress, and the Closure Guard
 39. New Ticket Redesign: Guided Fields, a Preview, and a Confirmation
 40. Ticket Sequencing and File-Overlap Prevention: depends_on and files
+41. Backend Restart after a Crash: Crash Propagation to systemd
 - Appendix A State Code Reference
 - Appendix B Ticket Lifecycle Example
 
@@ -1860,3 +1861,27 @@ Out of scope, deliberately: there is no `blocked` or `locked` state. A blocked t
 - `server/migrations.test.js` (1 item): migration 026 adds both columns idempotently with empty defaults.
 - Full suite 619 tests pass (618 baseline + 1 new); `vite build` (tsc + vite) passes.
 - Not verified: live browser click-through of the blocked notice on the detail page and the blocked reason in the list (no browser here; the Tester verifies live — a blocked ticket in the queue, its detail page, and the claim attempt from the UI, in both themes).
+
+## 41. Backend Restart after a Crash: Crash Propagation to systemd
+
+On 2026-11-27 at 14:22 (America/Phoenix) the Relay backend node process died. nodemon reported the crash and waited for a file change instead of restarting, so the backend stayed down: `/api/health` and all ticket status queries returned HTTP 500 for about 36 minutes (14:22-14:58) while the Vite frontend kept returning 200. The Tester manually restarted `relay.service` on Dylan's instruction; health returned 200 on both :80 and :3000. The exact crash error never reached the journal — the only line at the crash time was nodemon's `[nodemon] app crashed - waiting for file changes before starting...`, with no error or stack trace — so the crash cause is unknown. OOM was ruled out and the database was normal. Finding the root cause is a separate ticket; this chapter is only about recovering automatically.
+
+The systemd unit already had the restart policy. `relay.service` (on dylannet-2, `/etc/systemd/system/relay.service`) already carried `Restart=always` and `RestartSec=5` before this ticket. The policy was not the gap: the supervised process is `npm run dev` (concurrently running vite and nodemon), and when the backend crashed, nodemon stayed alive waiting for a file change, concurrently kept running vite, and npm never exited — so systemd saw a running service and had nothing to restart. Adding another Restart policy would not have changed anything.
+
+The fix is to make the crash propagate out of the process tree. The dev script is now `concurrently --kill-others-on-fail "vite" "nodemon --exitcrash server/index.js"`:
+
+- `nodemon --exitcrash`: nodemon exits (with the app's exit code) when the backend crashes, instead of waiting for a file change.
+- `concurrently --kill-others-on-fail`: when nodemon exits with a non-zero code, concurrently kills the vite process and exits with a non-zero code, so the npm process ends.
+- systemd `Restart=always` then restarts the service (5s delay) and the backend listens again; `/api/health` returns 200.
+
+Verification (crash-chain repro, no live database needed): a dummy app that throws after one second, run under the new flags, exits code 1 in about 2 seconds with concurrently killing the other process; under the old flags the same crash prints `app crashed - waiting for file changes before starting...` and hangs until killed — the exact 2026-11-27 behaviour. The flags are nailed in place by a repo-guard test (`server/repoGuard.test.js`: the dev script must contain `--exitcrash` and `--kill-others-on-fail`).
+
+The crash output, nodemon's crash line, and systemd's `Main process exited` + `Started Relay` lines all land in `journalctl -u relay.service`, so the next crash is observable there. One honest limit: the 2026-11-27 crash printed no error or stack at all — a silent exit still produces the systemd exit and restart record, but there is no guarantee a stack trace appears for every crash type; the restart itself is what is now guaranteed, not the diagnosis.
+
+Scope notes: the frontend and the database were not touched. `Startup.sh` / `Startup.bat` start the same `npm run dev`, so they inherit the flags. A persistent startup failure (for example a bad deploy that crashes on every start) still stops after systemd's default start limit (5 restarts in 10 seconds) until someone restarts the service by hand — that is the correct behaviour for a failure that will not heal itself, not a silent hang.
+
+### Tests
+
+- `server/repoGuard.test.js` (1 item, ticket df187520): the dev script contains `--exitcrash` and `--kill-others-on-fail`.
+- Full suite 620 tests pass (619 baseline + 1 new); `vite build` (tsc + vite) passes.
+- Not verified: the live kill test — killing the backend on dylannet-2 and watching it come back, twice in a row. The fix reaches live through the normal deploy (develop → main → the 3-hour auto-update); the Tester verifies the kill test live after deployment. The live `package.json` was not touched by hand — the live directory is deployer-only.

@@ -63,6 +63,18 @@ async function main() {
     assert.ok(scanned.length > 50, `only ${scanned.length} files scanned`);
   });
 
+  // Ticket df187520: the dev script must propagate a backend crash to
+  // systemd, or the service never restarts (see ch. 41). nodemon must
+  // exit on crash (--exitcrash) and concurrently must kill vite and
+  // exit when nodemon fails (--kill-others-on-fail); without either
+  // flag the npm process stays alive and Restart=always never fires.
+  await ok('repo guard: dev script propagates a backend crash', () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
+    const dev = (pkg.scripts && pkg.scripts.dev) || '';
+    assert.ok(dev.includes('--exitcrash'), `dev script lacks --exitcrash: ${dev}`);
+    assert.ok(dev.includes('--kill-others-on-fail'), `dev script lacks --kill-others-on-fail: ${dev}`);
+  });
+
   console.log(`\n${passed} repo guard tests passed.`);
 }
 

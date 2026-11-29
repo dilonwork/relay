@@ -206,6 +206,15 @@ account or password anywhere in the code.
   (or `nodemon` in development via `npm run dev`). The backend reads
   `DB_HOST`, `DB_ACCOUNT`, `DB_PASSWORD` and `DB_NAME` from `.env`
   (`.env` is git-ignored and never committed).
+- **Automatic restart after a backend crash:** the live service runs
+  `npm run dev` under systemd (`relay.service`, `Restart=always`,
+  `RestartSec=5`). If the backend crashes, nodemon exits instead of
+  waiting for a file change (`--exitcrash`) and concurrently kills the
+  Vite process and exits (`--kill-others-on-fail`), so the `npm` process
+  ends and systemd restarts the service within seconds; `/api/health`
+  returns 200 again. The crash output, nodemon's crash line and
+  systemd's exit/restart lines all land in the journal
+  (`journalctl -u relay.service`). See the design doc, ch. 41.
 - **Timezone:** the server defaults to `America/Phoenix` (`TZ` in `.env`).
 - **Public access:** the public Vite dev server sits behind an nginx path
   allowlist — only public files are served, everything else is denied
@@ -310,8 +319,8 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-619 tests in total: state machine 21, tickets 70, tasks 12, projects 16, onboarding 12, agent-readable operating rules 10, public base URL 5, auth 28,
-admin 7, API keys 8, monitor 18, workflows 32, quick-create builder 12, documents 36, document tickets 16, document render 18, gantt helpers 27, admin nav 5, view hash 8, migrations 43, role lists 5, title bar 9, dashboard redesign 17, ticket detail redesign 20, projects redesign 15, admin API keys redesign 12, workflows redesign 15, workflow editor mobile redesign 17, documents redesign 23, tickets list redesign 18, workflow duplicate 12, repo guard 3, nginx allowlist 4, admin users 3, theme tints 12, admin overview redesign 8, new ticket redesign 11, admin users redesign 11.
+620 tests in total: state machine 21, tickets 70, tasks 12, projects 16, onboarding 12, agent-readable operating rules 10, public base URL 5, auth 28,
+admin 7, API keys 8, monitor 18, workflows 32, quick-create builder 12, documents 36, document tickets 16, document render 18, gantt helpers 27, admin nav 5, view hash 8, migrations 43, role lists 5, title bar 9, dashboard redesign 17, ticket detail redesign 20, projects redesign 15, admin API keys redesign 12, workflows redesign 15, workflow editor mobile redesign 17, documents redesign 23, tickets list redesign 18, workflow duplicate 12, repo guard 4, nginx allowlist 4, admin users 3, theme tints 12, admin overview redesign 8, new ticket redesign 11, admin users redesign 11.
 
 ## Accounts & authentication
 
