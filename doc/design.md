@@ -301,7 +301,7 @@ projects
   id            UUID / primary key
   name          Project name, unique
   description   Project description
-  type          internal | external (Ch. 18; default internal; external creation auto-creates one role agent per flow role)
+  type          internal | external (Ch. 18; default internal; external creation auto-creates one role agent per flow role; an admin may change the type afterwards, PATCH /api/projects/:id, ticket e21dda61)
   workflow_id   The project's chosen workflow (Ch. 19); NULL means no workflow chosen
   created_by    Creating account ID
   created_at / updated_at
@@ -968,6 +968,10 @@ The package has four parts (`server/onboarding.js`, `getOnboardingPackage`):
 4. **Chat-room recommendation.** The same `"<Project> <Role>"` display label, with the steps to join it. Display only — no chat system exists.
 
 The endpoint answers 400 `not_external` for an internal project, 400 `unknown_project` / `unknown_role` for a missing project or role, and 404 `agent_not_found` when the project has no agent holding that role. The onboarding document generation is also reused at external creation time: each created agent's package document is built inside the creation transaction, from the same live definitions.
+
+### Changing a project's type (ticket e21dda61)
+
+An admin may change a project's type after creation, from the Admin Projects panel (each card carries a change control with a confirmation step, admin-only — PMs see the type badges but no control) or via `PATCH /api/projects/:id` (admin-only; the service enforces it). Flipping to external provisions the role agents the project is still missing — same roles (the project's chosen workflow, or the built-in flow when none), same username scheme, same one-time keys + onboarding package — in one transaction with the type UPDATE, so a failed provisioning rolls the type change back too. The provisioning is idempotent: a role that already has an agent in the project gets no duplicate and no re-issued key. Flipping to internal keeps the agents and their keys; the type flip itself stops external onboarding, because both builders answer 400 `not_external` for an internal project — no agent is deactivated (deactivation would break its key and strand its in-progress tickets; removing an agent stays a separate, deliberate action through the Admin remove-user flow). Flipping to the same type is a no-op returning the unchanged project with an empty agents list. A flip to external reuses the one-time keys box from creation, with its own heading ("Project switched to External").
 
 ### Agent-readable operating rules and own onboarding (ticket 9a6ad11b)
 

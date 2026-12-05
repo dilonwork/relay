@@ -4,6 +4,7 @@
 // { query, withTransaction } interface as server/database.js.
 const assert = require('node:assert/strict');
 const projects = require('./projects.js');
+const onboarding = require('./onboarding.js');
 const sm = require('./stateMachine.js');
 const workflows = require('./workflows.js');
 const examples = require('./workflowExamples.js');
@@ -166,6 +167,17 @@ class FakeDb {
       if (!t) return { rows: [] };
       t.project_id = params[0];
       return { rows: [{ ...t }] };
+    }
+    if (sql.startsWith('UPDATE projects SET type')) {
+      const p = this.projects.find((x) => x.id === params[1]);
+      if (!p) return { rows: [] };
+      p.type = params[0];
+      p.updated_at = new Date().toISOString();
+      return { rows: [{ ...p }] };
+    }
+    if (sql.startsWith('SELECT * FROM users WHERE project_id')) {
+      const rows = this.users.filter((u) => u.project_id === params[0] && u.kind === params[1]);
+      return { rows: rows.map((u) => ({ ...u, roles: [...u.roles] })) };
     }
     throw new Error(`FakeDb: unhandled query: ${sql}`);
   }
@@ -529,6 +541,241 @@ async function main() {
     assert.equal(unknownTicket.error, 'ticket_not_found');
     // The ticket was never moved by the failed attempts.
     assert.equal(db.tickets[0].project_id, null);
+  });
+
+  await ok('admin flips an internal project to external, creating the role agents with keys and onboarding', async () => {
+    const db = new FakeDb();
+    const created = await projects.createProject(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], name: 'Acme Support', description: 'External client project.', type: 'internal',
+    });
+    assert.equal(created.ok, true);
+    assert.deepEqual(created.agents, []);
+    const flipped = await projects.updateProjectType(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: created.project.id, type: 'external',
+      origin: 'http://129.146.97.44:3000',
+    });
+    assert.equal(flipped.ok, true, JSON.stringify(flipped));
+    assert.equal(flipped.status, 200);
+    assert.equal(flipped.project.id, created.project.id);
+    assert.equal(flipped.project.type, 'external');
+    // Same agents as creating external: six, one per built-in flow
+    // role, each with its own key and onboarding package.
+    assert.deepEqual(
+      flipped.agents.map((a) => a.user.roles[0]),
+      ['leader', 'pm', 'engineer', 'reviewer', 'tester', 'deployer']
+    );
+    assert.deepEqual(
+      flipped.agents.map((a) => a.user.username),
+      [
+        'acme-support-leader', 'acme-support-pm', 'acme-support-engineer',
+        'acme-support-reviewer', 'acme-support-tester', 'acme-support-deployer',
+      ]
+    );
+    for (const a of flipped.agents) {
+      assert.ok(a.key.startsWith('rl_'), 'key has the rl_ prefix');
+      assert.ok(a.onboarding.markdown.includes('Acme Support'), 'doc names the project');
+      assert.ok(!a.onboarding.markdown.includes(a.key), 'doc never contains the token');
+    }
+    assert.equal(db.users.length, 6);
+    assert.equal(db.apiKeys.length, 6);
+    const list = await projects.listProjects(db);
+    assert.equal(list[0].type, 'external');
+    assert.equal(list[0].agent_count, 6);
+  });
+
+  await ok('admin flips an external project to internal: agents and keys stay, onboarding stops, tickets undisturbed', async () => {
+    const db = new FakeDb();
+    const created = await projects.createProject(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], name: 'Acme Support', description: '', type: 'external',
+      origin: 'http://129.146.97.44:3000',
+    });
+    assert.equal(created.ok, true);
+    const engineer = created.agents.find((a) => a.user.roles[0] === 'engineer');
+    // An in-progress ticket assigned to a role agent.
+    db.tickets.push({ id: 't-1', project_id: created.project.id, assignee_id: engineer.user.id });
+    const keyHashesBefore = db.apiKeys.map((k) => k.key_hash);
+    const flipped = await projects.updateProjectType(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: created.project.id, type: 'internal',
+    });
+    assert.equal(flipped.ok, true, JSON.stringify(flipped));
+    assert.equal(flipped.status, 200);
+    assert.equal(flipped.project.type, 'internal');
+    assert.deepEqual(flipped.agents, []);
+    // D1: the agents and their keys are intact — nothing is lost.
+    assert.equal(db.users.length, 6);
+    assert.equal(db.apiKeys.length, 6);
+    assert.deepEqual(db.apiKeys.map((k) => k.key_hash), keyHashesBefore);
+    assert.equal(db.tickets[0].assignee_id, engineer.user.id, 'the ticket keeps its assignee');
+    // The type flip itself stops external onboarding: both builders
+    // answer not_external for an internal project.
+    const doc = await onboarding.buildOnboardingDocument(db, { projectId: created.project.id, role: 'engineer' });
+    assert.equal(doc.ok, false);
+    assert.equal(doc.error, 'not_external');
+    const bundle = await onboarding.buildProjectPromptBundle(db, { projectId: created.project.id, origin: 'http://129.146.97.44:3000' });
+    assert.equal(bundle.ok, false);
+    assert.equal(bundle.error, 'not_external');
+  });
+
+  await ok('re-flipping external -> internal -> external creates no duplicates and re-issues no keys', async () => {
+    const db = new FakeDb();
+    const created = await projects.createProject(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], name: 'Acme Support', description: '', type: 'external',
+      origin: 'http://129.146.97.44:3000',
+    });
+    assert.equal(created.ok, true);
+    const keysBefore = created.agents.map((a) => a.key);
+    const keyHashesBefore = db.apiKeys.map((k) => k.key_hash);
+    const toInternal = await projects.updateProjectType(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: created.project.id, type: 'internal',
+    });
+    assert.equal(toInternal.ok, true);
+    const back = await projects.updateProjectType(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: created.project.id, type: 'external',
+      origin: 'http://129.146.97.44:3000',
+    });
+    assert.equal(back.ok, true, JSON.stringify(back));
+    assert.equal(back.project.type, 'external');
+    // Idempotent: every role already has an agent, so no new agent
+    // is created and no key is re-issued.
+    assert.deepEqual(back.agents, []);
+    assert.equal(db.users.length, 6, 'no duplicate agents');
+    assert.equal(db.apiKeys.length, 6, 'no re-issued keys');
+    assert.deepEqual(db.apiKeys.map((k) => k.key_hash), keyHashesBefore);
+    assert.deepEqual(keysBefore.length, 6);
+  });
+
+  await ok('flipping to external creates only the missing role agents', async () => {
+    const db = new FakeDb();
+    const created = await projects.createProject(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], name: 'Acme Support', description: '', type: 'internal',
+    });
+    assert.equal(created.ok, true);
+    // A manually created engineer agent already assigned to the
+    // project: the flip must not duplicate it.
+    const manual = db.seedUser('acme-support-engineer');
+    manual.project_id = created.project.id;
+    const flipped = await projects.updateProjectType(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: created.project.id, type: 'external',
+      origin: 'http://129.146.97.44:3000',
+    });
+    assert.equal(flipped.ok, true, JSON.stringify(flipped));
+    assert.deepEqual(
+      flipped.agents.map((a) => a.user.roles[0]),
+      ['leader', 'pm', 'reviewer', 'tester', 'deployer']
+    );
+    assert.equal(db.users.length, 6, 'one manual agent plus five new ones');
+    assert.equal(db.users.filter((u) => u.roles.includes('engineer')).length, 1, 'the engineer agent is not duplicated');
+    assert.equal(db.apiKeys.length, 5, 'only the five new agents get keys');
+  });
+
+  await ok('flipping to the same type is a no-op', async () => {
+    const db = new FakeDb();
+    const created = await projects.createProject(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], name: 'Relay', description: '', type: 'internal',
+    });
+    const same = await projects.updateProjectType(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: created.project.id, type: 'internal',
+    });
+    assert.equal(same.ok, true);
+    assert.equal(same.status, 200);
+    assert.equal(same.project.id, created.project.id);
+    assert.equal(same.project.type, 'internal');
+    assert.deepEqual(same.agents, []);
+    assert.equal(db.users.length, 0, 'no agents created by a no-op flip');
+    const external = await projects.createProject(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], name: 'Acme Support', description: '', type: 'external',
+      origin: 'http://129.146.97.44:3000',
+    });
+    const sameExternal = await projects.updateProjectType(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: external.project.id, type: 'external',
+      origin: 'http://129.146.97.44:3000',
+    });
+    assert.equal(sameExternal.ok, true);
+    assert.deepEqual(sameExternal.agents, []);
+    assert.equal(db.users.length, 6, 'no duplicate agents from a no-op flip');
+    assert.equal(db.apiKeys.length, 6);
+  });
+
+  await ok('only an admin may change a project type', async () => {
+    const db = new FakeDb();
+    const created = await projects.createProject(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], name: 'Relay', description: '', type: 'internal',
+    });
+    for (const role of ['pm', 'leader', 'engineer', 'reviewer', 'tester', 'deployer', 'guest']) {
+      const res = await projects.updateProjectType(db, {
+        actorId: 'u-1', actorRoles: [role], projectId: created.project.id, type: 'external',
+      });
+      assert.equal(res.ok, false);
+      assert.equal(res.status, 403);
+      assert.equal(res.error, 'wrong_role');
+    }
+    const after = await projects.getProject(db, created.project.id);
+    assert.equal(after.type, 'internal', 'failed flips leave the type alone');
+    assert.equal(db.users.length, 0);
+  });
+
+  await ok('unknown project is 404; invalid type is 400', async () => {
+    const db = new FakeDb();
+    const created = await projects.createProject(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], name: 'Relay', description: '', type: 'internal',
+    });
+    const unknown = await projects.updateProjectType(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: 'no-such-project', type: 'external',
+    });
+    assert.equal(unknown.ok, false);
+    assert.equal(unknown.status, 404);
+    assert.equal(unknown.error, 'project_not_found');
+    const badType = await projects.updateProjectType(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: created.project.id, type: 'global',
+    });
+    assert.equal(badType.ok, false);
+    assert.equal(badType.status, 400);
+    const missingType = await projects.updateProjectType(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: created.project.id, type: undefined,
+    });
+    assert.equal(missingType.ok, false);
+    assert.equal(missingType.status, 400);
+    const after = await projects.getProject(db, created.project.id);
+    assert.equal(after.type, 'internal');
+  });
+
+  await ok('flipping to external with a chosen workflow creates agents from that flow', async () => {
+    const db = new FakeDb();
+    const incident = db.seedWorkflow({ name: 'Incident flow', roles: examples.FLOW_INCIDENT.roles, states: examples.FLOW_INCIDENT.states, transitions: examples.FLOW_INCIDENT.transitions });
+    const created = await projects.createProject(db, {
+      actorId: 'pm-1', actorRoles: ['pm'], name: 'Acme Support', description: '', type: 'internal', workflowId: incident.id,
+    });
+    assert.equal(created.ok, true);
+    const flipped = await projects.updateProjectType(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: created.project.id, type: 'external',
+      origin: 'http://129.146.97.44:3000',
+    });
+    assert.equal(flipped.ok, true, JSON.stringify(flipped));
+    assert.deepEqual(flipped.agents.map((a) => a.user.roles[0]), ['pm', 'engineer']);
+    assert.deepEqual(flipped.agents.map((a) => a.user.username), ['acme-support-pm', 'acme-support-engineer']);
+  });
+
+  await ok('a failed external flip rolls back the type change too', async () => {
+    const db = new FakeDb();
+    const created = await projects.createProject(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], name: 'Acme Support', description: '', type: 'internal',
+    });
+    // Block every candidate for the engineer agent: the plain name
+    // plus -2 through -10. The flip updates the type first, so a
+    // rollback must undo that as well as the agents created first.
+    db.seedUser('acme-support-engineer');
+    for (let i = 2; i <= 10; i++) db.seedUser(`acme-support-engineer-${i}`);
+    const res = await projects.updateProjectType(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: created.project.id, type: 'external',
+      origin: 'http://129.146.97.44:3000',
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 409);
+    assert.equal(res.error, 'username_taken');
+    const after = await projects.getProject(db, created.project.id);
+    assert.equal(after.type, 'internal', 'the type flip must not survive a failed provisioning');
+    assert.equal(db.users.length, 10, 'no role agent may survive a failed flip');
+    assert.equal(db.apiKeys.length, 0);
   });
 
   console.log(`\n${passed} project service tests passed.`);

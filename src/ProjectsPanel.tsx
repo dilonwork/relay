@@ -25,12 +25,23 @@ interface ProjectsPanelProps {
   // shown exactly once. Null when no external project was just
   // created (or after the admin closes the box).
   createdAgents: RoleAgent[] | null;
+  // Heading for the one-time keys box: null means the creation
+  // heading; a type flip to external sets its own heading, since the
+  // project was switched, not created (ticket e21dda61).
+  createdAgentsHeading?: string | null;
+  // Only an admin may change a project's type (the API is
+  // admin-only); PMs see the type badges but no change control.
+  isAdmin: boolean;
   busy: boolean;
   onNewProjectNameChange: (value: string) => void;
   onNewProjectDescriptionChange: (value: string) => void;
   onNewProjectTypeChange: (value: string) => void;
   onNewProjectWorkflowIdChange: (value: string) => void;
   onCreateProject: (e: React.FormEvent) => void;
+  // Switch a project's type (admin-only): the panel asks for
+  // confirmation first, since the flip provisions role agents (to
+  // external) or stops external onboarding (to internal).
+  onChangeProjectType: (projectId: string, type: string) => void;
   onClearCreatedAgents: () => void;
   // Clicking a project filters the ticket list to it and switches to the
   // Tickets view, so the user sees that project's tickets (as before,
@@ -71,18 +82,25 @@ export default function ProjectsPanel(props: ProjectsPanelProps) {
     newProjectType,
     newProjectWorkflowId,
     createdAgents,
+    createdAgentsHeading,
+    isAdmin,
     busy,
     onNewProjectNameChange,
     onNewProjectDescriptionChange,
     onNewProjectTypeChange,
     onNewProjectWorkflowIdChange,
     onCreateProject,
+    onChangeProjectType,
     onClearCreatedAgents,
     onSelectProject,
   } = props;
   const [workflows, setWorkflows] = useState<Workflow[]>([]);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [query, setQuery] = useState('');
+  // The project whose type is being switched, and the target type:
+  // the card shows a confirmation inline first, so a flip is never
+  // a misclick (ticket e21dda61).
+  const [typeChange, setTypeChange] = useState<{ id: string; to: string } | null>(null);
 
   // The workflows list is loaded when the panel mounts: the project
   // cards show each project's chosen workflow, and the create form
@@ -137,7 +155,7 @@ export default function ProjectsPanel(props: ProjectsPanelProps) {
   if (createdAgents && createdAgents.length > 0) {
     return (
       <div className="projects-success">
-        <h3>External project created — role agent API keys, shown only once</h3>
+        <h3>{createdAgentsHeading || 'External project created — role agent API keys, shown only once'}</h3>
         <p className="muted">
           Copy each key now; they will never be shown again.
         </p>
@@ -314,43 +332,84 @@ export default function ProjectsPanel(props: ProjectsPanelProps) {
         <div className="projects-grid">
           {visible.map((p) => {
             const attn = attention[p.id] || { waiting: 0, stalled: 0 };
+            const targetType = p.type === 'external' ? 'internal' : 'external';
+            const confirming = typeChange && typeChange.id === p.id;
             return (
-              <button
-                key={p.id}
-                className={`project-card${projectFilter === p.id ? ' selected' : ''}`}
-                onClick={() => onSelectProject(p.id)}
-                title={`Open ${p.name}`}
-              >
-                <span className="project-card-head">
-                  <h3>{p.name}</h3>
-                  {p.type === 'external' ? (
-                    <span className="badge delivered">External</span>
-                  ) : (
-                    <span className="badge">Internal</span>
-                  )}
-                </span>
-                <span className="project-desc">
-                  {p.description || '—'} · {workflowName(p.workflow_id)}
-                </span>
-                <span className="project-counts">
-                  <span>
-                    <b>{p.ticket_count ?? 0}</b> tickets
+              <div className="project-card-wrap" key={p.id}>
+                <button
+                  className={`project-card${projectFilter === p.id ? ' selected' : ''}`}
+                  onClick={() => onSelectProject(p.id)}
+                  title={`Open ${p.name}`}
+                >
+                  <span className="project-card-head">
+                    <h3>{p.name}</h3>
+                    {p.type === 'external' ? (
+                      <span className="badge delivered">External</span>
+                    ) : (
+                      <span className="badge">Internal</span>
+                    )}
                   </span>
-                  <span>
-                    <b>{p.agent_count ?? 0}</b> agents
+                  <span className="project-desc">
+                    {p.description || '—'} · {workflowName(p.workflow_id)}
                   </span>
-                  {attn.waiting > 0 && (
-                    <span className="wait">
-                      <b>{attn.waiting}</b> waiting
+                  <span className="project-counts">
+                    <span>
+                      <b>{p.ticket_count ?? 0}</b> tickets
                     </span>
-                  )}
-                  {attn.stalled > 0 && (
-                    <span className="wait">
-                      <b>{attn.stalled}</b> stalled
+                    <span>
+                      <b>{p.agent_count ?? 0}</b> agents
                     </span>
-                  )}
-                </span>
-              </button>
+                    {attn.waiting > 0 && (
+                      <span className="wait">
+                        <b>{attn.waiting}</b> waiting
+                      </span>
+                    )}
+                    {attn.stalled > 0 && (
+                      <span className="wait">
+                        <b>{attn.stalled}</b> stalled
+                      </span>
+                    )}
+                  </span>
+                </button>
+                {isAdmin && (
+                  <div className="project-card-actions">
+                    {confirming ? (
+                      <>
+                        <span className="muted">
+                          {targetType === 'external'
+                            ? 'Switch to External? Missing role agents will be created; their API keys are shown only once.'
+                            : 'Switch to Internal? The role agents and their keys stay, but external onboarding stops.'}
+                        </span>
+                        <span>
+                          <button
+                            type="button"
+                            className="primary"
+                            disabled={busy}
+                            onClick={() => {
+                              onChangeProjectType(p.id, targetType);
+                              setTypeChange(null);
+                            }}
+                          >
+                            Confirm switch
+                          </button>{' '}
+                          <button type="button" className="secondary" onClick={() => setTypeChange(null)}>
+                            Cancel
+                          </button>
+                        </span>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="link"
+                        disabled={busy}
+                        onClick={() => setTypeChange({ id: p.id, to: targetType })}
+                      >
+                        Change to {targetType === 'external' ? 'External' : 'Internal'}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
             );
           })}
         </div>

@@ -238,6 +238,63 @@ async function main() {
     assert.ok(css.includes('.projects-typecards { grid-template-columns: 1fr; }'), 'type cards stack on mobile');
   });
 
+  await ok('panel shows both type badges and an admin-only change control with confirmation', () => {
+    const panel = readSrc('ProjectsPanel.tsx');
+    assert.ok(panel.includes('>External<'), 'external badge on external projects');
+    assert.ok(panel.includes('>Internal<'), 'internal badge on internal projects');
+    // The change control is admin-only: PMs see the badges but no
+    // control (the API is admin-only too).
+    assert.ok(panel.includes('isAdmin'), 'panel takes an admin flag');
+    assert.ok(panel.includes('{isAdmin && ('), 'change control renders for admins only');
+    // A button cannot nest inside the card button, so the control is
+    // a sibling below the card, inside a wrapper.
+    assert.ok(panel.includes('project-card-wrap'), 'card and control share a wrapper');
+    assert.ok(panel.includes('project-card-actions'), 'actions row below the card');
+    assert.ok(panel.includes('Change to '), 'change button names the target type');
+    // Confirmation first: the flip provisions agents (to external)
+    // or stops onboarding (to internal), so it must not be a misclick.
+    assert.ok(panel.includes('Confirm switch'), 'confirm step before the flip');
+    assert.ok(panel.includes('Cancel'), 'cancel backs out of the confirmation');
+    assert.ok(panel.includes('shown only once'), 'external confirmation warns the keys are shown once');
+    assert.ok(panel.includes('external onboarding stops'), 'internal confirmation states the onboarding half');
+    assert.ok(panel.includes('onChangeProjectType(p.id, targetType)'), 'confirm calls the flip handler');
+  });
+
+  await ok('App wires the type flip and reuses the one-time keys box', () => {
+    const app = readSrc('App.tsx');
+    assert.ok(app.includes('handleChangeProjectType'), 'App owns the flip handler');
+    assert.ok(app.includes('api.updateProjectType'), 'handler calls the client');
+    assert.ok(app.includes('onChangeProjectType={handleChangeProjectType}'), 'handler passed to the panel');
+    assert.ok(app.includes('isAdmin={isAdmin}'), 'admin flag passed to the panel');
+    // A flip to external reuses the creation success panel, with its
+    // own heading — the project was switched, not created.
+    assert.ok(app.includes('createdAgentsHeading'), 'heading state for the keys box');
+    assert.ok(app.includes('Project switched to External'), 'flip heading set when agents are created');
+    const panel = readSrc('ProjectsPanel.tsx');
+    assert.ok(panel.includes('createdAgentsHeading ||'), 'keys box falls back to the creation heading');
+  });
+
+  await ok('the PATCH route exists and delegates to the type-change service', () => {
+    const index = fs.readFileSync(path.join(__dirname, 'index.js'), 'utf8');
+    assert.ok(index.includes("app.patch('/api/projects/:id'"), 'PATCH /api/projects/:id route exists');
+    assert.ok(index.includes('projects.updateProjectType'), 'route delegates to the service');
+    assert.ok(index.includes("type: req.body ? req.body.type : undefined"), 'route passes the requested type');
+    assert.ok(index.includes('origin: `${req.protocol}://${req.get(\'host\')}`'), 'route passes origin for the prompt bundle');
+    // No HTTP-level route harness exists in this repo (every route is
+    // a thin pass-through tested at the service level); the admin-only
+    // enforcement lives in the service and is covered there
+    // (projects.test.js: only an admin may change a project type).
+    const api = readSrc('api.ts');
+    assert.ok(api.includes('updateProjectType'), 'client call exists');
+    assert.ok(api.includes("method: 'PATCH'"), 'client uses PATCH');
+  });
+
+  await ok('CSS covers the card wrapper and the type-change actions row', () => {
+    const css = readSrc('index.css');
+    assert.ok(css.includes('.project-card-wrap'), 'wrapper style exists');
+    assert.ok(css.includes('.project-card-actions'), 'actions-row style exists');
+  });
+
   console.log(`\n${passed} projects redesign tests passed.`);
 }
 

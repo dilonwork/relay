@@ -407,6 +407,33 @@ app.get('/api/projects/:id', async (req, res) => {
   }
 });
 
+// Change a project's type between internal and external (ticket
+// e21dda61). Admin-only; the service enforces it. Flipping to
+// external provisions the missing role agents (keys shown once);
+// flipping to internal keeps the agents and their keys and stops
+// external onboarding. Flipping to the same type is a no-op.
+app.patch('/api/projects/:id', async (req, res) => {
+  try {
+    const result = await projects.updateProjectType(db, {
+      actorId: req.user.id,
+      actorRoles: req.user.roles,
+      projectId: req.params.id,
+      type: req.body ? req.body.type : undefined,
+      // The origin the request came in on: the project prompt bundle
+      // prints it as the platform's base URL (PUBLIC_URL env wins
+      // when it is set; see server/publicUrl.js).
+      origin: `${req.protocol}://${req.get('host')}`,
+    });
+    if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
+    // A flip to external returns the newly created role agents, each
+    // with its API key (shown exactly once, here) and onboarding
+    // package; any other flip returns an empty agents list.
+    res.json({ project: result.project, agents: result.agents });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Move a ticket into a project, or back to uncategorized
 // (project_id null or blank). PM only; the service enforces it.
 app.patch('/api/tickets/:id/project', async (req, res) => {
