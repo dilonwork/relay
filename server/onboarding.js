@@ -274,7 +274,7 @@ async function buildProjectPromptBundle(db, { projectId, baseUrl, origin }) {
 }
 
 // The full onboarding package for one role agent of an external
-// project: the agent, its active API key (masked — the full key was
+// project: the active agent for the role, its active API key (masked — the full key was
 // shown exactly once when the agent was created and is never stored,
 // so it cannot be revealed here), the live onboarding document, the
 // project prompt bundle (the whole project context, same bundle for
@@ -289,7 +289,13 @@ async function getOnboardingPackage(db, { projectId, role, baseUrl, origin }) {
     `SELECT * FROM users WHERE kind = 'agent' AND project_id = $1 ORDER BY created_at ASC, id ASC`,
     [doc.project.id]
   );
-  const agent = agents.find((u) => (u.roles || []).includes(role));
+  // The package must name the agent whose key still works: a
+  // deactivated agent's key is dead (resolveApiKey returns null for a
+  // deactivated user), so a deactivated agent is skipped even when it
+  // is the oldest one for the role — e.g. after a type flip replaced
+  // it with a fresh agent. Among active agents the oldest wins, as
+  // before.
+  const agent = agents.find((u) => u.is_active && (u.roles || []).includes(role));
   if (!agent) {
     return { ok: false, status: 404, error: 'agent_not_found', message: `No ${roleLabel(role)} agent exists for this project.` };
   }

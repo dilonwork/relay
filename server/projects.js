@@ -178,12 +178,18 @@ async function createProject(db, { actorId, actorRoles, name, description, type,
 // idempotently. Same roles (the project's chosen workflow, or the
 // built-in flow when none), same username scheme
 // `<slug>-<role>` with numeric suffix, same one-time keys +
-// onboarding package in the response. Only roles that lack an agent
-// in this project get one: a role agent that already exists (flipped
-// back, or manually created) is never duplicated and its key is never
-// re-issued — keys are shown once. The prompt bundle is built only
+// onboarding package in the response. Only roles that lack an ACTIVE
+// agent in this project get one: a role agent that already exists and
+// is active (flipped back, or manually created) is never duplicated
+// and its key is never re-issued — keys are shown once. A role whose
+// only agent is deactivated counts as missing: the deactivated
+// agent's key is dead (resolveApiKey returns null for a deactivated
+// user), so the flip provisions a fresh agent with a new one-time key
+// instead of leaving the role keyless. The old agent is left alone —
+// deactivation is an explicit admin action, never undone by a flip.
+// The prompt bundle is built only
 // when at least one agent is actually created; when every role
-// already has an agent the flip is just the type UPDATE.
+// already has an active agent the flip is just the type UPDATE.
 async function updateProjectType(db, { actorId, actorRoles, projectId, type, origin }) {
   if (!actorRoles || !actorRoles.includes('admin')) {
     return { ok: false, status: 403, error: 'wrong_role', message: 'Only an Admin may change a project type.' };
@@ -223,7 +229,9 @@ async function updateProjectType(db, { actorId, actorRoles, projectId, type, ori
         'SELECT * FROM users WHERE project_id = $1 AND kind = $2',
         [updated.id, 'agent']
       );
-      const missing = roles.filter((role) => !existingRows.some((u) => (u.roles || []).includes(role)));
+      const missing = roles.filter((role) => !existingRows.some(
+        (u) => u.is_active && (u.roles || []).includes(role)
+      ));
       if (missing.length === 0) {
         return { ok: true, status: 200, project: updated, agents: [] };
       }
