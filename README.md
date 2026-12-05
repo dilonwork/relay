@@ -319,7 +319,7 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-639 tests in total: state machine 21, tickets 70, tasks 12, projects 27, onboarding 16, agent-readable operating rules 10, public base URL 5, auth 28,
+648 tests in total: state machine 21, tickets 70, tasks 12, projects 27, onboarding 22, agent-readable operating rules 13, public base URL 5, auth 28,
 admin 7, API keys 8, monitor 18, workflows 32, quick-create builder 12, documents 36, document tickets 16, document render 18, gantt helpers 27, admin nav 5, view hash 8, migrations 43, role lists 5, title bar 9, dashboard redesign 17, ticket detail redesign 20, projects redesign 19, tickets list redesign 18, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 4, admin users 3, theme tints 12, new ticket redesign 11, admin overview redesign 8, admin users redesign 11.
 
 ## Accounts & authentication
@@ -548,7 +548,7 @@ each sub-page owns its own form state and handlers.
   never lost silently.
 - **Onboarding:** onboarding packages for external projects, per role
   agent — masked API key, live onboarding document with Regenerate,
-  project prompt bundle, and the chat-room recommendation (see [Users split](#users-split-humans-and-agents)). The panel lists the roles of the project's active workflow, and the API serves a package only for a role in that workflow — a role outside it gets 404 `agent_not_found`, even when an agent account holds that role.
+  project prompt bundle, and the chat-room recommendation (see [Users split](#users-split-humans-and-agents)). The panel lists the roles of the project's active workflow, and the API serves a package only for a role in that workflow — a role outside it gets 404 `agent_not_found`, even when an agent account holds that role. An admin can rotate a role agent's key from the panel (two-step confirmation; the fresh key is shown once with a copy button) — the old key stops working immediately, and the package keeps showing only the masked key.
 - **Workflows:** the workflow list shows each workflow as a flow strip
   (state chips joined by →, terminal states green, "+N more" past
   five), the projects it is active for and how many tickets use it,
@@ -974,6 +974,7 @@ log records the role actually exercised.
 | `PATCH` | `/api/admin/users/:id` | Edit display name, roles, kind, active flag (admin only) |
 | `DELETE` | `/api/admin/users/:id` | Remove an account (admin only): unassigns in-progress tickets, revokes API keys, ends sessions, deletes the row; refused for self (403 `cannot_delete_self`), last active admin (409 `last_admin`), unknown account (404 `user_not_found`) |
 | `GET` | `/api/admin/projects/:id/onboarding/:role` | Onboarding package for a role agent: masked key, live document, project prompt bundle, chat room (admin only) |
+| `POST` | `/api/admin/projects/:id/onboarding/:role/rotate-key` | Rotate a role agent's API key: revokes the active key(s) and returns the fresh full key exactly once, 201 (admin only); the package keeps showing only the masked key afterwards |
 | `GET` | `/api/operating-rules` | The live operating rules for any authenticated agent: `{work_mode_rules: [{id, text}], standing_rules: [{id, text}]}`, read from `server/operatingRules.js` on every call |
 | `GET` | `/api/projects/:id/onboarding/:role` | The caller's own onboarding package: same live document and prompt bundle as the admin endpoint, but only for the caller's own project and a role it holds (anything else is 403 `out_of_scope`), and with no key data of any kind |
 | `PATCH` | `/api/admin/users/:id/project` | Assign an account to a project, or clear the assignment (`project_id` null; admin only) |
