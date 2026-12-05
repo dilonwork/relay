@@ -19,6 +19,7 @@
 // so no live database is needed to test the service logic. Admin-only
 // is enforced by the routes (all onboarding endpoints live under
 // /api/admin); the service itself checks the project and the role.
+const crypto = require('node:crypto');
 const auth = require('./auth');
 const { WORK_MODE_RULES, STANDING_RULES } = require('./operatingRules');
 const { resolvePublicUrl } = require('./publicUrl');
@@ -49,6 +50,155 @@ function roleLabel(role) {
 function chatRoomLabel(projectName, role) {
   const label = roleLabel(role);
   return projectName ? `${projectName} ${label}` : `${label} (unassigned)`;
+}
+
+// Canonical JSON: object keys sorted recursively, array order kept
+// (the same rule as workflows.canonicalize — reimplemented here so
+// the fingerprint does not depend on workflows.js internals). A
+// stored definition whose keys were serialized in a different order
+// must hash the same as the live one.
+function canonicalJson(value) {
+  if (Array.isArray(value)) return value.map(canonicalJson);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const key of Object.keys(value).sort()) out[key] = canonicalJson(value[key]);
+    return out;
+  }
+  return value;
+}
+
+// The onboarding version (ticket 474f772a, D1): a content
+// fingerprint of the package inputs — the workflow definition, the
+// operating rules, and the project identity — not a counter. Any edit
+// to the workflow, the roles/responsibilities, or the rules changes
+// the hash automatically, so no bump hook is needed (and none exists:
+// a rules change ships as a code change, with no API operation to
+// bump a counter in). The version is the first 12 hex chars of the
+// SHA-256, like a git short SHA. Ordering is by equality, not
+// magnitude: equal = current, different = stale. `rules` is an
+// override for tests; callers pass nothing and get the live module
+// rules.
+function computePackageVersion({ definition, project, rules }) {
+  const input = {
+    workflow: {
+      states: (definition && definition.states) || [],
+      transitions: (definition && definition.transitions) || [],
+      roles: (definition && definition.roles) || {},
+    },
+    rules: rules || { work_mode: WORK_MODE_RULES, standing: STANDING_RULES },
+    project: { id: project.id, name: project.name, type: project.type },
+  };
+  return crypto.createHash('sha256').update(JSON.stringify(canonicalJson(input))).digest('hex').slice(0, 12);
+}
+
+// Load the live inputs the package is generated from: the project
+// row and its active workflow definition (or the built-in definition
+// when the project has chosen none) — the same load the document and
+// bundle builders do.
+async function loadPackageDefinition(db, projectId) {
+  const { rows: projectRows } = await db.query('SELECT * FROM projects WHERE id = $1', [projectId]);
+  const project = projectRows[0];
+  if (!project) {
+    return { ok: false, status: 400, error: 'unknown_project', message: `Unknown project: ${projectId}.` };
+  }
+  const active = await workflows.getActiveWorkflow(db, project.id);
+  if (!active.ok) return active;
+  const workflow = active.workflow;
+  const definition = workflow
+    ? {
+        states: workflow.states || [],
+        transitions: workflow.transitions || [],
+        roles: workflow.roles || {},
+      }
+    : workflows.builtinDefinition();
+  return { ok: true, project, definition };
+}
+
+// The current onboarding version for a project: the fingerprint of
+// its live package inputs. Any project has one — the fingerprint is
+// a property of the workflow, the rules and the project, not of
+// external-ness (serving the package is external-only; the version
+// itself is computable for any project).
+async function computeOnboardingVersion(db, projectId) {
+  const loaded = await loadPackageDefinition(db, projectId);
+  if (!loaded.ok) return loaded;
+  return { ok: true, version: computePackageVersion({ definition: loaded.definition, project: loaded.project }) };
+}
+
+// Onboarding sync state (ticket 474f772a, D2/D3): one row per
+// (project, agent, role) recording the fingerprint the agent last
+// reported. Staleness is derived at read time, never marked: stale =
+// synced_version is set and differs from the current fingerprint.
+// NULL means never recorded — treated as current (grandfathered):
+// existing agents are unaffected until a workflow / rules change
+// happens, and the agent-side cycle re-fetch records a version
+// within one cycle.
+async function getSyncRow(db, { projectId, userId, role }) {
+  const { rows } = await db.query(
+    'SELECT * FROM agent_onboarding_sync WHERE project_id = $1 AND user_id = $2 AND role = $3',
+    [projectId, userId, role]
+  );
+  return rows[0] || null;
+}
+
+async function recordSyncVersion(db, { projectId, userId, role, version }) {
+  const { rows } = await db.query(
+    `INSERT INTO agent_onboarding_sync (project_id, user_id, role, synced_version, synced_at)
+     VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)
+     ON CONFLICT (project_id, user_id, role) DO UPDATE SET synced_version = EXCLUDED.synced_version, synced_at = CURRENT_TIMESTAMP
+     RETURNING *`,
+    [projectId, userId, role, version]
+  );
+  return rows[0] || null;
+}
+
+function isSyncStale(syncedVersion, currentVersion) {
+  return syncedVersion !== null && syncedVersion !== undefined && syncedVersion !== currentVersion;
+}
+
+// The claim-time version check (ticket 474f772a, D3): the agent's
+// version is the reported version when given, else the stored sync
+// row's version. A non-NULL version that differs from the current
+// fingerprint is 403 onboarding_stale, carrying the current version
+// so the agent knows what to fetch. A matching reported version
+// records the sync row and proceeds. No version and a NULL row is
+// grandfathered: proceed without writing anything (the agent has not
+// read a version). A computation failure (unknown project) skips the
+// check rather than stranding the claim.
+async function checkOnboardingVersion(db, { projectId, userId, role, reportedVersion }) {
+  const current = await computeOnboardingVersion(db, projectId);
+  if (!current.ok) return { ok: true, skipped: true };
+  const reported = reportedVersion === undefined || reportedVersion === null || String(reportedVersion).trim() === ''
+    ? null
+    : String(reportedVersion).trim();
+  const stored = await getSyncRow(db, { projectId, userId, role });
+  const agentVersion = reported !== null ? reported : (stored ? stored.synced_version : null);
+  if (isSyncStale(agentVersion, current.version)) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'onboarding_stale',
+      current_version: current.version,
+      message: `Your onboarding package is stale (version ${agentVersion}); re-fetch it — the current version is ${current.version} — and claim again.`,
+    };
+  }
+  if (reported !== null) {
+    await recordSyncVersion(db, { projectId, userId, role, version: current.version });
+  }
+  return { ok: true, version: current.version };
+}
+
+// Record a version carried by a transition (ticket 474f772a, D3):
+// update the sync row when the reported version matches the current
+// fingerprint, otherwise ignore it. Never blocks, never throws — a
+// stale or missing version on a transition is not an error.
+async function recordTransitionVersion(db, { projectId, userId, role, reportedVersion }) {
+  if (!projectId || reportedVersion === undefined || reportedVersion === null || String(reportedVersion).trim() === '') return;
+  const current = await computeOnboardingVersion(db, projectId);
+  if (!current.ok) return;
+  if (String(reportedVersion).trim() === current.version) {
+    await recordSyncVersion(db, { projectId, userId, role, version: current.version });
+  }
 }
 
 // The states this role owns in a workflow definition, in state
@@ -113,6 +263,11 @@ async function buildOnboardingDocument(db, { projectId, role }) {
   const room = chatRoomLabel(project.name, role);
   const states = ownedStates(definition, role);
   const generatedAt = new Date().toISOString();
+  // The onboarding version (ticket 474f772a, D1): the fingerprint of
+  // the live inputs this document was generated from. A workflow /
+  // rules / project change changes the version, so the document
+  // carries the version it was generated from.
+  const version = computePackageVersion({ definition, project });
   const lines = [
     `# Onboarding — ${label} · ${project.name}`,
     '',
@@ -120,6 +275,7 @@ async function buildOnboardingDocument(db, { projectId, role }) {
     `- **Project:** ${project.name}`,
     `- **Flow:** ${flowName}`,
     `- **Generated:** ${generatedAt}`,
+    `- **Version:** ${version}`,
     `- **Chat room:** ${room}`,
     '',
     '## Your work mode',
@@ -149,9 +305,11 @@ async function buildOnboardingDocument(db, { projectId, role }) {
   return {
     ok: true,
     status: 200,
+    version,
     document: {
       markdown: lines.join('\n'),
       generated_at: generatedAt,
+      version,
     },
     project: { id: project.id, name: project.name, type: project.type },
     role,
@@ -200,6 +358,10 @@ async function buildProjectPromptBundle(db, { projectId, baseUrl, origin }) {
   const flowName = workflow ? workflow.name : 'Built-in flow';
   const base = resolvePublicUrl({ baseUrl, origin });
   const generatedAt = new Date().toISOString();
+  // Same version as the document (ticket 474f772a, D1): the bundle
+  // is generated from the same live inputs, so it carries the same
+  // fingerprint.
+  const version = computePackageVersion({ definition, project });
   const stateLabel = (code) => {
     const found = definition.states.find((s) => s.code === code);
     return found ? (found.label || found.code) : code;
@@ -213,6 +375,7 @@ async function buildProjectPromptBundle(db, { projectId, baseUrl, origin }) {
     `- **Flow:** ${flowName}`,
     `- **Base URL:** ${base}`,
     `- **Generated:** ${generatedAt}`,
+    `- **Version:** ${version}`,
     '',
     '## Project',
     '',
@@ -277,9 +440,11 @@ async function buildProjectPromptBundle(db, { projectId, baseUrl, origin }) {
   return {
     ok: true,
     status: 200,
+    version,
     bundle: {
       markdown: lines.join('\n'),
       generated_at: generatedAt,
+      version,
     },
     base_url: base,
     project: { id: project.id, name: project.name, type: project.type },
@@ -322,6 +487,7 @@ async function getOnboardingPackage(db, { projectId, role, baseUrl, origin }) {
   return {
     ok: true,
     status: 200,
+    version: doc.version,
     project: doc.project,
     role: doc.role,
     role_label: doc.role_label,
@@ -334,6 +500,7 @@ async function getOnboardingPackage(db, { projectId, role, baseUrl, origin }) {
     prompt_bundle: {
       markdown: bundle.bundle.markdown,
       generated_at: bundle.bundle.generated_at,
+      version: bundle.version,
       base_url: bundle.base_url,
     },
     chat_room: doc.chat_room,
@@ -456,6 +623,13 @@ module.exports = {
   roleLabel,
   chatRoomLabel,
   ownedStates,
+  computePackageVersion,
+  computeOnboardingVersion,
+  getSyncRow,
+  recordSyncVersion,
+  isSyncStale,
+  checkOnboardingVersion,
+  recordTransitionVersion,
   buildOnboardingDocument,
   buildProjectPromptBundle,
   getOnboardingPackage,

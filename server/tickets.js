@@ -20,6 +20,7 @@
 // flow, as before.
 const sm = require('./stateMachine');
 const workflows = require('./workflows');
+const onboarding = require('./onboarding');
 
 const SOURCES = ['project', 'oncall'];
 
@@ -574,7 +575,7 @@ function nextOwnershipForCustom(ticket, rule, actorId) {
   return { assigneeId: null, developerId: ticket.developer_id || null };
 }
 
-async function transitionTicket(db, ticketId, { actorId, actorRoles, toStatus, reason, handoff, artifacts, assignedProjectId }) {
+async function transitionTicket(db, ticketId, { actorId, actorRoles, toStatus, reason, handoff, artifacts, assignedProjectId, onboardingVersion }) {
   if (!actorId || !String(actorId).trim() || !Array.isArray(actorRoles) || !toStatus) {
     return { ok: false, status: 400, error: 'bad_request', message: 'actor_id, actor roles and to_status are required.' };
   }
@@ -678,6 +679,17 @@ async function transitionTicket(db, ticketId, { actorId, actorRoles, toStatus, r
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'applied') RETURNING *`,
       [ticket.id, String(actorId).trim(), check.rule.role, ticket.status, toStatus, cleanReason.trim(), cleanHandoff.trim(), JSON.stringify(cleanArtifacts)]
     );
+    // Onboarding sync recording (ticket 474f772a, D3): a transition
+    // carrying a current onboarding version records it — proof the
+    // agent works from a fresh copy. A stale or missing version is
+    // ignored, never blocks: blocking a transition would strand
+    // in-flight work.
+    await onboarding.recordTransitionVersion(client, {
+      projectId: ticket.project_id,
+      userId: String(actorId).trim(),
+      role: check.rule.role,
+      reportedVersion: onboardingVersion,
+    });
     return { ok: true, status: 200, ticket: updatedRows[0], transition: transitionRows[0] };
   });
 }
@@ -913,7 +925,7 @@ async function attachNextTransitions(db, rows, actorRoles) {
 // pickup rule: a caller may not claim work in a state whose outgoing
 // transitions refuse the ticket's own developer (review, test,
 // deploy), or the ticket would stall in their hands.
-async function claimTicket(db, ticketId, { actorId, actorRoles, assignedProjectId }) {
+async function claimTicket(db, ticketId, { actorId, actorRoles, assignedProjectId, onboardingVersion }) {
   if (!actorId || !String(actorId).trim() || !Array.isArray(actorRoles)) {
     return { ok: false, status: 400, error: 'bad_request', message: 'actor_id and actor roles are required.' };
   }
@@ -958,6 +970,24 @@ async function claimTicket(db, ticketId, { actorId, actorRoles, assignedProjectI
     }
     if (ticket.assignee_id) {
       return { ok: false, status: 409, error: 'already_assigned', message: 'This ticket already has an owner.' };
+    }
+    // Onboarding sync gate (ticket 474f772a, D3): an agent holding a
+    // stale onboarding copy cannot claim new work until it re-syncs.
+    // It sits with the dependency / file checks — after the role and
+    // assignee checks, before the owner is written — and a stale agent
+    // hears about the version first, because re-fetching is the
+    // quickest unblock. A ticket with no project has no package to be
+    // stale against, so the gate is skipped for it.
+    if (ticket.project_id) {
+      const versionCheck = await onboarding.checkOnboardingVersion(client, {
+        projectId: ticket.project_id,
+        userId: actor,
+        role,
+        reportedVersion: onboardingVersion,
+      });
+      if (!versionCheck.ok) {
+        return { ok: false, status: 403, error: 'onboarding_stale', message: versionCheck.message, current_version: versionCheck.current_version };
+      }
     }
     // Sequencing and file-overlap prevention (ticket d9f355b4): a
     // claim whose dependency has not reached a terminal state, or whose files

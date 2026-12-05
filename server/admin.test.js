@@ -4,6 +4,7 @@
 // same { query } interface as server/database.js.
 const assert = require('node:assert/strict');
 const admin = require('./admin.js');
+const onboarding = require('./onboarding.js');
 
 let passed = 0;
 function ok(name, fn) {
@@ -21,6 +22,7 @@ class FakeDb {
     this.tickets = [];
     this.transitions = [];
     this.projects = [];
+    this.syncRows = [];
   }
 
   _norm(sql) {
@@ -66,6 +68,17 @@ class FakeDb {
       const sorted = [...this.transitions].sort((a, b) =>
         b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id));
       return { rows: sorted.slice(0, 10).map((t) => ({ ...t })) };
+    }
+    // Onboarding sync state (ticket 474f772a): the overview lists every
+    // project and every recorded sync row, stale or not.
+    if (sql === 'SELECT * FROM projects ORDER BY name ASC, id ASC') {
+      const sorted = [...this.projects].sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+      return { rows: sorted.map((p) => ({ ...p })) };
+    }
+    if (sql === 'SELECT * FROM agent_onboarding_sync ORDER BY project_id ASC, user_id ASC, role ASC') {
+      const sorted = [...this.syncRows].sort((a, b) =>
+        a.project_id.localeCompare(b.project_id) || a.user_id.localeCompare(b.user_id) || a.role.localeCompare(b.role));
+      return { rows: sorted.map((r) => ({ ...r })) };
     }
     throw new Error(`FakeDb: unhandled query: ${sql}`);
   }
@@ -127,6 +140,34 @@ async function main() {
     assert.equal(overview.tickets.total, 4);
     assert.deepEqual(overview.tickets.byStatus, { requirement: 1, in_dev: 2, delivered: 1 });
     assert.equal(overview.transitions.total, 12);
+  });
+
+  await ok('overview carries onboarding sync: current version, stale agents and counts per project', async () => {
+    const db = seedDb();
+    const current = await onboarding.computeOnboardingVersion(db, 'proj-1');
+    assert.equal(current.ok, true, JSON.stringify(current));
+    db.projects.push({ id: 'proj-3', name: 'Empty', description: '' });
+    db.syncRows = [
+      { project_id: 'proj-1', user_id: 'u-2', role: 'engineer', synced_version: 'deadbeef0000', synced_at: '2026-12-05T00:00:00.000Z' },
+      { project_id: 'proj-1', user_id: 'u-1', role: 'pm', synced_version: current.version, synced_at: '2026-12-05T00:01:00.000Z' },
+      { project_id: 'proj-2', user_id: 'u-2', role: 'engineer', synced_version: null, synced_at: null },
+    ];
+    const overview = await admin.getOverview(db);
+    const p1 = overview.onboarding_sync.projects.find((p) => p.project.id === 'proj-1');
+    assert.equal(p1.version, current.version);
+    assert.equal(p1.stale.length, 1);
+    assert.equal(p1.stale[0].user_id, 'u-2');
+    assert.equal(p1.stale[0].username, 'dev');
+    assert.equal(p1.stale[0].role, 'engineer');
+    assert.equal(p1.stale[0].synced_version, 'deadbeef0000');
+    assert.equal(p1.stale[0].stale, true);
+    assert.deepEqual(p1.counts, { total: 2, stale: 1, current: 1, never_recorded: 0 });
+    const p2 = overview.onboarding_sync.projects.find((p) => p.project.id === 'proj-2');
+    assert.equal(p2.stale.length, 0, 'a never-recorded row is not stale');
+    assert.deepEqual(p2.counts, { total: 1, stale: 0, current: 0, never_recorded: 1 });
+    const p3 = overview.onboarding_sync.projects.find((p) => p.project.id === 'proj-3');
+    assert.equal(p3.stale.length, 0);
+    assert.deepEqual(p3.counts, { total: 0, stale: 0, current: 0, never_recorded: 0 });
   });
 
   await ok('user list never includes password hashes', async () => {

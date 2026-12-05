@@ -33,6 +33,7 @@ class FakeDb {
     this.users = [];
     this.apiKeys = [];
     this.workflows = [];
+    this.syncRows = [];
     this.seq = 0;
   }
 
@@ -215,6 +216,38 @@ class FakeDb {
       const w = this.workflows.find((x) => x.id === params[0]);
       return { rows: w ? [{ ...w }] : [] };
     }
+    // Onboarding sync state (ticket 474f772a): one row per
+    // (project, agent, role); the upsert records the version the
+    // agent last reported.
+    if (sql.startsWith('SELECT * FROM agent_onboarding_sync WHERE project_id = $1')) {
+      const row = this.syncRows.find(
+        (r) => r.project_id === params[0] && r.user_id === params[1] && r.role === params[2]
+      );
+      return { rows: row ? [{ ...row }] : [] };
+    }
+    if (sql.startsWith('INSERT INTO agent_onboarding_sync')) {
+      const now = new Date().toISOString();
+      let row = this.syncRows.find(
+        (r) => r.project_id === params[0] && r.user_id === params[1] && r.role === params[2]
+      );
+      if (row) {
+        row.synced_version = params[3];
+        row.synced_at = now;
+        row.updated_at = now;
+      } else {
+        row = {
+          project_id: params[0],
+          user_id: params[1],
+          role: params[2],
+          synced_version: params[3],
+          synced_at: now,
+          created_at: now,
+          updated_at: now,
+        };
+        this.syncRows.push(row);
+      }
+      return { rows: [{ ...row }] };
+    }
     if (sql.startsWith('INSERT INTO workflows')) {
       const w = {
         id: `test-workflow-${++this.seq}`,
@@ -250,6 +283,7 @@ class FakeDb {
       users: this.users,
       apiKeys: this.apiKeys,
       workflows: this.workflows,
+      syncRows: this.syncRows,
     });
     try {
       return await fn(this);
@@ -259,6 +293,7 @@ class FakeDb {
       this.users = restored.users;
       this.apiKeys = restored.apiKeys;
       this.workflows = restored.workflows;
+      this.syncRows = restored.syncRows;
       throw err;
     }
   }
@@ -964,6 +999,214 @@ async function main() {
     assert.match(app, /mainView === 'admin-onboarding-keys'/, 'App renders the key page for its view');
     assert.match(app, /keyPageTarget\(mainView, selectedId\)/, 'App parses the project and role from the hash');
     assert.match(app, /onBack=\{\(\) => setMainView\('admin-onboarding'\)\}/, 'the key page links back to onboarding');
+  });
+
+  await ok('computePackageVersion is stable for identical inputs and changes when any input changes', async () => {
+    const definition = {
+      states: sm.BUILTIN_STATES,
+      transitions: sm.BUILTIN_DEFINITION.transitions,
+      roles: workflows.BUILTIN_WORKFLOW_ROLES,
+    };
+    const project = { id: 'proj-1', name: 'Acme Support', type: 'external' };
+    const v1 = onboarding.computePackageVersion({ definition, project });
+    assert.match(v1, /^[0-9a-f]{12}$/, 'version is 12 hex chars');
+    assert.equal(onboarding.computePackageVersion({ definition, project }), v1, 'identical inputs hash identically');
+    // Key order in the stored definition must not matter: a row
+    // serialized in a different order hashes the same.
+    const reordered = { roles: definition.roles, transitions: definition.transitions, states: definition.states };
+    assert.equal(onboarding.computePackageVersion({ definition: reordered, project }), v1, 'key order does not change the hash');
+    const otherStates = { ...definition, states: [...definition.states, { code: 'extra', label: 'Extra' }] };
+    assert.notEqual(onboarding.computePackageVersion({ definition: otherStates, project }), v1, 'a state change changes the version');
+    const otherTransitions = {
+      ...definition,
+      transitions: [...definition.transitions, { from: 'in_dev', to: 'pending_review', role: 'engineer', kind: 'forward' }],
+    };
+    assert.notEqual(onboarding.computePackageVersion({ definition: otherTransitions, project }), v1, 'a transition change changes the version');
+    const otherRoles = {
+      ...definition,
+      roles: { ...definition.roles, in_dev: { role: 'reviewer', responsibilities: 'Review it.' } },
+    };
+    assert.notEqual(onboarding.computePackageVersion({ definition: otherRoles, project }), v1, 'a responsibilities change changes the version');
+    assert.notEqual(onboarding.computePackageVersion({ definition, project: { ...project, name: 'Other' } }), v1, 'a project rename changes the version');
+    assert.notEqual(onboarding.computePackageVersion({ definition, project: { ...project, type: 'internal' } }), v1, 'a project type change changes the version');
+    assert.notEqual(
+      onboarding.computePackageVersion({ definition, project, rules: { work_mode: [], standing: [] } }),
+      v1,
+      'a rules change changes the version'
+    );
+  });
+
+  await ok('the document, the bundle and the package carry the same version', async () => {
+    const db = new FakeDb();
+    const project = db.seedProject('Acme Support', 'external');
+    const flow = db.seedGlobalWorkflow();
+    project.workflow_id = flow.id;
+    const agent = await auth.createAgent(db, {
+      username: 'acme-support-engineer', displayName: 'Acme Support Engineer', role: 'engineer', projectId: project.id,
+    });
+    assert.equal(agent.ok, true, JSON.stringify(agent));
+    const doc = await onboarding.buildOnboardingDocument(db, { projectId: project.id, role: 'engineer' });
+    assert.equal(doc.ok, true, JSON.stringify(doc));
+    assert.match(doc.version, /^[0-9a-f]{12}$/);
+    assert.equal(doc.document.version, doc.version);
+    assert.ok(doc.document.markdown.includes(`**Version:** ${doc.version}`));
+    const bundle = await onboarding.buildProjectPromptBundle(db, { projectId: project.id, baseUrl: 'http://localhost:3000' });
+    assert.equal(bundle.ok, true, JSON.stringify(bundle));
+    assert.equal(bundle.version, doc.version, 'same inputs, same version');
+    assert.equal(bundle.bundle.version, doc.version);
+    assert.ok(bundle.bundle.markdown.includes(`**Version:** ${doc.version}`));
+    const pkg = await onboarding.getOnboardingPackage(db, { projectId: project.id, role: 'engineer' });
+    assert.equal(pkg.ok, true, JSON.stringify(pkg));
+    assert.equal(pkg.version, doc.version);
+    assert.equal(pkg.prompt_bundle.version, doc.version);
+    const current = await onboarding.computeOnboardingVersion(db, project.id);
+    assert.equal(current.ok, true, JSON.stringify(current));
+    assert.equal(current.version, doc.version);
+  });
+
+  await ok('a workflow edit changes the version on regenerate', async () => {
+    const db = new FakeDb();
+    const project = db.seedProject('Acme Support', 'external');
+    const created = await workflows.createWorkflow(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], name: 'Acme flow', projectId: project.id,
+      roles: workflows.BUILTIN_WORKFLOW_ROLES,
+      states: sm.BUILTIN_STATES,
+      transitions: sm.BUILTIN_DEFINITION.transitions,
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    const setActive = await workflows.setActiveWorkflow(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: project.id, workflowId: created.workflow.id,
+    });
+    assert.equal(setActive.ok, true, JSON.stringify(setActive));
+    const before = await onboarding.buildOnboardingDocument(db, { projectId: project.id, role: 'engineer' });
+    assert.equal(before.ok, true, JSON.stringify(before));
+    const editedRoles = JSON.parse(JSON.stringify(workflows.BUILTIN_WORKFLOW_ROLES));
+    editedRoles.pending_dev.responsibilities = 'UPDATED RESPONSIBILITY: pick up and start.';
+    const updated = await workflows.updateWorkflow(db, created.workflow.id, {
+      actorId: 'admin-1', actorRoles: ['admin'], roles: editedRoles,
+    });
+    assert.equal(updated.ok, true, JSON.stringify(updated));
+    const after = await onboarding.buildOnboardingDocument(db, { projectId: project.id, role: 'engineer' });
+    assert.equal(after.ok, true, JSON.stringify(after));
+    assert.notEqual(after.version, before.version, 'the version follows the workflow edit');
+    assert.ok(after.document.markdown.includes('UPDATED RESPONSIBILITY: pick up and start.'));
+  });
+
+  await ok('checkOnboardingVersion: a stale reported version is 403 with the current version', async () => {
+    const db = new FakeDb();
+    const project = db.seedProject('Acme Support', 'external');
+    const flow = db.seedGlobalWorkflow();
+    project.workflow_id = flow.id;
+    const agent = await auth.createAgent(db, {
+      username: 'acme-support-engineer', displayName: 'Acme Support Engineer', role: 'engineer', projectId: project.id,
+    });
+    assert.equal(agent.ok, true, JSON.stringify(agent));
+    const current = await onboarding.computeOnboardingVersion(db, project.id);
+    assert.equal(current.ok, true, JSON.stringify(current));
+    const res = await onboarding.checkOnboardingVersion(db, {
+      projectId: project.id, userId: agent.user.id, role: 'engineer', reportedVersion: 'deadbeef0000',
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 403);
+    assert.equal(res.error, 'onboarding_stale');
+    assert.equal(res.current_version, current.version);
+    assert.ok(res.message.includes(current.version), 'the agent is told the current version to fetch');
+    assert.equal(db.syncRows.length, 0, 'a rejected check writes no row');
+  });
+
+  await ok('checkOnboardingVersion: a matching reported version proceeds and records the sync row', async () => {
+    const db = new FakeDb();
+    const project = db.seedProject('Acme Support', 'external');
+    const flow = db.seedGlobalWorkflow();
+    project.workflow_id = flow.id;
+    const agent = await auth.createAgent(db, {
+      username: 'acme-support-engineer', displayName: 'Acme Support Engineer', role: 'engineer', projectId: project.id,
+    });
+    assert.equal(agent.ok, true, JSON.stringify(agent));
+    const current = await onboarding.computeOnboardingVersion(db, project.id);
+    const res = await onboarding.checkOnboardingVersion(db, {
+      projectId: project.id, userId: agent.user.id, role: 'engineer', reportedVersion: current.version,
+    });
+    assert.equal(res.ok, true, JSON.stringify(res));
+    const row = await onboarding.getSyncRow(db, { projectId: project.id, userId: agent.user.id, role: 'engineer' });
+    assert.ok(row, 'the sync row is recorded');
+    assert.equal(row.synced_version, current.version);
+    assert.ok(row.synced_at, 'synced_at is set');
+  });
+
+  await ok('checkOnboardingVersion: no version and no row is grandfathered and writes nothing', async () => {
+    const db = new FakeDb();
+    const project = db.seedProject('Acme Support', 'external');
+    const flow = db.seedGlobalWorkflow();
+    project.workflow_id = flow.id;
+    const agent = await auth.createAgent(db, {
+      username: 'acme-support-engineer', displayName: 'Acme Support Engineer', role: 'engineer', projectId: project.id,
+    });
+    assert.equal(agent.ok, true, JSON.stringify(agent));
+    const res = await onboarding.checkOnboardingVersion(db, {
+      projectId: project.id, userId: agent.user.id, role: 'engineer',
+    });
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(db.syncRows.length, 0, 'grandfathered: the agent has not read a version, so none is written');
+  });
+
+  await ok('checkOnboardingVersion: a stored stale version blocks until the agent re-syncs', async () => {
+    const db = new FakeDb();
+    const project = db.seedProject('Acme Support', 'external');
+    const flow = db.seedGlobalWorkflow();
+    project.workflow_id = flow.id;
+    const agent = await auth.createAgent(db, {
+      username: 'acme-support-engineer', displayName: 'Acme Support Engineer', role: 'engineer', projectId: project.id,
+    });
+    assert.equal(agent.ok, true, JSON.stringify(agent));
+    const current = await onboarding.computeOnboardingVersion(db, project.id);
+    // The agent synced an old version before a workflow change.
+    await onboarding.recordSyncVersion(db, {
+      projectId: project.id, userId: agent.user.id, role: 'engineer', version: 'deadbeef0000',
+    });
+    const blocked = await onboarding.checkOnboardingVersion(db, {
+      projectId: project.id, userId: agent.user.id, role: 'engineer',
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.error, 'onboarding_stale');
+    assert.equal(blocked.current_version, current.version);
+    // Re-syncing (reporting the current version) unblocks it and
+    // updates the stored row.
+    const unblocked = await onboarding.checkOnboardingVersion(db, {
+      projectId: project.id, userId: agent.user.id, role: 'engineer', reportedVersion: current.version,
+    });
+    assert.equal(unblocked.ok, true, JSON.stringify(unblocked));
+    const row = await onboarding.getSyncRow(db, { projectId: project.id, userId: agent.user.id, role: 'engineer' });
+    assert.equal(row.synced_version, current.version);
+  });
+
+  await ok('recordTransitionVersion records a matching version and ignores a stale one', async () => {
+    const db = new FakeDb();
+    const project = db.seedProject('Acme Support', 'external');
+    const flow = db.seedGlobalWorkflow();
+    project.workflow_id = flow.id;
+    const agent = await auth.createAgent(db, {
+      username: 'acme-support-engineer', displayName: 'Acme Support Engineer', role: 'engineer', projectId: project.id,
+    });
+    assert.equal(agent.ok, true, JSON.stringify(agent));
+    const current = await onboarding.computeOnboardingVersion(db, project.id);
+    // A stale version on a transition is ignored, never blocks, never writes.
+    await onboarding.recordTransitionVersion(db, {
+      projectId: project.id, userId: agent.user.id, role: 'engineer', reportedVersion: 'deadbeef0000',
+    });
+    assert.equal(db.syncRows.length, 0);
+    // A current version is recorded.
+    await onboarding.recordTransitionVersion(db, {
+      projectId: project.id, userId: agent.user.id, role: 'engineer', reportedVersion: current.version,
+    });
+    const row = await onboarding.getSyncRow(db, { projectId: project.id, userId: agent.user.id, role: 'engineer' });
+    assert.ok(row);
+    assert.equal(row.synced_version, current.version);
+    // No version at all is a no-op.
+    await onboarding.recordTransitionVersion(db, {
+      projectId: project.id, userId: agent.user.id, role: 'engineer',
+    });
+    assert.equal(db.syncRows.length, 1);
   });
 
   console.log(`\n${passed} onboarding package tests passed.`);

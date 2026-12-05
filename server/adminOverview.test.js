@@ -284,5 +284,23 @@ function readRule(cssText, selector) {
     assert.ok(!app.includes("setTab(status)"), 'App must not setTab(status): most statuses have no tab key');
   });
 
+  await ok('Admin Overview shows an Onboarding sync section with the current version and stale agents (ticket 474f772a)', () => {
+    assert.ok(component.includes('Onboarding sync'), 'the section heading is present');
+    assert.ok(component.includes('overview.onboarding_sync'), 'the section reads the onboarding_sync payload');
+    assert.ok(component.includes('Current version:'), 'the current version is shown per project');
+    assert.ok(component.includes('No stale agents.'), 'a project with no stale agents says so');
+    assert.ok(component.includes('Synced version'), 'the stale-agent table shows the recorded version');
+    assert.ok(component.includes('Never'), 'a never-recorded agent shows Never, not a blank date');
+    // The section sits between Tickets by status and Recent audit
+    // entries, so the existing section-order assertion still holds.
+    const syncIdx = component.indexOf('Onboarding sync');
+    const auditIdx = component.indexOf('Recent audit entries');
+    const ticketsIdx = component.indexOf('Tickets by status');
+    assert.ok(ticketsIdx < syncIdx && syncIdx < auditIdx, 'Onboarding sync sits between Tickets by status and Recent audit entries');
+    const api = fs.readFileSync(path.join(REPO_ROOT, 'src', 'api.ts'), 'utf8');
+    assert.ok(api.includes('onboarding_sync:'), 'the AdminOverview type carries onboarding_sync');
+    assert.ok(api.includes('never_recorded: number'), 'the type carries the never-recorded count');
+  });
+
   console.log(`\n${passed} admin overview redesign tests passed.`);
 })();

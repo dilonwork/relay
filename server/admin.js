@@ -3,6 +3,7 @@
 // never password hashes. Admin is an account-management role only: it
 // does not bypass the workflow role checks on ticket transitions.
 const { publicUser } = require('./auth');
+const onboarding = require('./onboarding');
 
 async function getOverview(db) {
   // Database health probe: if this fails the request fails with it.
@@ -21,6 +22,51 @@ async function getOverview(db) {
   for (const row of byStatus.rows) {
     byStatusMap[row.status] = parseInt(row.count, 10);
   }
+  // Onboarding sync (ticket 474f772a, D4): per project, the current
+  // onboarding version and the agents whose recorded version is
+  // stale — agents that never re-sync are visible here, not silent.
+  // Staleness is derived at read time (a recorded version that
+  // differs from the current fingerprint); a NULL recorded version
+  // means never recorded, which counts as never-recorded, not stale.
+  // Every project is listed, even one with no recorded agents yet.
+  const projects = await db.query('SELECT * FROM projects ORDER BY name ASC, id ASC');
+  const { rows: syncRows } = await db.query(
+    'SELECT * FROM agent_onboarding_sync ORDER BY project_id ASC, user_id ASC, role ASC'
+  );
+  const usersById = new Map(users.rows.map((u) => [u.id, u]));
+  const rowsByProject = new Map();
+  for (const row of syncRows) {
+    if (!rowsByProject.has(row.project_id)) rowsByProject.set(row.project_id, []);
+    rowsByProject.get(row.project_id).push(row);
+  }
+  const onboardingSync = { projects: [] };
+  for (const project of projects.rows) {
+    const rows = rowsByProject.get(project.id) || [];
+    const current = await onboarding.computeOnboardingVersion(db, project.id);
+    const version = current.ok ? current.version : null;
+    const agents = rows.map((row) => {
+      const user = usersById.get(row.user_id);
+      return {
+        user_id: row.user_id,
+        username: user ? user.username : null,
+        role: row.role,
+        synced_version: row.synced_version,
+        synced_at: row.synced_at,
+        stale: row.synced_version !== null && row.synced_version !== undefined && version !== null && row.synced_version !== version,
+      };
+    });
+    onboardingSync.projects.push({
+      project: { id: project.id, name: project.name },
+      version,
+      stale: agents.filter((a) => a.stale),
+      counts: {
+        total: agents.length,
+        stale: agents.filter((a) => a.stale).length,
+        current: agents.filter((a) => a.synced_version !== null && a.synced_version !== undefined && a.synced_version === version).length,
+        never_recorded: agents.filter((a) => a.synced_version === null || a.synced_version === undefined).length,
+      },
+    });
+  }
   return {
     users: {
       count: users.rows.length,
@@ -34,6 +80,7 @@ async function getOverview(db) {
       total: parseInt(transitionTotal.rows[0].count, 10),
       recent: recent.rows,
     },
+    onboarding_sync: onboardingSync,
     db: { ok: true },
   };
 }
