@@ -3,6 +3,7 @@ import { api } from './api';
 import type { OnboardingPackage, Project, User, Workflow } from './api';
 import { ROLE_LABELS, formatTime } from './helpers';
 import { renderMarkdownToHtml } from './documentRender';
+import { viewToHash } from './viewHash';
 
 interface OnboardingPanelProps {
   users: User[];
@@ -34,14 +35,15 @@ function builtinFlowRoles(workflows: Workflow[]): string[] {
 }
 
 // Admin sub-page: the onboarding package for one role agent of an
-// external project (ticket 0f26169c) — its API key (masked), the live
-// onboarding document, the project prompt bundle (ticket 883eee58 —
-// the whole project context in one shareable document), and the
-// chat-room recommendation. The document and the bundle are generated
-// on demand from the live workflow and role definitions: Regenerate
-// re-reads them, so a workflow edit is reflected immediately. The
-// full API key was shown exactly once when the agent was created and
-// is never stored, so it cannot be revealed here.
+// external project (ticket 0f26169c) — the live onboarding document,
+// the project prompt bundle (ticket 883eee58 — the whole project
+// context in one shareable document), and the chat-room
+// recommendation. The document and the bundle are generated on
+// demand from the live workflow and role definitions: Regenerate
+// re-reads them, so a workflow edit is reflected immediately. API
+// key handling lives on the role agent's dedicated key page (ticket
+// db778d3b) — this view shows no key material at all, only a link to
+// that page. The document and the bundle never contain a token.
 export default function OnboardingPanel({ users, projects }: OnboardingPanelProps) {
   const externalProjects = projects.filter((p) => p.type === 'external');
   const [projectId, setProjectId] = useState('');
@@ -52,21 +54,10 @@ export default function OnboardingPanel({ users, projects }: OnboardingPanelProp
   const [notice, setNotice] = useState('');
   const [copied, setCopied] = useState(false);
   const copyTimer = useRef<number | null>(null);
-  // The freshly rotated key (ticket 3c34953d): shown exactly once
-  // after a rotation, with its own copy button. Navigating away (or
-  // regenerating) clears it — rotating again is the only way to see
-  // a key. `confirmRotate` arms the two-step confirmation: rotating
-  // invalidates the old key, so any running agent using it breaks.
-  const [rotatedKey, setRotatedKey] = useState<string | null>(null);
-  const [rotating, setRotating] = useState(false);
-  const [confirmRotate, setConfirmRotate] = useState(false);
-  const [keyCopied, setKeyCopied] = useState(false);
-  const keyCopyTimer = useRef<number | null>(null);
 
-  // Clear the "Copied" feedback timers when the panel unmounts.
+  // Clear the "Copied" feedback timer when the panel unmounts.
   useEffect(() => () => {
     if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
-    if (keyCopyTimer.current !== null) window.clearTimeout(keyCopyTimer.current);
   }, []);
 
   // The role agents of the selected project, in creation order —
@@ -93,11 +84,6 @@ export default function OnboardingPanel({ users, projects }: OnboardingPanelProp
     setError('');
     setNotice('');
     setCopied(false);
-    // A fresh load loses the one-time rotated key (same as creation:
-    // shown once, then gone until the next rotation).
-    setRotatedKey(null);
-    setConfirmRotate(false);
-    setKeyCopied(false);
     try {
       setPkg(await api.getOnboardingPackage(pid, r));
     } catch (err) {
@@ -233,86 +219,24 @@ export default function OnboardingPanel({ users, projects }: OnboardingPanelProp
     copyTimer.current = window.setTimeout(() => setCopied(false), 2000);
   }
 
-  // Rotate this role agent's API key (ticket 3c34953d): the old key
-  // stops working immediately, so the first click only arms the
-  // confirmation and the second performs the rotation. The fresh key
-  // is shown once, below, with its own copy button; navigating away
-  // loses it.
-  async function handleRotateKey() {
-    if (!projectId || !role || rotating) return;
-    if (!confirmRotate) {
-      setConfirmRotate(true);
-      return;
-    }
-    setConfirmRotate(false);
-    setRotating(true);
-    setError('');
-    setNotice('');
-    try {
-      const rotated = await api.rotateOnboardingKey(projectId, role);
-      setRotatedKey(rotated.key ?? null);
-      setKeyCopied(false);
-      setNotice('Key rotated — the old key no longer works. Copy the new key now; it is shown only once.');
-      // Point the masked display at the fresh key without
-      // reloading the package: a reload would clear the one-time
-      // display above (loadPackage clears it by design).
-      setPkg((prev) =>
-        prev
-          ? {
-              ...prev,
-              key: {
-                id: rotated.id,
-                user_id: rotated.user_id,
-                name: rotated.name,
-                key_prefix: rotated.key_prefix,
-                masked: `${rotated.key_prefix}…`,
-                created_at: rotated.created_at,
-                last_used_at: rotated.last_used_at,
-                revoked_at: rotated.revoked_at,
-              },
-            }
-          : prev
-      );
-    } catch (err) {
-      setRotatedKey(null);
-      setError(err instanceof Error ? err.message : 'Failed to rotate the API key.');
-    } finally {
-      setRotating(false);
-    }
-  }
-
-  // Copy the freshly rotated key (same Clipboard API first,
-  // textarea fallback pattern as the bundle copy above).
-  async function handleCopyKey() {
-    if (!rotatedKey) return;
-    try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(rotatedKey);
-      } else {
-        copyTextFallback(rotatedKey);
-      }
-    } catch {
-      try {
-        copyTextFallback(rotatedKey);
-      } catch {
-        setNotice('Copy failed — select the key text and copy it manually.');
-        return;
-      }
-    }
-    setKeyCopied(true);
-    if (keyCopyTimer.current !== null) window.clearTimeout(keyCopyTimer.current);
-    keyCopyTimer.current = window.setTimeout(() => setKeyCopied(false), 2000);
+  // Open this role agent's dedicated API key page (ticket db778d3b):
+  // key handling lives only there, not in this view. The hash is the
+  // navigation — App's hashchange listener picks it up and renders
+  // the key page, so refresh and a pasted link land on it too.
+  function handleOpenKeyPage() {
+    if (!projectId || !role) return;
+    window.location.hash = viewToHash('admin-onboarding-keys', `${projectId}/${role}`);
   }
 
   return (
     <div className="card">
       <p className="muted">
-        The complete package to hand out to an external role agent: its token, a live onboarding
+        The complete package to hand out to an external role agent: a live onboarding
         document, the project prompt bundle (the whole project context — purpose, workflow, roles,
         rules, and how to connect — in one shareable document), and the recommendation to open the
-        role&apos;s chat room. The token <b>is</b> included in this handoff at creation time; afterwards
-        only the masked key is shown — the full key was shown exactly once and is never stored.
-        Rotating the key below issues a fresh one, shown once.
+        role&apos;s chat room. The document and the bundle carry no key material at all —
+        API key handling lives on the agent&apos;s dedicated key page (ticket db778d3b),
+        linked below.
       </p>
       {externalProjects.length === 0 ? (
         <p className="muted">No external projects yet. Create one from the Projects view — its role agents and packages are created with it.</p>
@@ -352,65 +276,14 @@ export default function OnboardingPanel({ users, projects }: OnboardingPanelProp
           {pkg && (
             <>
               <div style={{ marginTop: 12, borderTop: '1px solid #e2e8ee', paddingTop: 12 }}>
-                <h3 className="section">1 · API key</h3>
-                {pkg.key ? (
-                  <>
-                    <p>
-                      <code>{pkg.key.masked}</code>{' '}
-                      <button
-                        type="button"
-                        className="link"
-                        onClick={() => void handleRotateKey()}
-                        disabled={rotating || loading}
-                      >
-                        {rotating ? 'Rotating…' : 'Rotate key'}
-                      </button>
-                    </p>
-                    <p className="muted">
-                      Last used: {pkg.key.last_used_at ? formatTime(pkg.key.last_used_at) : 'Never'} · Created: {formatTime(pkg.key.created_at)}
-                    </p>
-                    {confirmRotate && (
-                      <p>
-                        Rotating invalidates the old key immediately — any running agent using it
-                        stops working until its key file is updated.{' '}
-                        <button
-                          type="button"
-                          className="link"
-                          onClick={() => void handleRotateKey()}
-                          disabled={rotating || loading}
-                        >
-                          Confirm rotate
-                        </button>{' '}
-                        <button type="button" className="link" onClick={() => setConfirmRotate(false)}>
-                          Cancel
-                        </button>
-                      </p>
-                    )}
-                    {rotatedKey && (
-                      <>
-                        <p>
-                          <code>{rotatedKey}</code>{' '}
-                          <button type="button" className="link" onClick={() => void handleCopyKey()}>
-                            {keyCopied ? 'Copied' : 'Copy key'}
-                          </button>
-                        </p>
-                        <p className="muted">
-                          This is the only showing of the new key — store it in the agent&apos;s key
-                          file now. Navigating away loses it; rotating again is the only way to
-                          see a key.
-                        </p>
-                      </>
-                    )}
-                    <p className="muted">
-                      The full key was shown once when the agent was created. It is the only copy in
-                      the handoff — store it in the agent&apos;s key file, never in chat logs. To get
-                      a key on demand, rotate it here: the old key stops working and the fresh key
-                      is shown once, above.
-                    </p>
-                  </>
-                ) : (
-                  <p className="muted">No active key for this agent — create one from API keys.</p>
-                )}
+                <h3 className="section">1 · API keys</h3>
+                <p>
+                  API key handling for this agent lives on its own page — current key,
+                  rotate, and issuance history.{' '}
+                  <button type="button" className="link" onClick={handleOpenKeyPage} disabled={loading}>
+                    Manage API keys →
+                  </button>
+                </p>
               </div>
               <div style={{ marginTop: 12, borderTop: '1px solid #e2e8ee', paddingTop: 12 }}>
                 <h3 className="section">2 · Onboarding document (generated live)</h3>
