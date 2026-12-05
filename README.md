@@ -319,7 +319,7 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-635 tests in total: state machine 21, tickets 70, tasks 12, projects 26, onboarding 13, agent-readable operating rules 10, public base URL 5, auth 28,
+639 tests in total: state machine 21, tickets 70, tasks 12, projects 27, onboarding 16, agent-readable operating rules 10, public base URL 5, auth 28,
 admin 7, API keys 8, monitor 18, workflows 32, quick-create builder 12, documents 36, document tickets 16, document render 18, gantt helpers 27, admin nav 5, view hash 8, migrations 43, role lists 5, title bar 9, dashboard redesign 17, ticket detail redesign 20, projects redesign 19, tickets list redesign 18, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 4, admin users 3, theme tints 12, new ticket redesign 11, admin overview redesign 8, admin users redesign 11.
 
 ## Accounts & authentication
@@ -548,7 +548,7 @@ each sub-page owns its own form state and handlers.
   never lost silently.
 - **Onboarding:** onboarding packages for external projects, per role
   agent — masked API key, live onboarding document with Regenerate,
-  project prompt bundle, and the chat-room recommendation (see [Users split](#users-split-humans-and-agents)).
+  project prompt bundle, and the chat-room recommendation (see [Users split](#users-split-humans-and-agents)). The panel lists the roles of the project's active workflow, and the API serves a package only for a role in that workflow — a role outside it gets 404 `agent_not_found`, even when an agent account holds that role.
 - **Workflows:** the workflow list shows each workflow as a flow strip
   (state chips joined by →, terminal states green, "+N more" past
   five), the projects it is active for and how many tickets use it,
