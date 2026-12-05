@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { api } from './api';
 import type { ApiKey, OnboardingPackage } from './api';
 import { formatTime } from './helpers';
@@ -10,6 +10,12 @@ import { formatTime } from './helpers';
 // rotate action (the full fresh key is shown once, with a copy
 // button), and the issuance / rotation history (every key the agent
 // ever had, active and revoked).
+//
+// The one-time display follows the AdminApiKeys pattern (D2): the
+// fresh key closes only when the admin confirms "I have saved this
+// key" (enabled by copying first), and leaving the page with an
+// unsaved key warns instead of discarding it. D2 governs over the
+// looser D3 wording ("the same one-time display").
 //
 // Data comes from existing endpoints only — no new backend route:
 // the admin onboarding package resolves the project + role to the
@@ -33,20 +39,21 @@ export default function AgentKeyPage({
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   // The freshly rotated key: shown exactly once after a rotation,
-  // with its own copy button. Navigating away (or reloading the
-  // page) clears it — rotating again is the only way to see a key.
-  // `confirmRotate` arms the two-step confirmation: rotating
-  // invalidates the old key, so any running agent using it breaks.
+  // with its own copy button. `confirmRotate` arms the two-step
+  // confirmation: rotating invalidates the old key, so any running
+  // agent using it breaks.
   const [rotatedKey, setRotatedKey] = useState<string | null>(null);
   const [rotating, setRotating] = useState(false);
   const [confirmRotate, setConfirmRotate] = useState(false);
+  // `keyCopied` latches once the key is copied and stays latched
+  // until the key is saved: it enables "I have saved this key",
+  // and must never reset on a timer, or the confirm would
+  // re-disable itself.
   const [keyCopied, setKeyCopied] = useState(false);
-  const keyCopyTimer = useRef<number | null>(null);
-
-  // Clear the "Copied" feedback timer when the page unmounts.
-  useEffect(() => () => {
-    if (keyCopyTimer.current !== null) window.clearTimeout(keyCopyTimer.current);
-  }, []);
+  // The one-time key is unsaved until the admin confirms it: only
+  // then may the page be left without a warning.
+  const hasUnsavedKey = rotatedKey !== null;
+  const [leaving, setLeaving] = useState(false);
 
   const loadPage = useCallback(async () => {
     setLoading(true);
@@ -113,16 +120,45 @@ export default function AgentKeyPage({
       }
     }
     setKeyCopied(true);
-    if (keyCopyTimer.current !== null) window.clearTimeout(keyCopyTimer.current);
-    keyCopyTimer.current = window.setTimeout(() => setKeyCopied(false), 2000);
+  }
+
+  // "I have saved this key": the only way the one-time panel closes.
+  function handleSavedKey() {
+    setRotatedKey(null);
+    setKeyCopied(false);
+  }
+
+  // Back to onboarding: with an unsaved key, warn instead of
+  // silently discarding it.
+  function handleBack() {
+    if (hasUnsavedKey) {
+      setLeaving(true);
+      return;
+    }
+    onBack();
+  }
+
+  // "Stay and copy it": drop the warning, keep the key panel.
+  function handleStay() {
+    setLeaving(false);
+  }
+
+  // "Leave without saving": discard the key, then go back.
+  function handleLeaveAnyway() {
+    setRotatedKey(null);
+    setKeyCopied(false);
+    setLeaving(false);
+    onBack();
   }
 
   // Rotate this role agent's API key (ticket 3c34953d): the old key
   // stops working immediately, so the first click only arms the
   // confirmation and the second performs the rotation. The fresh key
-  // is shown once, below, with its own copy button; navigating away
-  // loses it. The key list is reloaded afterwards, so the old key
-  // shows as revoked in the history.
+  // is shown once, below, in the one-time panel: it closes only
+  // when the admin confirms it is saved, and leaving the page with
+  // it unsaved warns instead of discarding it. The key list is
+  // reloaded afterwards, so the old key shows as revoked in the
+  // history.
   async function handleRotateKey() {
     if (!pkg || rotating) return;
     if (!confirmRotate) {
@@ -155,7 +191,7 @@ export default function AgentKeyPage({
   return (
     <div className="card">
       <p>
-        <button type="button" className="link" onClick={onBack}>
+        <button type="button" className="link" onClick={handleBack}>
           ← Back to onboarding
         </button>
       </p>
@@ -186,7 +222,7 @@ export default function AgentKeyPage({
               type="button"
               className="link"
               onClick={() => void handleRotateKey()}
-              disabled={rotating || loading}
+              disabled={rotating || loading || rotatedKey !== null}
             >
               {rotating ? 'Rotating…' : 'Rotate key'}
             </button>
@@ -199,7 +235,7 @@ export default function AgentKeyPage({
                 type="button"
                 className="link"
                 onClick={() => void handleRotateKey()}
-                disabled={rotating || loading}
+                disabled={rotating || loading || rotatedKey !== null}
               >
                 Confirm rotate
               </button>{' '}
@@ -210,16 +246,44 @@ export default function AgentKeyPage({
           )}
           {rotatedKey && (
             <div className="keypanel">
+              <h3>New key — shown only once</h3>
+              <p className="warn">
+                Copy it now and store it in the agent&apos;s key file. If you leave this page before saving
+                it, the key is gone forever — it is never shown again.
+              </p>
+              <code>{rotatedKey}</code>
               <p>
-                <code>{rotatedKey}</code>{' '}
-                <button type="button" className="link" onClick={() => void handleCopyKey()}>
-                  {keyCopied ? 'Copied' : 'Copy key'}
+                <button type="button" className="primary" onClick={() => void handleCopyKey()}>
+                  {keyCopied ? 'Copied ✓' : 'Copy key'}
+                </button>{' '}
+                <button
+                  type="button"
+                  className="smallbtn ghost"
+                  onClick={handleSavedKey}
+                  disabled={!keyCopied}
+                >
+                  I have saved this key
                 </button>
               </p>
               <p className="muted">
-                This is the only showing of the new key — store it in the agent&apos;s key
-                file now. Navigating away loses it; rotating again is the only way to
-                see a key.
+                The Copy button enables “I have saved this key” — the panel only closes once you confirm.
+              </p>
+            </div>
+          )}
+          {leaving && (
+            <div className="keypanel">
+              <h3>You have not saved the new key yet</h3>
+              <p className="warn">
+                Leaving now loses the key forever — it was shown only once and is never stored. Copy it
+                first, then confirm “I have saved this key”.
+              </p>
+              <p>
+                <button type="button" className="primary" onClick={handleStay}>
+                  Stay and copy it
+                </button>{' '}
+                <button type="button" className="link danger" onClick={handleLeaveAnyway}>
+                  Leave without saving
+                </button>
               </p>
             </div>
           )}

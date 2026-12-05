@@ -884,16 +884,53 @@ async function main() {
     // warning names the consequence (the old key stops working).
     assert.match(page, /Confirm rotate/, 'rotation asks for confirmation');
     assert.match(page, /invalidates the old key immediately/, 'the confirmation names the consequence');
-    // One-time display: the fresh key is shown in its own block
-    // with its own copy button, and navigating away clears it.
+    // One-time display: the fresh key is shown in its own panel
+    // with its own copy button, and it closes only when the admin
+    // confirms it is saved (D2 pattern — see the test below).
     assert.match(page, /rotatedKey/, 'the page holds the one-time key in state');
     assert.match(page, /Copy key/, 'the fresh key has its own copy button');
-    assert.match(page, /only showing of the new key/, 'the display says the key is shown once');
+    assert.match(page, /New key — shown only once/, 'the display says the key is shown once');
     // History: every key, newest first, with revoked state.
     assert.match(page, /Issuance history/, 'the page shows the issuance history');
     assert.match(page, /Revoked/, 'revoked keys are marked in the history');
     // Back to the onboarding tab.
     assert.match(page, /Back to onboarding/, 'the page links back to onboarding');
+  });
+
+  await ok('the key page one-time display follows the AdminApiKeys pattern: confirm to close, warn on leaving', () => {
+    const page = readSrc('AgentKeyPage.tsx');
+    // D2 pattern: the fresh key closes only by confirming it is
+    // saved — the Reviewer ruled D2 governs over D3's looser
+    // "same one-time display" wording.
+    assert.match(page, /New key — shown only once/, 'the one-time panel names itself');
+    assert.match(page, /I have saved this key/, 'the panel closes by confirming the key is saved');
+    assert.match(page, /disabled=\{!keyCopied\}/, 'confirm is disabled until the key is copied');
+    assert.match(page, /The Copy button enables/, 'the panel explains copy enables confirm');
+    assert.match(page, /function handleSavedKey/, 'saved confirmation exists');
+    // Copied latches until saved: no timer resets it, or the
+    // confirm would re-disable itself.
+    assert.doesNotMatch(page, /keyCopyTimer/, 'no copy timer to re-disable the confirm');
+    assert.doesNotMatch(page, /setTimeout/, 'nothing resets the copied flag');
+    // Leaving with an unsaved key warns instead of silently
+    // discarding it.
+    assert.match(page, /You have not saved the new key yet/, 'the leave warning names the unsaved key');
+    assert.match(page, /Stay and copy it/, 'staying keeps the key on screen');
+    assert.match(page, /Leave without saving/, 'leaving without saving is an explicit choice');
+    // Back is intercepted while a key is unsaved; it never calls
+    // onBack directly.
+    assert.doesNotMatch(page, /onClick=\{onBack\}/, 'Back never navigates directly');
+    assert.match(page, /function handleBack/, 'Back goes through the leave check');
+    assert.match(page, /hasUnsavedKey/, 'the leave check reads the unsaved state');
+    // Rotating is disabled while a key is unsaved, so a second
+    // rotation cannot silently lose it.
+    assert.match(page, /disabled=\{rotating \|\| loading \|\| rotatedKey !== null\}/, 'Rotate is disabled while a key is unsaved');
+    // The silent clear is gone: the one-time key is only cleared
+    // by the four deliberate sites — the mount reset in loadPage,
+    // the rotation-failure path, "I have saved this key", and
+    // "Leave without saving". A fifth clear would be a silent loss
+    // coming back.
+    const clears = (page.match(/setRotatedKey\(null\)/g) || []).length;
+    assert.equal(clears, 4, `expected 4 setRotatedKey(null) calls, found ${clears}`);
   });
 
   await ok('the onboarding view shows no key material and links to the dedicated key page', () => {
