@@ -277,6 +277,31 @@ async function main() {
     assert.ok(pkg.document.markdown.includes('**In dev**'));
   });
 
+  await ok('the package returns the active agent when an older deactivated agent holds the role', async () => {
+    const db = new FakeDb();
+    const project = db.seedProject('Acme Support', 'external');
+    // The older engineer agent was deactivated; a flip provisioned a
+    // fresh one to replace it (the flip never reactivates the old
+    // one). The package must name the agent whose key still works.
+    const old = await auth.createAgent(db, {
+      username: 'acme-support-engineer', displayName: 'Acme Support Engineer', role: 'engineer', projectId: project.id,
+    });
+    assert.equal(old.ok, true, JSON.stringify(old));
+    db.users.find((u) => u.id === old.user.id).is_active = false;
+    const fresh = await auth.createAgent(db, {
+      username: 'acme-support-engineer-2', displayName: 'Acme Support Engineer', role: 'engineer', projectId: project.id,
+    });
+    assert.equal(fresh.ok, true, JSON.stringify(fresh));
+    const pkg = await onboarding.getOnboardingPackage(db, { projectId: project.id, role: 'engineer' });
+    assert.equal(pkg.ok, true, JSON.stringify(pkg));
+    assert.equal(pkg.agent.id, fresh.user.id, 'the package names the active agent, not the deactivated one');
+    assert.equal(pkg.agent.username, 'acme-support-engineer-2');
+    // The key belongs to the fresh agent: the deactivated agent's key
+    // is dead (resolveApiKey returns null for a deactivated user).
+    const freshKey = db.apiKeys.find((k) => k.user_id === fresh.user.id);
+    assert.equal(pkg.key.key_prefix, freshKey.key_prefix);
+  });
+
   await ok('Regenerate reflects a workflow edit', async () => {
     const db = new FakeDb();
     const project = db.seedProject('Acme Support', 'external');

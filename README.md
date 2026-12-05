@@ -319,7 +319,7 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-633 tests in total: state machine 21, tickets 70, tasks 12, projects 25, onboarding 12, agent-readable operating rules 10, public base URL 5, auth 28,
+635 tests in total: state machine 21, tickets 70, tasks 12, projects 26, onboarding 13, agent-readable operating rules 10, public base URL 5, auth 28,
 admin 7, API keys 8, monitor 18, workflows 32, quick-create builder 12, documents 36, document tickets 16, document render 18, gantt helpers 27, admin nav 5, view hash 8, migrations 43, role lists 5, title bar 9, dashboard redesign 17, ticket detail redesign 20, projects redesign 19, admin API keys redesign 12, workflows redesign 15, workflow editor mobile redesign 17, documents redesign 23, tickets list redesign 18, workflow duplicate 12, repo guard 4, nginx allowlist 4, admin users 3, theme tints 12, admin overview redesign 8, new ticket redesign 11, admin users redesign 11.
 
 ## Accounts & authentication
@@ -587,11 +587,15 @@ each sub-page owns its own form state and handlers.
   confirmation step, and `PATCH /api/projects/:id` does the same from
   the API. Flipping to external provisions the role agents the project
   is still missing — same roles, same username scheme, keys shown once
-  in the same success panel — and never duplicates an agent or
+  in the same success panel — and never duplicates an active agent or
   re-issues a key; flipping to internal keeps the agents and their
   keys and only stops external onboarding (both onboarding endpoints
   answer `not_external` while the project is internal). Flipping to
-  the same type is a no-op. See the design doc, ch. 18.
+  the same type is a no-op. A role whose only agent is deactivated
+  counts as missing — the deactivated agent's key is dead — so the
+  flip provisions a fresh agent with a new one-time key for that role
+  (the old agent stays deactivated; the flip never reactivates it).
+  See the design doc, ch. 18.
 - **Single-project view:** the ticket list has a project filter (all
   projects / uncategorized / one project). Picking a project shows only
   its tickets, with a one-line chip in the toolbar — the project name

@@ -644,6 +644,48 @@ async function main() {
     assert.deepEqual(keysBefore.length, 6);
   });
 
+  await ok('a deactivated role agent is replaced on re-flip; active role agents are not duplicated or re-issued', async () => {
+    const db = new FakeDb();
+    const created = await projects.createProject(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], name: 'Acme Support', description: '', type: 'external',
+      origin: 'http://129.146.97.44:3000',
+    });
+    assert.equal(created.ok, true);
+    const engineer = created.agents.find((a) => a.user.roles[0] === 'engineer');
+    const keyHashesBefore = db.apiKeys.map((k) => k.key_hash);
+    // The engineer agent is deactivated (an admin action outside the
+    // flip): its key is dead from here on, so the role counts as
+    // missing even though an agent row still exists for it.
+    db.users.find((u) => u.id === engineer.user.id).is_active = false;
+    const toInternal = await projects.updateProjectType(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: created.project.id, type: 'internal',
+    });
+    assert.equal(toInternal.ok, true);
+    const back = await projects.updateProjectType(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: created.project.id, type: 'external',
+      origin: 'http://129.146.97.44:3000',
+    });
+    assert.equal(back.ok, true, JSON.stringify(back));
+    assert.equal(back.project.type, 'external');
+    // Only the deactivated engineer role is provisioned fresh.
+    assert.equal(back.agents.length, 1);
+    assert.equal(back.agents[0].user.roles[0], 'engineer');
+    assert.notEqual(back.agents[0].user.id, engineer.user.id, 'a fresh agent, not the deactivated one');
+    // The old username is still taken, so the fresh agent takes the
+    // numeric suffix; it gets its own one-time key and onboarding.
+    assert.equal(back.agents[0].user.username, 'acme-support-engineer-2');
+    assert.ok(back.agents[0].key.startsWith('rl_'), 'the fresh agent gets a one-time key');
+    assert.ok(back.agents[0].onboarding.markdown.includes('Acme Support'), 'the fresh agent gets its onboarding package');
+    assert.equal(db.users.length, 7, 'the deactivated agent plus six live ones');
+    assert.equal(db.apiKeys.length, 7, 'one fresh key; the other five keys are untouched');
+    for (const h of keyHashesBefore) {
+      assert.ok(db.apiKeys.some((k) => k.key_hash === h), 'no original key is lost');
+    }
+    // The deactivated agent stays deactivated — the flip never
+    // reactivates it.
+    assert.equal(db.users.find((u) => u.id === engineer.user.id).is_active, false);
+  });
+
   await ok('flipping to external creates only the missing role agents', async () => {
     const db = new FakeDb();
     const created = await projects.createProject(db, {
