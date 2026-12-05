@@ -720,6 +720,37 @@ async function main() {
     assert.equal(db.apiKeys.filter((k) => k.user_id === agent.user.id).length, 1, 'no fresh key row was written');
   });
 
+  await ok('rotation is atomic on the return path: a key name over the 64-character limit returns 400 and the old key stays alive', async () => {
+    const db = new FakeDb();
+    const project = db.seedProject('Acme Support', 'external');
+    const agent = await auth.createAgent(db, {
+      username: 'acme-support-engineer', displayName: 'Acme Support Engineer', role: 'engineer', projectId: project.id,
+    });
+    assert.equal(agent.ok, true, JSON.stringify(agent));
+    const oldFullKey = agent.key;
+    // A 61-character username makes the rotation's key name
+    // `${username} key` 65 characters — over the 64-character limit
+    // — so key creation returns 400 AFTER the revoke has run. The
+    // agent predates the limit (its key was issued under a shorter
+    // name); the rotation must return the 400 without leaving it
+    // keyless. Unlike the test above, this pins the RETURN path: the
+    // failure is a returned error object, not a throw.
+    db.users.find((u) => u.id === agent.user.id).username = 'a'.repeat(61);
+    const rotated = await onboarding.rotateOnboardingKey(db, { projectId: project.id, role: 'engineer' });
+    assert.equal(rotated.ok, false);
+    assert.equal(rotated.status, 400);
+    assert.equal(rotated.error, 'bad_request');
+    assert.equal('key' in rotated, false, 'no key of any kind');
+    // The failed rotation changed nothing: the old key still works,
+    // it is still the only live key, and no fresh key row exists.
+    const who = await auth.authenticateApiKey(db, oldFullKey);
+    assert.ok(who, 'the old key still authenticates after the failed rotation');
+    const live = db.apiKeys.filter((k) => k.user_id === agent.user.id && !k.revoked_at);
+    assert.equal(live.length, 1, 'still exactly one live key');
+    assert.equal(live[0].key_prefix, auth.apiKeyPrefix(oldFullKey), 'it is the old key, not a fresh one');
+    assert.equal(db.apiKeys.filter((k) => k.user_id === agent.user.id).length, 1, 'no fresh key row was written');
+  });
+
   await ok('rotation for a workflow-outside role returns 404 and leaves the old key alone', async () => {
     const db = new FakeDb();
     const project = db.seedProject('Acme Design', 'external');
