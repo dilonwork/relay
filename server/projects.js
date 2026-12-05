@@ -158,6 +158,120 @@ async function createProject(db, { actorId, actorRoles, name, description, type,
   }
 }
 
+// Change a project's type between internal and external (ticket
+// e21dda61). Admin-only. The whole flip — the type UPDATE plus any
+// provisioning — runs in ONE transaction, aborting on failure like
+// createProject, so a project never ends up external without its
+// agents, or with agents but no type flip.
+//
+// external -> internal (decision D1): KEEP the agents and their keys.
+// The type flip itself stops external onboarding: both onboarding
+// builders return 400 not_external for an internal project, so no
+// extra code is needed here. The agents keep their project
+// assignments, their keys keep working, and in-progress tickets
+// assigned to them are undisturbed. The flip is fully reversible:
+// flipping back to external re-enables onboarding immediately,
+// because the builders generate from the live definitions on every
+// call, and the existing agents mean no duplicate provisioning.
+//
+// internal -> external (decision D2): reuse the creation branch,
+// idempotently. Same roles (the project's chosen workflow, or the
+// built-in flow when none), same username scheme
+// `<slug>-<role>` with numeric suffix, same one-time keys +
+// onboarding package in the response. Only roles that lack an agent
+// in this project get one: a role agent that already exists (flipped
+// back, or manually created) is never duplicated and its key is never
+// re-issued — keys are shown once. The prompt bundle is built only
+// when at least one agent is actually created; when every role
+// already has an agent the flip is just the type UPDATE.
+async function updateProjectType(db, { actorId, actorRoles, projectId, type, origin }) {
+  if (!actorRoles || !actorRoles.includes('admin')) {
+    return { ok: false, status: 403, error: 'wrong_role', message: 'Only an Admin may change a project type.' };
+  }
+  if (!actorId || !String(actorId).trim()) {
+    return { ok: false, status: 400, error: 'bad_request', message: 'actor_id is required.' };
+  }
+  if (!PROJECT_TYPES.includes(type)) {
+    return { ok: false, status: 400, error: 'bad_request', message: `Type must be one of: ${PROJECT_TYPES.join(', ')}.` };
+  }
+  try {
+    return await db.withTransaction(async (client) => {
+      const { rows } = await client.query(
+        'SELECT * FROM projects WHERE id = $1 FOR UPDATE',
+        [String(projectId).trim()]
+      );
+      const project = rows[0];
+      if (!project) {
+        return { ok: false, status: 404, error: 'project_not_found', message: 'Project not found.' };
+      }
+      if (project.type === type) {
+        return { ok: true, status: 200, project, agents: [] };
+      }
+      const { rows: updatedRows } = await client.query(
+        'UPDATE projects SET type = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 RETURNING *',
+        [type, project.id]
+      );
+      const updated = updatedRows[0];
+      if (type === 'internal') {
+        return { ok: true, status: 200, project: updated, agents: [] };
+      }
+      const definition = updated.workflow_id
+        ? await workflows.getWorkflowDefinition(client, updated.workflow_id)
+        : workflows.builtinDefinition();
+      const roles = workflows.flowRolesFromDefinition(definition || workflows.builtinDefinition());
+      const { rows: existingRows } = await client.query(
+        'SELECT * FROM users WHERE project_id = $1 AND kind = $2',
+        [updated.id, 'agent']
+      );
+      const missing = roles.filter((role) => !existingRows.some((u) => (u.roles || []).includes(role)));
+      if (missing.length === 0) {
+        return { ok: true, status: 200, project: updated, agents: [] };
+      }
+      // The project prompt bundle is built once per project and
+      // shared by every role agent (it is project-level, not
+      // role-level); each agent's package carries the same bundle.
+      const bundle = await onboarding.buildProjectPromptBundle(client, { projectId: updated.id, origin });
+      if (!bundle.ok) abort(bundle);
+      const slug = slugifyProjectName(updated.name);
+      const agents = [];
+      for (const role of missing) {
+        const base = `${slug}-${role}`;
+        const username = await uniqueAgentUsername(client, base);
+        if (!username) {
+          abort({ ok: false, status: 409, error: 'username_taken', message: `No free username for role agent ${base}.` });
+        }
+        const created = await auth.createAgentTx(client, {
+          username,
+          displayName: `${updated.name} ${onboarding.roleLabel(role)}`,
+          role,
+          projectId: updated.id,
+        });
+        if (!created.ok) abort(created);
+        const doc = await onboarding.buildOnboardingDocument(client, { projectId: updated.id, role });
+        if (!doc.ok) abort(doc);
+        agents.push({
+          user: created.user,
+          key: created.key,
+          onboarding: {
+            markdown: doc.document.markdown,
+            generated_at: doc.document.generated_at,
+            chat_room: doc.chat_room,
+            prompt_bundle: {
+              markdown: bundle.bundle.markdown,
+              generated_at: bundle.bundle.generated_at,
+              base_url: bundle.base_url,
+            },
+          },
+        });
+      }
+      return { ok: true, status: 200, project: updated, agents };
+    });
+  } catch (err) {
+    if (err.result) return err.result;
+    throw err;
+  }
+}
+
 // Every project with its ticket count and its agent count, oldest
 // first. The counts are cast to int so the JSON carries numbers, not
 // pg bigint strings. agent_count counts agent-kind accounts assigned
@@ -223,6 +337,7 @@ module.exports = {
   PROJECT_TYPES,
   slugifyProjectName,
   createProject,
+  updateProjectType,
   listProjects,
   getProject,
   assignTicketProject,

@@ -319,8 +319,8 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-620 tests in total: state machine 21, tickets 70, tasks 12, projects 16, onboarding 12, agent-readable operating rules 10, public base URL 5, auth 28,
-admin 7, API keys 8, monitor 18, workflows 32, quick-create builder 12, documents 36, document tickets 16, document render 18, gantt helpers 27, admin nav 5, view hash 8, migrations 43, role lists 5, title bar 9, dashboard redesign 17, ticket detail redesign 20, projects redesign 15, tickets list redesign 18, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 4, admin users 3, theme tints 12, new ticket redesign 11, admin overview redesign 8, admin users redesign 11.
+633 tests in total: state machine 21, tickets 70, tasks 12, projects 25, onboarding 12, agent-readable operating rules 10, public base URL 5, auth 28,
+admin 7, API keys 8, monitor 18, workflows 32, quick-create builder 12, documents 36, document tickets 16, document render 18, gantt helpers 27, admin nav 5, view hash 8, migrations 43, role lists 5, title bar 9, dashboard redesign 17, ticket detail redesign 20, projects redesign 19, tickets list redesign 18, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 4, admin users 3, theme tints 12, new ticket redesign 11, admin overview redesign 8, admin users redesign 11.
 
 ## Accounts & authentication
 
@@ -582,7 +582,16 @@ each sub-page owns its own form state and handlers.
   username chips. The full keys are shown once, in a distinct green
   success panel with a Copy button per key (the form is not visible at
   the same time); Done closes the panel. Creating an internal project
-  creates no agents. See the design doc, ch. 18.
+  creates no agents. An admin may change a project's type afterwards
+  (ticket e21dda61): the project card carries a change control with a
+  confirmation step, and `PATCH /api/projects/:id` does the same from
+  the API. Flipping to external provisions the role agents the project
+  is still missing — same roles, same username scheme, keys shown once
+  in the same success panel — and never duplicates an agent or
+  re-issues a key; flipping to internal keeps the agents and their
+  keys and only stops external onboarding (both onboarding endpoints
+  answer `not_external` while the project is internal). Flipping to
+  the same type is a no-op. See the design doc, ch. 18.
 - **Single-project view:** the ticket list has a project filter (all
   projects / uncategorized / one project). Picking a project shows only
   its tickets, with a one-line chip in the toolbar — the project name
@@ -939,6 +948,7 @@ log records the role actually exercised.
 | `GET` | `/api/projects` | List projects with ticket counts and agent counts |
 | `POST` | `/api/projects` | Create a project (PM or Admin); `type` internal (default) or external — external auto-creates one role agent per flow role, each with a key and onboarding package (including the shared project prompt bundle); optional `workflow_id` (a Global workflow) becomes the project's chosen workflow |
 | `GET` | `/api/projects/:id` | One project |
+| `PATCH` | `/api/projects/:id` | Change a project's type (`type` internal or external; admin only; flipping to the same type is a no-op returning the unchanged project with `agents: []`; flipping to external provisions the missing role agents, each with its key shown once; flipping to internal keeps the agents and their keys and stops external onboarding) |
 | `GET` | `/api/document-categories` | All categories, by name (seeded Prototype, Undefined) |
 | `POST` | `/api/document-categories` | Add a category (PM or Admin; duplicate name answers 409 `category_name_taken`) |
 | `GET` | `/api/documents?project_id=<id\|none>&category_id=<id>` | List documents, optionally filtered by project and category; an assigned caller only sees their project's documents |

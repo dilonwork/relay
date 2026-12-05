@@ -425,6 +425,16 @@ export const api = {
   listProjects: () => request<Project[]>('/api/projects'),
   createProject: (payload: { name: string; description: string; type?: string; workflow_id?: string | null }) =>
     request<ProjectCreation>('/api/projects', { method: 'POST', body: JSON.stringify(payload) }),
+  // Change a project's type (ticket e21dda61, admin-only): flipping to
+  // external provisions the missing role agents, each with its API key
+  // shown exactly once; flipping to internal keeps the agents and
+  // their keys and stops external onboarding. Same-type flips are a
+  // no-op returning the unchanged project with an empty agents list.
+  updateProjectType: (id: string, type: string) =>
+    request<ProjectCreation>(`/api/projects/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ type }),
+    }),
   listDocumentCategories: () => request<DocumentCategory[]>('/api/document-categories'),
   createDocumentCategory: (name: string) =>
     request<DocumentCategory>('/api/document-categories', {

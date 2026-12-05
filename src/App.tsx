@@ -166,6 +166,10 @@ export default function App() {
   // API key shown exactly once (cleared when the admin closes the
   // box or creates another project).
   const [createdAgents, setCreatedAgents] = useState<RoleAgent[] | null>(null);
+  // Heading for the one-time keys box: null means the creation
+  // heading; a type flip to external sets its own heading, since the
+  // project was switched, not created (ticket e21dda61).
+  const [createdAgentsHeading, setCreatedAgentsHeading] = useState<string | null>(null);
   const [assignProjectId, setAssignProjectId] = useState('');
 
   const [loginUsername, setLoginUsername] = useState('');
@@ -652,15 +656,48 @@ export default function App() {
       // internal one just leaves the notice.
       setCreatingProject(false);
       if (created.agents.length > 0) {
+        setCreatedAgentsHeading(null);
         setCreatedAgents(created.agents);
         setNotice(`Project created: ${created.project.name} with ${created.agents.length} role agents. Copy their API keys now — each is shown only once.`);
       } else {
         setCreatedAgents(null);
+        setCreatedAgentsHeading(null);
         setNotice(`Project created: ${created.project.name}`);
       }
       await loadProjects();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create project.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // Change a project's type (ticket e21dda61, admin-only). A flip to
+  // external provisions the missing role agents and shows their keys
+  // once, reusing the one-time keys box; any other flip just leaves
+  // a notice (the agents and keys stay when flipping to internal).
+  async function handleChangeProjectType(projectId: string, type: string) {
+    setError('');
+    setNotice('');
+    setBusy(true);
+    try {
+      const changed = await api.updateProjectType(projectId, type);
+      if (changed.agents.length > 0) {
+        setCreatedAgentsHeading('Project switched to External — role agent API keys, shown only once');
+        setCreatedAgents(changed.agents);
+        setNotice(`Project type changed to External: ${changed.agents.length} role agents created. Copy their API keys now — each is shown only once.`);
+      } else {
+        setCreatedAgents(null);
+        setCreatedAgentsHeading(null);
+        setNotice(
+          changed.project.type === 'external'
+            ? `Project type changed to External. No new role agents were needed.`
+            : `Project type changed to Internal. The role agents and their keys stay; external onboarding is stopped.`
+        );
+      }
+      await loadProjects();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to change project type.');
     } finally {
       setBusy(false);
     }
@@ -1286,13 +1323,19 @@ export default function App() {
           newProjectType={newProjectType}
           newProjectWorkflowId={newProjectWorkflowId}
           createdAgents={createdAgents}
+          createdAgentsHeading={createdAgentsHeading}
+          isAdmin={isAdmin}
           busy={busy}
           onNewProjectNameChange={setNewProjectName}
           onNewProjectDescriptionChange={setNewProjectDescription}
           onNewProjectTypeChange={setNewProjectType}
           onNewProjectWorkflowIdChange={setNewProjectWorkflowId}
           onCreateProject={handleCreateProject}
-          onClearCreatedAgents={() => setCreatedAgents(null)}
+          onChangeProjectType={handleChangeProjectType}
+          onClearCreatedAgents={() => {
+            setCreatedAgents(null);
+            setCreatedAgentsHeading(null);
+          }}
           onSelectProject={selectProject}
         />
       ) : mainView === 'new' ? (

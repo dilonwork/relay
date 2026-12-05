@@ -971,6 +971,12 @@ button.link {
 }
 .project-card:hover { border-color: var(--text); }
 .project-card.selected { border-color: var(--text); }
+/* The grid item is the wrapper: the card button fills it, and the
+   admin-only type-change control sits below it (a button cannot nest
+   inside the card button, so the control is a sibling, not a child). */
+.project-card-wrap { display: flex; flex-direction: column; gap: 6px; }
+.project-card-wrap .project-card { width: 100%; }
+.project-card-actions { display: flex; flex-direction: column; gap: 6px; padding: 0 2px; font-size: 13px; }
 .project-card-head {
   display: flex;
   justify-content: space-between;
