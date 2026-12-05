@@ -123,6 +123,7 @@ relay/
 │   ├── AdminOverview.tsx # system overview, tickets by status, audit
 │   ├── AdminUsers.tsx    # Humans/Agents tabs, create/edit, assign project, reset password, workflow responsibilities
 │   ├── OnboardingPanel.tsx # external project onboarding packages (admin only)
+│   ├── AgentKeyPage.tsx  # one role agent's dedicated API key page: current key, rotate, issuance history (admin only)
 │   ├── AdminApiKeys.tsx  # per-user API key management
 │   └── index.css
 ├── server/               # Express backend (Node.js)
@@ -319,8 +320,8 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-649 tests in total: state machine 21, tickets 70, tasks 12, projects 27, onboarding 23, agent-readable operating rules 13, public base URL 5, auth 28,
-admin 7, API keys 8, monitor 18, workflows 32, quick-create builder 12, documents 36, document tickets 16, document render 18, gantt helpers 27, admin nav 5, view hash 8, migrations 43, role lists 5, title bar 9, dashboard redesign 17, ticket detail redesign 20, projects redesign 19, admin API keys redesign 12, workflows redesign 15, workflow editor mobile redesign 17, documents redesign 23, tickets list redesign 18, workflow duplicate 12, repo guard 4, nginx allowlist 4, admin users 3, theme tints 12, admin overview redesign 8, new ticket redesign 11, admin users redesign 11.
+654 tests in total: state machine 21, tickets 70, tasks 12, projects 27, onboarding 27, agent-readable operating rules 13, public base URL 5, auth 29,
+admin 7, API keys 8, monitor 18, workflows 32, quick-create builder 12, documents 36, document tickets 16, document render 18, gantt helpers 27, admin nav 5, view hash 8, migrations 43, role lists 5, title bar 9, dashboard redesign 17, ticket detail redesign 20, projects redesign 19, tickets list redesign 18, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 4, admin users 3, theme tints 12, new ticket redesign 11, admin overview redesign 8, admin users redesign 11.
 
 ## Accounts & authentication
 
@@ -486,16 +487,17 @@ admin 7, API keys 8, monitor 18, workflows 32, quick-create builder 12, document
   Relay has no chat system.
 - **Onboarding package:** admin-only, on the Admin Onboarding sub-page
   (`GET /api/admin/projects/:id/onboarding/:role`). Per role agent it
-  shows the masked API key, a live onboarding document generated from
-  the project's current workflow and role definitions (with a
-  generated-at timestamp and a Regenerate action that re-reads the live
-  definitions — after a workflow edit, Regenerate shows the new
-  definition), the project prompt bundle (the whole project context —
-  purpose, workflow, roles, rules, and how to connect — in one
-  shareable document, same bundle for every role agent), and the
-  chat-room recommendation. The document and the bundle never contain
-  a token; the full key is only shown once, at creation. See
-  the design doc, ch. 18 and ch. 20.
+  shows a live onboarding document generated from the project's
+  current workflow and role definitions (with a generated-at timestamp
+  and a Regenerate action that re-reads the live definitions — after a
+  workflow edit, Regenerate shows the new definition), the project
+  prompt bundle (the whole project context — purpose, workflow, roles,
+  rules, and how to connect — in one shareable document, same bundle
+  for every role agent), and the chat-room recommendation — plus a link
+  to the agent's dedicated API key page. The view shows no key material
+  at all: the document and the bundle never contain a token, and the
+  masked key is not displayed here. See the design doc, ch. 18 and
+  ch. 20.
 - **Agent-readable rules and own onboarding:** any authenticated role
   agent may also read the live operating rules (`GET
   /api/operating-rules` — the work-mode rules and the standing rules,
@@ -547,8 +549,9 @@ each sub-page owns its own form state and handlers.
   API key is on screen waits for confirmation, so the one-time key is
   never lost silently.
 - **Onboarding:** onboarding packages for external projects, per role
-  agent — masked API key, live onboarding document with Regenerate,
-  project prompt bundle, and the chat-room recommendation (see [Users split](#users-split-humans-and-agents)). The panel lists the roles of the project's active workflow, and the API serves a package only for a role in that workflow — a role outside it gets 404 `agent_not_found`, even when an agent account holds that role. An admin can rotate a role agent's key from the panel (two-step confirmation; the fresh key is shown once with a copy button) — the old key stops working immediately, and the package keeps showing only the masked key.
+  agent — live onboarding document with Regenerate, project prompt bundle,
+  and the chat-room recommendation, plus a link to the agent's dedicated
+  API key page (see [Users split](#users-split-humans-and-agents)). The panel lists the roles of the project's active workflow, and the API serves a package only for a role in that workflow — a role outside it gets 404 `agent_not_found`, even when an agent account holds that role. API key handling lives only on the dedicated key page (`#/admin/onboarding/keys/<projectId>/<role>`): current key status, rotate with two-step confirmation (the fresh key is shown once with a copy button; the old key stops working immediately), and the issuance history of every key the agent ever had. The onboarding view itself shows no key material.
 - **Workflows:** the workflow list shows each workflow as a flow strip
   (state chips joined by →, terminal states green, "+N more" past
   five), the projects it is active for and how many tickets use it,

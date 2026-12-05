@@ -104,6 +104,18 @@ class FakeDb {
       );
       return { rows: matches.map((k) => ({ ...k })) };
     }
+    // revokeApiKey (the key page's rotation path, ticket db778d3b):
+    // single-key select and revoke by id.
+    if (sql.startsWith('SELECT * FROM api_keys WHERE id = $1')) {
+      const k = this.apiKeys.find((x) => x.id === params[0]);
+      return { rows: k ? [{ ...k }] : [] };
+    }
+    if (sql.startsWith('UPDATE api_keys SET revoked_at = CURRENT_TIMESTAMP WHERE id = $1')) {
+      const k = this.apiKeys.find((x) => x.id === params[0]);
+      if (!k) return { rows: [] };
+      k.revoked_at = new Date().toISOString();
+      return { rows: [{ ...k }] };
+    }
     if (sql.startsWith('SELECT * FROM api_keys WHERE user_id = $1')) {
       const matches = this.apiKeys
         .filter((k) => k.user_id === params[0])
@@ -471,6 +483,23 @@ async function main() {
     // The key row was revoked by the endpoint itself, not left to the
     // ON DELETE CASCADE of the users row.
     assert.ok(db.apiKeys[0].revoked_at);
+  });
+
+  await ok('listApiKeys returns the full issuance history, revoked rows included', async () => {
+    const db = new FakeDb();
+    const agent = await auth.createAgent(db, { username: 'worker', displayName: 'Worker', roles: ['engineer'] });
+    assert.equal(agent.ok, true);
+    const second = await auth.createApiKey(db, { userId: agent.user.id, name: 'second' });
+    assert.equal(second.ok, true);
+    // Revoke the first key: the history the dedicated key page
+    // (ticket db778d3b) shows must keep it, marked revoked.
+    const revoked = await auth.revokeApiKey(db, db.apiKeys[0].id);
+    assert.equal(revoked.ok, true);
+    const listed = await auth.listApiKeys(db, agent.user.id);
+    assert.equal(listed.ok, true);
+    assert.equal(listed.keys.length, 2, 'history holds both keys');
+    assert.ok(listed.keys[0].revoked_at, 'the first key shows as revoked');
+    assert.equal(listed.keys[1].revoked_at, null, 'the second key shows as active');
   });
 
   await ok('deleteUser refuses self-removal', async () => {

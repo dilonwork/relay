@@ -7,6 +7,10 @@
 // Hash format: '#/dashboard', '#/tickets/list', '#/tickets/gantt',
 // '#/new', '#/projects', '#/documents',
 // '#/admin/overview|users|onboarding|workflows|keys',
+// '#/admin/onboarding/keys/<projectId>/<role>' for one role agent's
+// dedicated API key page (ticket db778d3b — the project id and the
+// role ride in the hash, packed into selectedId as
+// '<projectId>/<role>'),
 // '#/ticket/<id>' for the ticket detail. Anything else (empty hash,
 // unknown segments) parses to null and the caller falls back to
 // Dashboard.
@@ -27,6 +31,7 @@ export type MainView =
   | 'projects'
   | 'documents'
   | AdminView
+  | 'admin-onboarding-keys'
   | 'detail';
 
 // The Admin tab keys, mirroring ADMIN_TABS in src/adminNav.ts (which
@@ -48,6 +53,14 @@ export function viewToHash(view: MainView, selectedId?: string | null): string {
       return '#/projects';
     case 'documents':
       return '#/documents';
+    case 'admin-onboarding-keys': {
+      // One role agent's dedicated API key page (ticket db778d3b):
+      // the project id and the role ride in selectedId, packed as
+      // '<projectId>/<role>'. Without both, the hash is not a key
+      // page — fall back to the onboarding tab.
+      if (!selectedId || !selectedId.includes('/')) return '#/admin/onboarding';
+      return `#/admin/onboarding/keys/${selectedId}`;
+    }
     case 'detail':
       // A detail without a ticket id is not a view — fall back to the
       // list, so refresh can never land on a detail with no ticket.
@@ -89,6 +102,17 @@ export function hashToView(hash: string): { view: MainView; selectedId: string |
       return { view: `admin-${second}` as MainView, selectedId: null };
     }
     return null;
+  }
+  if (
+    first === 'admin' &&
+    second === 'onboarding' &&
+    segments.length === 5 &&
+    segments[2] === 'keys' &&
+    segments[3].length > 0 &&
+    segments[4].length > 0
+  ) {
+    // One role agent's dedicated API key page (ticket db778d3b).
+    return { view: 'admin-onboarding-keys', selectedId: `${segments[3]}/${segments[4]}` };
   }
   if (first === 'ticket' && segments.length === 2 && second.length > 0) {
     return { view: 'detail', selectedId: second };

@@ -189,8 +189,15 @@ function mobileBlock(css) {
     const css = readSrc('index.css');
     assert.match(css, /\.document-markdown pre \{[^}]*overflow-x: auto;/, 'onboarding document code blocks must scroll inside the card');
     assert.match(css, /\.document-markdown table \{ display: block; max-width: 100%; overflow-x: auto; \}/, 'onboarding document tables must not overflow the page');
+    // Key material lives on the dedicated key page (ticket db778d3b),
+    // not in the onboarding view: the masked prefix renders as short
+    // inline code there, and the rotated full key sits in the
+    // break-all keypanel so it wraps instead of overflowing.
+    const page = readSrc('AgentKeyPage.tsx');
+    assert.match(page, /<code>\{activeKey\.key_prefix\}…<\/code>/, 'the masked key renders as short inline code');
+    assert.match(page, /className="keypanel"/, 'the rotated full key sits in the break-all keypanel');
     const panel = readSrc('OnboardingPanel.tsx');
-    assert.match(panel, /<code>\{pkg\.key\.masked\}<\/code>/, 'the masked key renders as short inline code');
+    assert.doesNotMatch(panel, /pkg\.key/, 'the onboarding view carries no key display to overflow');
   });
 
   console.log(`\n${passed} workflow editor mobile redesign tests passed.`);

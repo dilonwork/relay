@@ -8,6 +8,7 @@ import type { AdminTab } from './adminNav';
 import { gateView, hashToView, viewToHash } from './viewHash';
 import type { MainView } from './viewHash';
 import AdminPanel from './AdminPanel';
+import AgentKeyPage from './AgentKeyPage';
 import Dashboard from './Dashboard';
 import DocumentsPanel from './DocumentsPanel';
 import ProjectsPanel from './ProjectsPanel';
@@ -30,12 +31,29 @@ import type { TitleBarSegment } from './TitleBar';
 // group: 'admin-overview', 'admin-users', 'admin-workflows' and
 // 'admin-keys' (see src/adminNav.ts); the Admin page itself has no
 // tab switcher — the sidebar is the only way to switch sub-pages.
+// One role agent's dedicated API key page (ticket db778d3b) is a
+// further Admin view, 'admin-onboarding-keys', reached from the
+// Onboarding sub-page — it is not a sidebar tab, so it is not in
+// ADMIN_TABS; the project id and the role ride in selectedId, packed
+// as '<projectId>/<role>' (see src/viewHash.ts).
 //
 // Every view has a URL hash (see src/viewHash.ts): navigating writes
 // the hash, so refresh and a pasted link land on the same sub-page,
 // and Back/Forward step through views. The hash is not a permission —
 // a non-admin opening an Admin hash is gated back to Dashboard.
 // (The MainView union lives in viewHash.ts with the mapping.)
+
+// One role agent's dedicated API key page (ticket db778d3b): the
+// project id and the role ride in selectedId, packed as
+// '<projectId>/<role>' (see src/viewHash.ts). Null unless the view
+// is the key page and the hash carries both — the render falls back
+// to the Admin panel (onboarding tab) otherwise.
+function keyPageTarget(view: MainView, selectedId: string | null): { projectId: string; role: string } | null {
+  if (view !== 'admin-onboarding-keys' || !selectedId) return null;
+  const sep = selectedId.indexOf('/');
+  if (sep <= 0 || sep === selectedId.length - 1) return null;
+  return { projectId: selectedId.slice(0, sep), role: selectedId.slice(sep + 1) };
+}
 
 export default function App() {
   const [authState, setAuthState] = useState<'loading' | 'login' | 'setup' | 'app'>('loading');
@@ -373,9 +391,11 @@ export default function App() {
   }, [mainView]);
 
   // Same for the Admin group: entering any Admin sub-page opens it,
-  // so the sub-page nav is visible.
+  // so the sub-page nav is visible. The key page (ticket db778d3b)
+  // is an Admin view without a sidebar tab, so it is listed here
+  // explicitly rather than through isAdminView.
   useEffect(() => {
-    if (isAdminView(mainView)) {
+    if (isAdminView(mainView) || mainView === 'admin-onboarding-keys') {
       setAdminGroupOpen(true);
     }
   }, [mainView]);
@@ -969,14 +989,31 @@ export default function App() {
   // while a ticket detail is open.
   const ticketsActive =
     mainView === 'tickets-list' || mainView === 'tickets-gantt' || mainView === 'detail';
-  // The Admin nav group stays active on any Admin sub-page.
-  const adminActive = isAdminView(mainView);
+  // The Admin nav group stays active on any Admin sub-page, including
+  // the key page (ticket db778d3b), which has no sidebar tab of its
+  // own — see the keyPageTarget note above.
+  const adminActive = isAdminView(mainView) || mainView === 'admin-onboarding-keys';
+  // One role agent's dedicated API key page (ticket db778d3b): the
+  // target the hash carries, or null when it does not carry both.
+  const keyTarget = keyPageTarget(mainView, selectedId);
 
   // The title bar path for the current view (ticket 337e6a55): the path
   // IS the page title — the last segment is the current page. Mirrors
   // the view rendering below, so the bar and the panel agree.
   function titleBarSegments(): TitleBarSegment[] {
     if (mainView === 'dashboard') return [{ label: 'Dashboard' }];
+    // One role agent's dedicated API key page (ticket db778d3b): Admin
+    // / Onboarding / API keys, with the middle segment navigating back
+    // to the onboarding tab. Before the generic Admin branch below —
+    // the key page has no sidebar tab, so the generic branch would
+    // label it just 'Admin'.
+    if (mainView === 'admin-onboarding-keys' && isAdmin) {
+      return [
+        { label: 'Admin', onNavigate: () => setMainView('admin-overview') },
+        { label: 'Onboarding', onNavigate: () => setMainView('admin-onboarding') },
+        { label: 'API keys' },
+      ];
+    }
     if (adminActive && isAdmin) {
       const tab = ADMIN_TABS.find((t) => t.view === mainView);
       return [
@@ -1281,6 +1318,12 @@ export default function App() {
           counts={dashboardCounts}
           loading={dashboardLoading}
           onSelectProject={openProjectFromDashboard}
+        />
+      ) : mainView === 'admin-onboarding-keys' && isAdmin && keyTarget ? (
+        <AgentKeyPage
+          projectId={keyTarget.projectId}
+          role={keyTarget.role}
+          onBack={() => setMainView('admin-onboarding')}
         />
       ) : adminActive && isAdmin ? (
         <AdminPanel

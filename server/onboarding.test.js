@@ -168,6 +168,15 @@ class FakeDb {
         .sort((a, b) => (a.created_at < b.created_at ? -1 : 1));
       return { rows: matches.map((k) => ({ ...k })) };
     }
+    // listApiKeys (the key page's history, ticket db778d3b): every
+    // key the agent ever had, revoked rows included — unlike the
+    // package query above, there is no revoked filter here.
+    if (sql.startsWith('SELECT * FROM api_keys WHERE user_id = $1 ORDER BY')) {
+      const matches = this.apiKeys
+        .filter((k) => k.user_id === params[0])
+        .sort((a, b) => (a.created_at < b.created_at ? -1 : 1));
+      return { rows: matches.map((k) => ({ ...k })) };
+    }
     // The key-prefix lookup authenticateApiKey issues (ticket
     // 3c34953d: the rotation tests prove the old key dead and the new
     // key working through it), and the revoke + last-used updates.
@@ -831,24 +840,93 @@ async function main() {
     assert.ok(!JSON.stringify(pkg).includes(newFullKey), 'the full key lives nowhere in the package');
   });
 
-  await ok('the panel rotates the key with confirmation and shows the new key once with copy', () => {
-    const panel = readSrc('OnboardingPanel.tsx');
+  await ok('the key page data path: the package resolves the agent and the key list is the issuance history', async () => {
+    const db = new FakeDb();
+    const project = db.seedProject('Acme Support', 'external');
+    const agent = await auth.createAgent(db, {
+      username: 'acme-support-engineer', displayName: 'Acme Support Engineer', role: 'engineer', projectId: project.id,
+    });
+    assert.equal(agent.ok, true, JSON.stringify(agent));
+    // One rotation: the agent now has two keys, one revoked.
+    const rotated = await onboarding.rotateOnboardingKey(db, { projectId: project.id, role: 'engineer' });
+    assert.equal(rotated.ok, true, JSON.stringify(rotated));
+    // The key page resolves the agent through the package (which
+    // also enforces the workflow-role gate) and reads the history
+    // through the per-user key list — no new backend route.
+    const pkg = await onboarding.getOnboardingPackage(db, { projectId: project.id, role: 'engineer' });
+    assert.equal(pkg.ok, true, JSON.stringify(pkg));
+    assert.equal(pkg.agent.id, agent.user.id, 'the package names the agent');
+    const listed = await auth.listApiKeys(db, pkg.agent.id);
+    assert.equal(listed.ok, true, JSON.stringify(listed));
+    assert.equal(listed.keys.length, 2, 'history holds both keys');
+    const oldKey = listed.keys.find((k) => k.key_prefix === auth.apiKeyPrefix(agent.key));
+    const newKey = listed.keys.find((k) => k.key_prefix === rotated.key.key_prefix);
+    assert.ok(oldKey, 'the old key is in the history');
+    assert.ok(oldKey.revoked_at, 'the old key shows as revoked in the history');
+    assert.ok(newKey, 'the new key is in the history');
+    assert.equal(newKey.revoked_at, null, 'the new key shows as active');
+    assert.equal(pkg.key.key_prefix, rotated.key.key_prefix, 'the package masks the fresh key');
+  });
+
+  await ok('the dedicated key page rotates the key with confirmation and shows the new key once with copy', () => {
+    const page = readSrc('AgentKeyPage.tsx');
     const apiSrc = readSrc('api.ts');
     // The client call hits the rotate endpoint.
     assert.match(apiSrc, /rotateOnboardingKey: \(projectId: string, role: string\)/, 'api exposes rotateOnboardingKey');
     assert.match(apiSrc, /onboarding\/\$\{encodeURIComponent\(role\)\}\/rotate-key/, 'the client call hits the rotate-key endpoint');
-    // The panel calls it from the key section.
-    assert.match(panel, /api\.rotateOnboardingKey\(projectId, role\)/, 'the panel calls the rotate endpoint');
+    // The page resolves the agent through the package (which
+    // enforces the workflow-role gate) and reads the history
+    // through the per-user key list — no new backend route.
+    assert.match(page, /api\.getOnboardingPackage\(projectId, role\)/, 'the page resolves the agent through the package');
+    assert.match(page, /api\.adminListApiKeys\(/, 'the page reads the key list for history');
+    assert.match(page, /api\.rotateOnboardingKey\(projectId, role\)/, 'the page calls the rotate endpoint');
     // Two-step confirmation: the first click only arms it, and the
     // warning names the consequence (the old key stops working).
-    assert.match(panel, /Confirm rotate/, 'rotation asks for confirmation');
-    assert.match(panel, /invalidates the old key immediately/, 'the confirmation names the consequence');
+    assert.match(page, /Confirm rotate/, 'rotation asks for confirmation');
+    assert.match(page, /invalidates the old key immediately/, 'the confirmation names the consequence');
     // One-time display: the fresh key is shown in its own block
-    // with its own copy button, and a fresh load clears it.
-    assert.match(panel, /rotatedKey/, 'the panel holds the one-time key in state');
-    assert.match(panel, /Copy key/, 'the fresh key has its own copy button');
-    assert.match(panel, /setRotatedKey\(null\)/, 'a fresh load clears the one-time display');
-    assert.match(panel, /only showing of the new key/, 'the display says the key is shown once');
+    // with its own copy button, and navigating away clears it.
+    assert.match(page, /rotatedKey/, 'the page holds the one-time key in state');
+    assert.match(page, /Copy key/, 'the fresh key has its own copy button');
+    assert.match(page, /only showing of the new key/, 'the display says the key is shown once');
+    // History: every key, newest first, with revoked state.
+    assert.match(page, /Issuance history/, 'the page shows the issuance history');
+    assert.match(page, /Revoked/, 'revoked keys are marked in the history');
+    // Back to the onboarding tab.
+    assert.match(page, /Back to onboarding/, 'the page links back to onboarding');
+  });
+
+  await ok('the onboarding view shows no key material and links to the dedicated key page', () => {
+    const panel = readSrc('OnboardingPanel.tsx');
+    // No key UI left in the onboarding view: no rotate action, no
+    // one-time key state, no masked key display.
+    assert.doesNotMatch(panel, /Rotate key/, 'no rotate action in the onboarding view');
+    assert.doesNotMatch(panel, /rotatedKey/, 'no one-time key state in the onboarding view');
+    assert.doesNotMatch(panel, /pkg\.key/, 'the onboarding view never reads the package key');
+    assert.doesNotMatch(panel, /masked/, 'no masked key display in the onboarding view');
+    // Instead it links to the dedicated key page.
+    assert.match(panel, /Manage API keys/, 'the onboarding view links to the key page');
+    assert.match(panel, /viewToHash\('admin-onboarding-keys'/, 'the link goes to the key page route');
+  });
+
+  await ok('the key page route round-trips through the hash', () => {
+    const { viewToHash, hashToView } = require('../src/viewHash.ts');
+    assert.equal(viewToHash('admin-onboarding-keys', 'pid-1/engineer'), '#/admin/onboarding/keys/pid-1/engineer');
+    assert.deepEqual(hashToView('#/admin/onboarding/keys/pid-1/engineer'), { view: 'admin-onboarding-keys', selectedId: 'pid-1/engineer' });
+    assert.equal(viewToHash('admin-onboarding-keys', 'pid-1/engineer'), '#/admin/onboarding/keys/pid-1/engineer');
+    // Without both parts it is not a key page.
+    assert.equal(viewToHash('admin-onboarding-keys'), '#/admin/onboarding');
+    assert.equal(hashToView('#/admin/onboarding/keys/pid-1'), null);
+    assert.equal(hashToView('#/admin/onboarding/keys'), null);
+    assert.equal(hashToView('#/admin/onboarding/keys/pid-1/engineer/extra'), null);
+  });
+
+  await ok('App renders the key page for the key-page view', () => {
+    const app = readSrc('App.tsx');
+    assert.match(app, /import AgentKeyPage from '\.\/AgentKeyPage'/, 'App imports the key page');
+    assert.match(app, /mainView === 'admin-onboarding-keys'/, 'App renders the key page for its view');
+    assert.match(app, /keyPageTarget\(mainView, selectedId\)/, 'App parses the project and role from the hash');
+    assert.match(app, /onBack=\{\(\) => setMainView\('admin-onboarding'\)\}/, 'the key page links back to onboarding');
   });
 
   console.log(`\n${passed} onboarding package tests passed.`);
