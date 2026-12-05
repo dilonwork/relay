@@ -820,6 +820,37 @@ async function main() {
     assert.equal(db.apiKeys.length, 0);
   });
 
+  await ok('creation and flip on a narrow workflow provision agents and keys only for that workflow roles (ticket 8594dd73 D3)', async () => {
+    const incident = (db) => db.seedWorkflow({ name: 'Incident flow', roles: examples.FLOW_INCIDENT.roles, states: examples.FLOW_INCIDENT.states, transitions: examples.FLOW_INCIDENT.transitions });
+    // Direct creation on the narrow workflow: only pm and engineer
+    // get agents and keys — no agent or key for any other role.
+    const db = new FakeDb();
+    incident(db);
+    const created = await projects.createProject(db, {
+      actorId: 'pm-1', actorRoles: ['pm'], name: 'Acme Support', description: '', type: 'external', workflowId: db.workflows[0].id,
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    assert.deepEqual(created.agents.map((a) => a.user.roles[0]), ['pm', 'engineer']);
+    assert.equal(db.users.length, 2, 'no agents for roles outside the workflow');
+    assert.equal(db.apiKeys.length, 2, 'no keys for roles outside the workflow');
+    // Same for the type flip: an internal project on the narrow
+    // workflow flips to external with the same two roles only.
+    const db2 = new FakeDb();
+    incident(db2);
+    const internal = await projects.createProject(db2, {
+      actorId: 'pm-1', actorRoles: ['pm'], name: 'Acme Support', description: '', type: 'internal', workflowId: db2.workflows[0].id,
+    });
+    assert.equal(internal.ok, true);
+    const flipped = await projects.updateProjectType(db2, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: internal.project.id, type: 'external',
+      origin: 'http://129.146.97.44:3000',
+    });
+    assert.equal(flipped.ok, true, JSON.stringify(flipped));
+    assert.deepEqual(flipped.agents.map((a) => a.user.roles[0]), ['pm', 'engineer']);
+    assert.equal(db2.users.length, 2, 'no agents for roles outside the workflow');
+    assert.equal(db2.apiKeys.length, 2, 'no keys for roles outside the workflow');
+  });
+
   console.log(`\n${passed} project service tests passed.`);
 }
 

@@ -93,6 +93,21 @@ async function buildOnboardingDocument(db, { projectId, role }) {
         roles: workflow.roles || {},
       }
     : workflows.builtinDefinition();
+  // The package is only served for roles this project's workflow
+  // actually uses (ticket 8594dd73): agents created under a previous
+  // or broader workflow keep their accounts, but a role outside the
+  // workflow has no agent here — 404 agent_not_found, the same error
+  // as a missing agent. This one gate covers both the admin and the
+  // agent endpoints, since both go through getOnboardingPackage. A
+  // project with no chosen workflow falls back to the built-in
+  // definition, so it still serves all built-in roles (same as
+  // creation). Ordering: after the global role, unknown-project and
+  // not-external checks above — an invalid role is still 400
+  // bad_request; a globally-valid role that is not in this workflow
+  // is 404.
+  if (!workflows.flowRolesFromDefinition(definition).includes(role)) {
+    return { ok: false, status: 404, error: 'agent_not_found', message: `No ${roleLabel(role)} agent exists for this project.` };
+  }
   const flowName = workflow ? workflow.name : 'Built-in flow';
   const label = roleLabel(role);
   const room = chatRoomLabel(project.name, role);

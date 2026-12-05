@@ -3,10 +3,18 @@
 // The service is tested against an in-memory FakeDb implementing the same
 // { query, withTransaction } interface as server/database.js.
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const auth = require('./auth.js');
 const onboarding = require('./onboarding.js');
 const workflows = require('./workflows.js');
 const sm = require('./stateMachine.js');
+
+const SRC = path.join(__dirname, '..', 'src');
+
+function readSrc(name) {
+  return fs.readFileSync(path.join(SRC, name), 'utf8');
+}
 
 let passed = 0;
 function ok(name, fn) {
@@ -45,6 +53,43 @@ class FakeDb {
     };
     this.projects.push(p);
     return p;
+  }
+
+  // Seed a workflow row directly (bypassing the service), e.g. a
+  // custom flow a project may choose.
+  seedWorkflow({ id, name, roles, states, transitions }) {
+    const w = {
+      id: id || `test-workflow-${++this.seq}`,
+      name,
+      project_id: null,
+      roles,
+      states,
+      transitions: transitions || [],
+      created_by: 'system',
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+    this.workflows.push(w);
+    return w;
+  }
+
+  // A narrow workflow: only pm, leader and ui_ux own states — the
+  // Product Design flow from ticket 8594dd73 (Dylan's example).
+  seedProductDesignWorkflow() {
+    return this.seedWorkflow({
+      id: 'test-workflow-product-design',
+      name: 'Product Design',
+      roles: {
+        requirement: { role: 'pm', responsibilities: 'Write the requirement.' },
+        decomposing: { role: 'leader', responsibilities: 'Break the requirement into tasks.' },
+        spec_generation: { role: 'ui_ux', responsibilities: 'Generate the prototype spec.' },
+      },
+      states: [
+        { code: 'requirement', label: 'Requirement' },
+        { code: 'decomposing', label: 'Decomposing' },
+        { code: 'spec_generation', label: 'Spec generation' },
+      ],
+    });
   }
 
   // The former Default row as it stands after migration 020: an
@@ -489,6 +534,105 @@ async function main() {
     assert.equal(noAgent.ok, false);
     assert.equal(noAgent.status, 404);
     assert.equal(noAgent.error, 'agent_not_found');
+  });
+
+  await ok('a narrow workflow serves packages only for its roles; other roles get 404 agent_not_found on both endpoints', async () => {
+    const db = new FakeDb();
+    const project = db.seedProject('Acme Design', 'external');
+    const flow = db.seedProductDesignWorkflow();
+    project.workflow_id = flow.id;
+    // Agents for the workflow roles — plus an engineer agent left
+    // over from a previous, broader workflow (the case Dylan
+    // reported): the account stays, but its role is not in this
+    // workflow, so it gets no package and no key.
+    for (const role of ['pm', 'leader', 'ui_ux']) {
+      const agent = await auth.createAgent(db, {
+        username: `acme-design-${role}`, displayName: `Acme Design ${onboarding.roleLabel(role)}`, role, projectId: project.id,
+      });
+      assert.equal(agent.ok, true, JSON.stringify(agent));
+    }
+    const engineer = await auth.createAgent(db, {
+      username: 'acme-design-engineer', displayName: 'Acme Design Engineer', role: 'engineer', projectId: project.id,
+    });
+    assert.equal(engineer.ok, true, JSON.stringify(engineer));
+    // In-workflow roles get their packages, keys masked as before.
+    for (const role of ['pm', 'leader', 'ui_ux']) {
+      const pkg = await onboarding.getOnboardingPackage(db, { projectId: project.id, role });
+      assert.equal(pkg.ok, true, JSON.stringify(pkg));
+      assert.ok(pkg.key, 'an active key exists');
+      assert.equal(pkg.key.masked, `${pkg.key.key_prefix}…`);
+    }
+    // The unmapped role gets 404 on the admin endpoint — no package,
+    // no key (not even masked), no document, no bundle — even though
+    // a live agent with an active key holds that role.
+    const blocked = await onboarding.getOnboardingPackage(db, { projectId: project.id, role: 'engineer' });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.status, 404);
+    assert.equal(blocked.error, 'agent_not_found');
+    assert.equal('key' in blocked, false, 'no key of any kind');
+    assert.equal('document' in blocked, false, 'no document');
+    assert.equal('prompt_bundle' in blocked, false, 'no bundle');
+    // Same on the agent endpoint: the engineer agent asks for its
+    // own package and is refused the same way.
+    const own = await onboarding.getOwnOnboardingPackage(db, {
+      actor: db.users.find((u) => u.id === engineer.user.id), projectId: project.id, role: 'engineer',
+    });
+    assert.equal(own.ok, false);
+    assert.equal(own.status, 404);
+    assert.equal(own.error, 'agent_not_found');
+    // And the document builder itself refuses the role.
+    const doc = await onboarding.buildOnboardingDocument(db, { projectId: project.id, role: 'engineer' });
+    assert.equal(doc.ok, false);
+    assert.equal(doc.status, 404);
+    assert.equal(doc.error, 'agent_not_found');
+    // Ordering: an invalid role is still 400, not 404.
+    const badRole = await onboarding.buildOnboardingDocument(db, { projectId: project.id, role: 'superuser' });
+    assert.equal(badRole.ok, false);
+    assert.equal(badRole.status, 400);
+    assert.equal(badRole.error, 'bad_request');
+  });
+
+  await ok('a project with no chosen workflow serves the built-in roles but not roles outside them', async () => {
+    const db = new FakeDb();
+    const project = db.seedProject('Acme Support', 'external');
+    db.seedGlobalWorkflow();
+    // A ui_ux agent exists (created by hand, not by the workflow),
+    // but ui_ux owns no state in the built-in flow, so it gets no
+    // package — the fallback is the built-in definition, same as
+    // creation.
+    const uiux = await auth.createAgent(db, {
+      username: 'acme-support-ui-ux', displayName: 'Acme Support UI&UX', role: 'ui_ux', projectId: project.id,
+    });
+    assert.equal(uiux.ok, true, JSON.stringify(uiux));
+    const blocked = await onboarding.getOnboardingPackage(db, { projectId: project.id, role: 'ui_ux' });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.status, 404);
+    assert.equal(blocked.error, 'agent_not_found');
+    // A built-in role still gets its package.
+    const engineer = await auth.createAgent(db, {
+      username: 'acme-support-engineer', displayName: 'Acme Support Engineer', role: 'engineer', projectId: project.id,
+    });
+    assert.equal(engineer.ok, true, JSON.stringify(engineer));
+    const pkg = await onboarding.getOnboardingPackage(db, { projectId: project.id, role: 'engineer' });
+    assert.equal(pkg.ok, true, JSON.stringify(pkg));
+    assert.equal(pkg.workflow_name, 'Built-in flow');
+  });
+
+  await ok('the panel lists workflow roles from the active workflow, not agent roles', () => {
+    const panel = readSrc('OnboardingPanel.tsx');
+    // The role list comes from the project's active workflow,
+    // fetched with the existing endpoint.
+    assert.match(panel, /getActiveWorkflow\(projectId\)/, 'the panel fetches the active workflow');
+    assert.match(panel, /workflow \? flowRoles\(workflow\) : builtinFlowRoles\(workflows\)/, 'roles derive from the workflow, with the built-in fallback');
+    // The old derivation — roles from the project's agent accounts —
+    // is gone: agents created under a previous workflow must not
+    // surface their roles here.
+    assert.doesNotMatch(panel, /flatMap\(\(u\) => u\.roles\)/, 'roles no longer come from project agents');
+    // When the selected role leaves the workflow, the selection
+    // resets to the first workflow role.
+    assert.match(panel, /!workflowRoles\.includes\(role\)/, 'selection resets when the role leaves the list');
+    assert.match(panel, /setRole\(workflowRoles\[0\]\)/, 'reset picks the first workflow role');
+    assert.match(panel, /workflow assigns no roles/, 'the empty state names the workflow, not agents');
   });
 
   console.log(`\n${passed} onboarding package tests passed.`);

@@ -1,12 +1,36 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './api';
-import type { OnboardingPackage, Project, User } from './api';
+import type { OnboardingPackage, Project, User, Workflow } from './api';
 import { ROLE_LABELS, formatTime } from './helpers';
 import { renderMarkdownToHtml } from './documentRender';
 
 interface OnboardingPanelProps {
   users: User[];
   projects: Project[];
+}
+
+// The roles one workflow assigns, in state order — the same
+// derivation as ProjectsPanel's flowRoles and the server's
+// flowRolesFromDefinition: the distinct non-null roles in the
+// workflow's roles map, in the workflow's state order.
+function flowRoles(workflow: Workflow): string[] {
+  const seen: string[] = [];
+  for (const s of workflow.states || []) {
+    const role = workflow.roles[s.code]?.role;
+    if (role && !seen.includes(role)) seen.push(role);
+  }
+  return seen;
+}
+
+// The roles of the built-in 14-state flow, read from the Global
+// workflow that carries it (the former Default row, now an ordinary
+// Global workflow named 'Default', migration 020) — the same fallback
+// ProjectsPanel uses. When that row is gone the list is empty rather
+// than guessed; the server still derives the same list from the
+// built-in definition itself.
+function builtinFlowRoles(workflows: Workflow[]): string[] {
+  const builtin = workflows.find((w) => !w.project_id && w.name === 'Default');
+  return builtin ? flowRoles(builtin) : [];
 }
 
 // Admin sub-page: the onboarding package for one role agent of an
@@ -34,9 +58,20 @@ export default function OnboardingPanel({ users, projects }: OnboardingPanelProp
     if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
   }, []);
 
-  // The role agents of the selected project, in creation order.
+  // The role agents of the selected project, in creation order —
+  // only used to name the agent next to each role in the dropdown.
   const projectAgents = users.filter((u) => u.kind === 'agent' && u.project_id === projectId);
-  const roles = [...new Set(projectAgents.flatMap((u) => u.roles))];
+
+  // The roles of the selected project's active workflow (ticket
+  // 8594dd73): the panel lists workflow roles, not the roles of the
+  // project's agent accounts — agents created under a previous or
+  // broader workflow keep their accounts, but their roles are not in
+  // this workflow and get no package. Null while the workflow for
+  // this project is loading.
+  const [workflows, setWorkflows] = useState<Workflow[]>([]);
+  const [workflowsLoaded, setWorkflowsLoaded] = useState(false);
+  const [workflowRoles, setWorkflowRoles] = useState<string[] | null>(null);
+  const roles = workflowRoles ?? [];
 
   const loadPackage = useCallback(async (pid: string, r: string) => {
     if (!pid || !r) {
@@ -57,7 +92,51 @@ export default function OnboardingPanel({ users, projects }: OnboardingPanelProp
     }
   }, []);
 
-  // Default to the first external project and its first role agent.
+  // The workflows list is loaded when the panel mounts: it carries
+  // the Global workflow that holds the built-in flow roles, the
+  // fallback when a project has chosen no workflow.
+  async function ensureWorkflows() {
+    if (workflowsLoaded) return;
+    setWorkflowsLoaded(true);
+    try {
+      setWorkflows(await api.listWorkflows());
+    } catch {
+      setWorkflows([]);
+    }
+  }
+  useEffect(() => {
+    void ensureWorkflows();
+    // Load once on mount; the list is small and the fallback needs it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Fetch the selected project's active workflow and derive its
+  // roles; a project with no chosen workflow falls back to the
+  // built-in flow roles (same as the server). Re-runs when the
+  // workflows list loads, so the fallback is re-derived once the
+  // Global workflow that carries it is available.
+  useEffect(() => {
+    if (!projectId) {
+      setWorkflowRoles(null);
+      return;
+    }
+    let cancelled = false;
+    setWorkflowRoles(null);
+    void api
+      .getActiveWorkflow(projectId)
+      .then(({ workflow }) => {
+        if (cancelled) return;
+        setWorkflowRoles(workflow ? flowRoles(workflow) : builtinFlowRoles(workflows));
+      })
+      .catch(() => {
+        if (!cancelled) setWorkflowRoles([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId, workflows]);
+
+  // Default to the first external project and its first workflow role.
   useEffect(() => {
     if (!projectId && externalProjects.length > 0) {
       setProjectId(externalProjects[0].id);
@@ -68,6 +147,14 @@ export default function OnboardingPanel({ users, projects }: OnboardingPanelProp
       setRole(roles[0]);
     }
   }, [projectId, role, roles]);
+  // When the project or workflow changes and the selected role is no
+  // longer in the list, reset the selection to the first workflow
+  // role (ticket 8594dd73).
+  useEffect(() => {
+    if (projectId && role && workflowRoles && workflowRoles.length > 0 && !workflowRoles.includes(role)) {
+      setRole(workflowRoles[0]);
+    }
+  }, [projectId, role, workflowRoles]);
   useEffect(() => {
     if (projectId && role) void loadPackage(projectId, role);
     else setPkg(null);
@@ -168,8 +255,8 @@ export default function OnboardingPanel({ users, projects }: OnboardingPanelProp
               </select>
             </div>
           </div>
-          {roles.length === 0 && projectId && (
-            <p className="muted">This project has no role agents yet.</p>
+          {workflowRoles !== null && roles.length === 0 && projectId && (
+            <p className="muted">This project&apos;s workflow assigns no roles.</p>
           )}
           {error && <div className="banner error">{error}</div>}
           {notice && <div className="banner notice">{notice}</div>}
