@@ -554,4 +554,13 @@ export const api = {
     request<OnboardingPackage>(
       `/api/admin/projects/${encodeURIComponent(projectId)}/onboarding/${encodeURIComponent(role)}`
     ),
+  // Rotate a role agent's API key (ticket 3c34953d): revokes the
+  // agent's active key(s) and returns the fresh full key exactly
+  // once — the panel shows it once with its own copy button, then
+  // it is gone; rotating again is the only way to see a key.
+  rotateOnboardingKey: (projectId: string, role: string) =>
+    request<ApiKey>(
+      `/api/admin/projects/${encodeURIComponent(projectId)}/onboarding/${encodeURIComponent(role)}/rotate-key`,
+      { method: 'POST' }
+    ),
 };

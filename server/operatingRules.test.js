@@ -134,6 +134,18 @@ class FakeDb {
         .sort((a, b) => (a.created_at < b.created_at ? -1 : 1));
       return { rows: matches.map((k) => ({ ...k })) };
     }
+    // The key-by-id lookup and the revoke update that
+    // rotateOnboardingKey issues (ticket 3c34953d).
+    if (sql.startsWith('SELECT * FROM api_keys WHERE id = $1')) {
+      const k = this.apiKeys.find((x) => x.id === params[0]);
+      return { rows: k ? [{ ...k }] : [] };
+    }
+    if (sql.startsWith('UPDATE api_keys SET revoked_at = CURRENT_TIMESTAMP WHERE id = $1')) {
+      const k = this.apiKeys.find((x) => x.id === params[0]);
+      if (!k) return { rows: [] };
+      k.revoked_at = new Date().toISOString();
+      return { rows: [{ ...k }] };
+    }
     if (sql.startsWith('UPDATE api_keys SET last_used_at = CURRENT_TIMESTAMP WHERE id = $1')) {
       const k = this.apiKeys.find((x) => x.id === params[0]);
       if (!k) return { rows: [] };
@@ -227,6 +239,10 @@ async function main() {
   const get = (path, key) => fetch(`${base}${path}`, {
     headers: key ? { 'X-API-Key': key } : {},
   });
+  const post = (path, key) => fetch(`${base}${path}`, {
+    method: 'POST',
+    headers: key ? { 'X-API-Key': key } : {},
+  });
 
   try {
     // Two external projects, one engineer + one PM in Acme, one
@@ -258,6 +274,14 @@ async function main() {
     assert.equal(drifter.ok, true, JSON.stringify(drifter));
     const drifterKey = await auth.createApiKey(db, { userId: drifter.user.id, name: 'duty' });
     assert.equal(drifterKey.ok, true, JSON.stringify(drifterKey));
+    // An admin account for the rotate-key route tests: createAgentTx
+    // takes the roles as given (no workflow-role validation), so an
+    // agent holding only the admin role is seedable here.
+    const admin = await auth.createAgentTx(db, {
+      username: 'admin-1', displayName: 'Admin', roles: ['admin'],
+    });
+    assert.equal(admin.ok, true, JSON.stringify(admin));
+    const adminFullKey = admin.key;
 
     const engineerFullKey = engineerKey.key.key;
     const engineerPrefix = engineerKey.key.key_prefix;
@@ -349,6 +373,77 @@ async function main() {
       assert.equal(res.status, 403);
       const body = await res.json();
       assert.equal(body.error, 'forbidden');
+    });
+
+    await ok('an admin rotates a role key over HTTP: 201 with the full key once; the old keys die and the new key works', async () => {
+      const res = await post(`/api/admin/projects/${acme.id}/onboarding/engineer/rotate-key`, adminFullKey);
+      assert.equal(res.status, 201);
+      const body = await res.json();
+      assert.ok(body.key.startsWith('rl_'), 'the full key is returned');
+      assert.notEqual(body.key, engineerFullKey, 'a fresh key, not the old one');
+      assert.ok(!JSON.stringify(body).includes('key_hash'), 'no hash in the response');
+      // Both of the engineer's old keys are dead now.
+      for (const dead of [engineerFullKey, acmeEngineer.key]) {
+        const check = await get('/api/operating-rules', dead);
+        assert.equal(check.status, 401, 'the old key no longer authenticates');
+      }
+      // The fresh key works immediately.
+      const live = await get('/api/operating-rules', body.key);
+      assert.equal(live.status, 200);
+      // The admin package now masks the fresh key.
+      const pkgRes = await get(`/api/admin/projects/${acme.id}/onboarding/engineer`, adminFullKey);
+      assert.equal(pkgRes.status, 200);
+      const pkg = await pkgRes.json();
+      assert.equal(pkg.key.key_prefix, body.key_prefix);
+      assert.equal('key' in pkg.key, false, 'the package still carries only the masked key');
+    });
+
+    await ok('a role key may not rotate: the rotate endpoint is admin-only (403), and without credentials it is 401', async () => {
+      const forbidden = await post(`/api/admin/projects/${acme.id}/onboarding/pm/rotate-key`, pmKey.key.key);
+      assert.equal(forbidden.status, 403);
+      assert.equal((await forbidden.json()).error, 'forbidden');
+      const noKey = await post(`/api/admin/projects/${acme.id}/onboarding/pm/rotate-key`);
+      assert.equal(noKey.status, 401);
+      assert.equal((await noKey.json()).error, 'unauthorized');
+    });
+
+    await ok('rotation over HTTP rejects a non-external project (400) and a workflow-outside role (404)', async () => {
+      const internal = db.seedProject('Relay', 'internal');
+      const notExternal = await post(`/api/admin/projects/${internal.id}/onboarding/engineer/rotate-key`, adminFullKey);
+      assert.equal(notExternal.status, 400);
+      assert.equal((await notExternal.json()).error, 'not_external');
+      // A narrow Product Design workflow: the engineer agent exists
+      // but its role is not in the workflow.
+      const design = db.seedProject('Acme Design', 'external');
+      db.workflows.push({
+        id: 'test-workflow-product-design',
+        name: 'Product Design',
+        project_id: null,
+        roles: {
+          requirement: { role: 'pm', responsibilities: 'Write the requirement.' },
+          decomposing: { role: 'leader', responsibilities: 'Break the requirement into tasks.' },
+          spec_generation: { role: 'ui_ux', responsibilities: 'Generate the prototype spec.' },
+        },
+        states: [
+          { code: 'requirement', label: 'Requirement' },
+          { code: 'decomposing', label: 'Decomposing' },
+          { code: 'spec_generation', label: 'Spec generation' },
+        ],
+        transitions: [],
+        created_by: 'system',
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      });
+      design.workflow_id = 'test-workflow-product-design';
+      const designEngineer = await auth.createAgent(db, {
+        username: 'acme-design-engineer', displayName: 'Acme Design Engineer', role: 'engineer', projectId: design.id,
+      });
+      assert.equal(designEngineer.ok, true, JSON.stringify(designEngineer));
+      const blocked = await post(`/api/admin/projects/${design.id}/onboarding/engineer/rotate-key`, adminFullKey);
+      assert.equal(blocked.status, 404);
+      const blockedBody = await blocked.json();
+      assert.equal(blockedBody.error, 'agent_not_found');
+      assert.equal('key' in blockedBody, false, 'no key of any kind');
     });
 
     await ok('own onboarding without credentials is 401', async () => {

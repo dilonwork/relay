@@ -168,6 +168,29 @@ class FakeDb {
         .sort((a, b) => (a.created_at < b.created_at ? -1 : 1));
       return { rows: matches.map((k) => ({ ...k })) };
     }
+    // The key-prefix lookup authenticateApiKey issues (ticket
+    // 3c34953d: the rotation tests prove the old key dead and the new
+    // key working through it), and the revoke + last-used updates.
+    if (sql.startsWith('SELECT * FROM api_keys WHERE key_prefix = $1 AND revoked_at IS NULL')) {
+      const matches = this.apiKeys.filter((k) => k.key_prefix === params[0] && !k.revoked_at);
+      return { rows: matches.map((k) => ({ ...k })) };
+    }
+    if (sql.startsWith('SELECT * FROM api_keys WHERE id = $1')) {
+      const k = this.apiKeys.find((x) => x.id === params[0]);
+      return { rows: k ? [{ ...k }] : [] };
+    }
+    if (sql.startsWith('UPDATE api_keys SET revoked_at = CURRENT_TIMESTAMP WHERE id = $1')) {
+      const k = this.apiKeys.find((x) => x.id === params[0]);
+      if (!k) return { rows: [] };
+      k.revoked_at = new Date().toISOString();
+      return { rows: [{ ...k }] };
+    }
+    if (sql.startsWith('UPDATE api_keys SET last_used_at = CURRENT_TIMESTAMP WHERE id = $1')) {
+      const k = this.apiKeys.find((x) => x.id === params[0]);
+      if (!k) return { rows: [] };
+      k.last_used_at = new Date().toISOString();
+      return { rows: [{ ...k }] };
+    }
     if (sql.startsWith('SELECT id, name FROM projects WHERE workflow_id = $1')) {
       const p = this.projects.find((x) => x.workflow_id === params[0]);
       return { rows: p ? [{ id: p.id, name: p.name }] : [] };
@@ -633,6 +656,168 @@ async function main() {
     assert.match(panel, /!workflowRoles\.includes\(role\)/, 'selection resets when the role leaves the list');
     assert.match(panel, /setRole\(workflowRoles\[0\]\)/, 'reset picks the first workflow role');
     assert.match(panel, /workflow assigns no roles/, 'the empty state names the workflow, not agents');
+  });
+
+  await ok('rotation returns a fresh working key; the old key stops working and exactly one key stays live', async () => {
+    const db = new FakeDb();
+    const project = db.seedProject('Acme Support', 'external');
+    const agent = await auth.createAgent(db, {
+      username: 'acme-support-engineer', displayName: 'Acme Support Engineer', role: 'engineer', projectId: project.id,
+    });
+    assert.equal(agent.ok, true, JSON.stringify(agent));
+    const oldFullKey = agent.key;
+    const before = db.apiKeys.filter((k) => k.user_id === agent.user.id && !k.revoked_at);
+    assert.equal(before.length, 1, 'one live key before rotation');
+    const rotated = await onboarding.rotateOnboardingKey(db, { projectId: project.id, role: 'engineer' });
+    assert.equal(rotated.ok, true, JSON.stringify(rotated));
+    assert.equal(rotated.status, 201);
+    assert.ok(rotated.key.key.startsWith('rl_'), 'the full key is returned');
+    assert.notEqual(rotated.key.key, oldFullKey, 'a fresh key, not the old one');
+    assert.ok(!JSON.stringify(rotated).includes('key_hash'), 'no hash in the response');
+    // The old key is dead the moment the rotation returns.
+    assert.equal(await auth.authenticateApiKey(db, oldFullKey), null, 'the old key no longer authenticates');
+    // The new key works immediately.
+    const who = await auth.authenticateApiKey(db, rotated.key.key);
+    assert.ok(who, 'the new key authenticates');
+    assert.equal(who.username, 'acme-support-engineer');
+    // Exactly one live key afterwards: the agent is never keyless
+    // and never has two live keys.
+    const after = db.apiKeys.filter((k) => k.user_id === agent.user.id && !k.revoked_at);
+    assert.equal(after.length, 1, 'exactly one live key after rotation');
+    assert.equal(after[0].key_prefix, rotated.key.key_prefix);
+    const dead = db.apiKeys.find((k) => k.key_prefix === auth.apiKeyPrefix(oldFullKey));
+    assert.ok(dead.revoked_at, 'the old key row carries revoked_at');
+  });
+
+  await ok('rotation is atomic: a failure mid-rotation leaves the old key alive', async () => {
+    const db = new FakeDb();
+    const project = db.seedProject('Acme Support', 'external');
+    const agent = await auth.createAgent(db, {
+      username: 'acme-support-engineer', displayName: 'Acme Support Engineer', role: 'engineer', projectId: project.id,
+    });
+    assert.equal(agent.ok, true, JSON.stringify(agent));
+    const oldFullKey = agent.key;
+    // Break key creation after the revoke has run: the transaction
+    // must roll the revoke back, so the old key keeps working.
+    const realCreate = auth.createApiKey;
+    auth.createApiKey = async () => { throw new Error('injected key-creation failure'); };
+    try {
+      await assert.rejects(
+        onboarding.rotateOnboardingKey(db, { projectId: project.id, role: 'engineer' }),
+        /injected key-creation failure/
+      );
+    } finally {
+      auth.createApiKey = realCreate;
+    }
+    // The failed rotation changed nothing: the old key still works,
+    // it is still the only live key, and no fresh key row exists.
+    const who = await auth.authenticateApiKey(db, oldFullKey);
+    assert.ok(who, 'the old key still authenticates after the rollback');
+    assert.equal(who.username, 'acme-support-engineer');
+    const live = db.apiKeys.filter((k) => k.user_id === agent.user.id && !k.revoked_at);
+    assert.equal(live.length, 1, 'still exactly one live key');
+    assert.equal(live[0].key_prefix, auth.apiKeyPrefix(oldFullKey), 'it is the old key, not a fresh one');
+    assert.equal(db.apiKeys.filter((k) => k.user_id === agent.user.id).length, 1, 'no fresh key row was written');
+  });
+
+  await ok('rotation for a workflow-outside role returns 404 and leaves the old key alone', async () => {
+    const db = new FakeDb();
+    const project = db.seedProject('Acme Design', 'external');
+    const flow = db.seedProductDesignWorkflow();
+    project.workflow_id = flow.id;
+    const engineer = await auth.createAgent(db, {
+      username: 'acme-design-engineer', displayName: 'Acme Design Engineer', role: 'engineer', projectId: project.id,
+    });
+    assert.equal(engineer.ok, true, JSON.stringify(engineer));
+    const blocked = await onboarding.rotateOnboardingKey(db, { projectId: project.id, role: 'engineer' });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.status, 404);
+    assert.equal(blocked.error, 'agent_not_found');
+    assert.equal('key' in blocked, false, 'no key of any kind');
+    // The refused rotation touched nothing: the old key still works.
+    assert.ok(await auth.authenticateApiKey(db, engineer.key), 'the old key still authenticates');
+    assert.equal(db.apiKeys.filter((k) => k.user_id === engineer.user.id && !k.revoked_at).length, 1);
+    // A role inside the narrow workflow rotates fine.
+    const pm = await auth.createAgent(db, {
+      username: 'acme-design-pm', displayName: 'Acme Design PM', role: 'pm', projectId: project.id,
+    });
+    assert.equal(pm.ok, true, JSON.stringify(pm));
+    const rotated = await onboarding.rotateOnboardingKey(db, { projectId: project.id, role: 'pm' });
+    assert.equal(rotated.ok, true, JSON.stringify(rotated));
+    assert.equal(rotated.status, 201);
+  });
+
+  await ok('rotation rejects internal and unknown projects, unknown roles, and a missing or deactivated agent', async () => {
+    const db = new FakeDb();
+    const internal = db.seedProject('Relay', 'internal');
+    const external = db.seedProject('Acme Support', 'external');
+    const notExternal = await onboarding.rotateOnboardingKey(db, { projectId: internal.id, role: 'engineer' });
+    assert.equal(notExternal.ok, false);
+    assert.equal(notExternal.status, 400);
+    assert.equal(notExternal.error, 'not_external');
+    const unknownProject = await onboarding.rotateOnboardingKey(db, { projectId: 'no-such-project', role: 'engineer' });
+    assert.equal(unknownProject.ok, false);
+    assert.equal(unknownProject.status, 400);
+    assert.equal(unknownProject.error, 'unknown_project');
+    const badRole = await onboarding.rotateOnboardingKey(db, { projectId: external.id, role: 'superuser' });
+    assert.equal(badRole.ok, false);
+    assert.equal(badRole.status, 400);
+    assert.equal(badRole.error, 'bad_request');
+    const noAgent = await onboarding.rotateOnboardingKey(db, { projectId: external.id, role: 'engineer' });
+    assert.equal(noAgent.ok, false);
+    assert.equal(noAgent.status, 404);
+    assert.equal(noAgent.error, 'agent_not_found');
+    // A deactivated agent counts as missing: no key is created.
+    const agent = await auth.createAgent(db, {
+      username: 'acme-support-engineer', displayName: 'Acme Support Engineer', role: 'engineer', projectId: external.id,
+    });
+    assert.equal(agent.ok, true, JSON.stringify(agent));
+    db.users.find((u) => u.id === agent.user.id).is_active = false;
+    const keysBefore = db.apiKeys.length;
+    const deactivated = await onboarding.rotateOnboardingKey(db, { projectId: external.id, role: 'engineer' });
+    assert.equal(deactivated.ok, false);
+    assert.equal(deactivated.status, 404);
+    assert.equal(deactivated.error, 'agent_not_found');
+    assert.equal(db.apiKeys.length, keysBefore, 'no key created for a deactivated agent');
+  });
+
+  await ok('the rotated key never appears in the package, document or bundle', async () => {
+    const db = new FakeDb();
+    const project = db.seedProject('Acme Support', 'external');
+    const agent = await auth.createAgent(db, {
+      username: 'acme-support-engineer', displayName: 'Acme Support Engineer', role: 'engineer', projectId: project.id,
+    });
+    assert.equal(agent.ok, true, JSON.stringify(agent));
+    const rotated = await onboarding.rotateOnboardingKey(db, { projectId: project.id, role: 'engineer' });
+    assert.equal(rotated.ok, true, JSON.stringify(rotated));
+    const newFullKey = rotated.key.key;
+    const pkg = await onboarding.getOnboardingPackage(db, { projectId: project.id, role: 'engineer' });
+    assert.equal(pkg.ok, true, JSON.stringify(pkg));
+    assert.equal(pkg.key.masked, `${rotated.key.key_prefix}…`, 'the package now masks the fresh key');
+    assert.ok(!pkg.document.markdown.includes(newFullKey), 'the document never contains the rotated key');
+    assert.ok(!pkg.prompt_bundle.markdown.includes(newFullKey), 'the bundle never contains the rotated key');
+    assert.ok(!pkg.prompt_bundle.markdown.includes(agent.key), 'the bundle never contained the old key either');
+    assert.ok(!JSON.stringify(pkg).includes(newFullKey), 'the full key lives nowhere in the package');
+  });
+
+  await ok('the panel rotates the key with confirmation and shows the new key once with copy', () => {
+    const panel = readSrc('OnboardingPanel.tsx');
+    const apiSrc = readSrc('api.ts');
+    // The client call hits the rotate endpoint.
+    assert.match(apiSrc, /rotateOnboardingKey: \(projectId: string, role: string\)/, 'api exposes rotateOnboardingKey');
+    assert.match(apiSrc, /onboarding\/\$\{encodeURIComponent\(role\)\}\/rotate-key/, 'the client call hits the rotate-key endpoint');
+    // The panel calls it from the key section.
+    assert.match(panel, /api\.rotateOnboardingKey\(projectId, role\)/, 'the panel calls the rotate endpoint');
+    // Two-step confirmation: the first click only arms it, and the
+    // warning names the consequence (the old key stops working).
+    assert.match(panel, /Confirm rotate/, 'rotation asks for confirmation');
+    assert.match(panel, /invalidates the old key immediately/, 'the confirmation names the consequence');
+    // One-time display: the fresh key is shown in its own block
+    // with its own copy button, and a fresh load clears it.
+    assert.match(panel, /rotatedKey/, 'the panel holds the one-time key in state');
+    assert.match(panel, /Copy key/, 'the fresh key has its own copy button');
+    assert.match(panel, /setRotatedKey\(null\)/, 'a fresh load clears the one-time display');
+    assert.match(panel, /only showing of the new key/, 'the display says the key is shown once');
   });
 
   console.log(`\n${passed} onboarding package tests passed.`);

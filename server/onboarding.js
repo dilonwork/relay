@@ -341,6 +341,63 @@ async function getOnboardingPackage(db, { projectId, role, baseUrl, origin }) {
   };
 }
 
+// Rotate a role agent's API key (ticket 3c34953d): revoke the
+// agent's active key(s) and issue a fresh one, returning the full
+// key exactly once — the same "shown once" rule as creation,
+// because the server never stores the plaintext and the same key
+// cannot be revealed later. The rotation is admin-only: the route
+// lives under /api/admin, and a role agent may not rotate its own
+// key (a compromised agent could invalidate the admin's copy and
+// mint one the admin never sees).
+//
+// Gates, in order — the same as getOnboardingPackage: the global
+// role check, unknown project and not-external answers come from
+// buildOnboardingDocument, which also enforces the workflow-role
+// gate (ticket 8594dd73): a role outside the project's active
+// workflow is 404 agent_not_found, never served a key. The
+// onboarding package itself is unchanged by a rotation: it keeps
+// carrying only the masked prefix afterwards.
+//
+// The revoke + create run in ONE transaction, so the agent is never
+// keyless and never has two live keys afterwards. The agent lookup
+// runs inside the transaction too, so a deactivated agent counts as
+// missing here as well (its key is dead). No audit table is written:
+// the issuance is recorded by the api_keys rows themselves — the new
+// key row (created_at = when, user_id = which role agent) and the
+// old key row (revoked_at = when the old key died). WHO pressed the
+// button is not recorded, same as the existing key endpoints; if
+// per-admin attribution is wanted, that is a separate ticket.
+async function rotateOnboardingKey(db, { projectId, role }) {
+  const doc = await buildOnboardingDocument(db, { projectId, role });
+  if (!doc.ok) return doc;
+  return db.withTransaction(async (client) => {
+    const { rows: agents } = await client.query(
+      `SELECT * FROM users WHERE kind = 'agent' AND project_id = $1 ORDER BY created_at ASC, id ASC`,
+      [doc.project.id]
+    );
+    // Same oldest-active-wins rule as getOnboardingPackage: a
+    // deactivated agent is skipped even when it is the oldest one
+    // for the role.
+    const agent = agents.find((u) => u.is_active && (u.roles || []).includes(role));
+    if (!agent) {
+      return { ok: false, status: 404, error: 'agent_not_found', message: `No ${roleLabel(role)} agent exists for this project.` };
+    }
+    const { rows: activeKeys } = await client.query(
+      `SELECT * FROM api_keys WHERE user_id = $1 AND revoked_at IS NULL`,
+      [agent.id]
+    );
+    for (const keyRow of activeKeys) {
+      const revoked = await auth.revokeApiKey(client, keyRow.id);
+      if (!revoked.ok) return revoked;
+    }
+    const created = await auth.createApiKey(client, { userId: agent.id, name: `${agent.username} key` });
+    if (!created.ok) return created;
+    // The full key is returned exactly once, here. It is never
+    // stored, written into any document, or logged.
+    return { ok: true, status: 201, key: created.key };
+  });
+}
+
 // The operating rules as the agent API serves them (ticket 9a6ad11b):
 // the two rule sets, read live from server/operatingRules.js — the
 // single source — with ids and text, nothing else. Fresh objects on
@@ -381,6 +438,7 @@ module.exports = {
   buildOnboardingDocument,
   buildProjectPromptBundle,
   getOnboardingPackage,
+  rotateOnboardingKey,
   getOperatingRules,
   getOwnOnboardingPackage,
 };

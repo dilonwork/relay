@@ -957,6 +957,28 @@ app.get('/api/admin/projects/:id/onboarding/:role', async (req, res) => {
   }
 });
 
+// Rotate a role agent's API key (ticket 3c34953d): revoke the
+// agent's active key(s) and issue a fresh one, returning the full
+// key exactly once (201, same shape as POST
+// /api/admin/users/:id/api-keys). Admin only (the /api/admin router
+// enforces it); the service enforces the project and role gates.
+// The onboarding package is unchanged by a rotation — it keeps
+// carrying only the masked prefix afterwards — and the full key
+// lives only in this response and the panel's one-time display,
+// never in any document, bundle or log.
+app.post('/api/admin/projects/:id/onboarding/:role/rotate-key', async (req, res) => {
+  try {
+    const result = await onboarding.rotateOnboardingKey(db, {
+      projectId: req.params.id,
+      role: req.params.role,
+    });
+    if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
+    res.status(201).json(result.key);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 if (require.main === module) {
   const PORT = Number(process.env.BACKEND_PORT) || 8890;
   app.listen(PORT, () => console.log(`Relay backend listening on port ${PORT}`));
