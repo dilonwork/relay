@@ -357,6 +357,17 @@ async function getOnboardingPackage(db, { projectId, role, baseUrl, origin }) {
 // workflow is 404 agent_not_found, never served a key. The
 // onboarding package itself is unchanged by a rotation: it keeps
 // carrying only the masked prefix afterwards.
+// Abort the rotation transaction, carrying the service result out:
+// returning an error object from inside withTransaction would commit
+// the partial state (the old key already revoked, no fresh key), so
+// a failed step throws and the outer catch turns it back into the
+// result — the same pattern as abort() in server/projects.js.
+function abort(result) {
+  const err = new Error(result.message || result.error);
+  err.result = result;
+  throw err;
+}
+
 //
 // The revoke + create run in ONE transaction, so the agent is never
 // keyless and never has two live keys afterwards. The agent lookup
@@ -370,32 +381,42 @@ async function getOnboardingPackage(db, { projectId, role, baseUrl, origin }) {
 async function rotateOnboardingKey(db, { projectId, role }) {
   const doc = await buildOnboardingDocument(db, { projectId, role });
   if (!doc.ok) return doc;
-  return db.withTransaction(async (client) => {
-    const { rows: agents } = await client.query(
-      `SELECT * FROM users WHERE kind = 'agent' AND project_id = $1 ORDER BY created_at ASC, id ASC`,
-      [doc.project.id]
-    );
-    // Same oldest-active-wins rule as getOnboardingPackage: a
-    // deactivated agent is skipped even when it is the oldest one
-    // for the role.
-    const agent = agents.find((u) => u.is_active && (u.roles || []).includes(role));
-    if (!agent) {
-      return { ok: false, status: 404, error: 'agent_not_found', message: `No ${roleLabel(role)} agent exists for this project.` };
-    }
-    const { rows: activeKeys } = await client.query(
-      `SELECT * FROM api_keys WHERE user_id = $1 AND revoked_at IS NULL`,
-      [agent.id]
-    );
-    for (const keyRow of activeKeys) {
-      const revoked = await auth.revokeApiKey(client, keyRow.id);
-      if (!revoked.ok) return revoked;
-    }
-    const created = await auth.createApiKey(client, { userId: agent.id, name: `${agent.username} key` });
-    if (!created.ok) return created;
-    // The full key is returned exactly once, here. It is never
-    // stored, written into any document, or logged.
-    return { ok: true, status: 201, key: created.key };
-  });
+  try {
+    return await db.withTransaction(async (client) => {
+      const { rows: agents } = await client.query(
+        `SELECT * FROM users WHERE kind = 'agent' AND project_id = $1 ORDER BY created_at ASC, id ASC`,
+        [doc.project.id]
+      );
+      // Same oldest-active-wins rule as getOnboardingPackage: a
+      // deactivated agent is skipped even when it is the oldest one
+      // for the role.
+      const agent = agents.find((u) => u.is_active && (u.roles || []).includes(role));
+      if (!agent) {
+        return { ok: false, status: 404, error: 'agent_not_found', message: `No ${roleLabel(role)} agent exists for this project.` };
+      }
+      const { rows: activeKeys } = await client.query(
+        `SELECT * FROM api_keys WHERE user_id = $1 AND revoked_at IS NULL`,
+        [agent.id]
+      );
+      for (const keyRow of activeKeys) {
+        const revoked = await auth.revokeApiKey(client, keyRow.id);
+        // A failed revoke must abort, not return: returning would
+        // commit the revokes already done and leave the agent with
+        // fewer live keys than it started with.
+        if (!revoked.ok) abort(revoked);
+      }
+      const created = await auth.createApiKey(client, { userId: agent.id, name: `${agent.username} key` });
+      // A failed create must abort, not return: returning would
+      // commit the revoke above and leave the agent keyless.
+      if (!created.ok) abort(created);
+      // The full key is returned exactly once, here. It is never
+      // stored, written into any document, or logged.
+      return { ok: true, status: 201, key: created.key };
+    });
+  } catch (err) {
+    if (err.result) return err.result;
+    throw err;
+  }
 }
 
 // The operating rules as the agent API serves them (ticket 9a6ad11b):
