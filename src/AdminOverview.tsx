@@ -128,6 +128,48 @@ export default function AdminOverview({
           <button type="button" className="link" onClick={() => setShowEmpty(!showEmpty)}>
             {showEmpty ? 'Hide empty states' : 'Show empty states'}
           </button>
+          <h3 className="section">Onboarding sync</h3>
+          {!overview.onboarding_sync || overview.onboarding_sync.projects.length === 0 ? (
+            <p className="muted">No projects recorded yet.</p>
+          ) : (
+            overview.onboarding_sync.projects.map((entry) => (
+              <div key={entry.project.id}>
+                <div className="grouphead">{entry.project.name.toUpperCase()}</div>
+                <p className="muted">
+                  Current version: <code>{entry.version || '—'}</code> · {entry.counts.stale} stale ·{' '}
+                  {entry.counts.current} current · {entry.counts.never_recorded} never synced
+                </p>
+                {entry.stale.length === 0 ? (
+                  <p className="muted">No stale agents.</p>
+                ) : (
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Agent</th>
+                        <th>Role</th>
+                        <th>Synced version</th>
+                        <th>Synced at</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {entry.stale.map((agent) => (
+                        <tr key={`${agent.user_id}-${agent.role}`}>
+                          <td title={agent.user_id}>
+                            {resolveUserName(overview.users.list, agent.user_id)}
+                          </td>
+                          <td>{ROLE_LABELS[agent.role] || agent.role}</td>
+                          <td>
+                            <code>{agent.synced_version || '—'}</code>
+                          </td>
+                          <td>{agent.synced_at ? formatTime(agent.synced_at) : 'Never'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            ))
+          )}
           <h3 className="section">Recent audit entries</h3>
           {overview.transitions.recent.length === 0 ? (
             <p className="muted">No transitions recorded yet.</p>

@@ -320,8 +320,8 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-655 tests in total: state machine 21, tickets 70, tasks 12, projects 27, onboarding 28, agent-readable operating rules 13, public base URL 5, auth 29,
-admin 7, API keys 8, monitor 18, workflows 32, quick-create builder 12, documents 36, document tickets 16, document render 18, gantt helpers 27, admin nav 5, view hash 8, migrations 43, role lists 5, title bar 9, dashboard redesign 17, ticket detail redesign 20, projects redesign 19, tickets list redesign 18, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 4, admin users 3, theme tints 12, new ticket redesign 11, admin overview redesign 8, admin users redesign 11.
+671 tests in total: state machine 21, tickets 75, tasks 12, projects 27, onboarding 36, agent-readable operating rules 13, public base URL 5, auth 29,
+admin 8, API keys 8, monitor 18, workflows 32, quick-create builder 12, documents 36, document tickets 16, document render 18, gantt helpers 27, admin nav 5, view hash 8, migrations 44, role lists 5, title bar 9, dashboard redesign 17, ticket detail redesign 20, projects redesign 19, tickets list redesign 18, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 4, admin users 3, theme tints 12, new ticket redesign 11, admin overview redesign 9, admin users redesign 11.
 
 ## Accounts & authentication
 
@@ -405,7 +405,14 @@ admin 7, API keys 8, monitor 18, workflows 32, quick-create builder 12, document
   dependency is unmet), and 403 `file_conflict` when the ticket's files
   overlap an in-progress ticket (`in_dev`, `in_review` or `in_test`).
   Both responses are human-readable and carry a `blocking` array naming
-  the blocking tickets and files. The frontend has a Claimable tab
+  the blocking tickets and files. A second exception (ch. 18, ticket
+  474f772a): a claim carries the onboarding version the agent last read
+  (`onboarding_version` in the claim body), and an agent holding a stale
+  copy cannot claim new work — 403 `onboarding_stale`, carrying the
+  current version so the agent re-fetches and retries. An agent that
+  never recorded a version is grandfathered, not blocked. Transitions
+  accept the same optional version and record it when it matches the
+  current one, but never block mid-work. The frontend has a Claimable tab
   for this queue. The tab is not redundant with the status tabs: a status
   tab lists every ticket in that state, while Claimable lists only the
   tickets the caller can claim by role (merged across roles for
@@ -494,7 +501,12 @@ admin 7, API keys 8, monitor 18, workflows 32, quick-create builder 12, document
   prompt bundle (the whole project context — purpose, workflow, roles,
   rules, and how to connect — in one shareable document, same bundle
   for every role agent), and the chat-room recommendation — plus a link
-  to the agent's dedicated API key page. The view shows no key material
+  to the agent's dedicated API key page. The document and the bundle
+  carry a **Version** line: the first 12 hex characters of the SHA-256
+  fingerprint of the workflow definition, the operating rules, and the
+  project (ticket 474f772a) — any workflow, rules, or project change
+  changes the version, so the claim gate can tell a stale copy from a
+  fresh one. The view shows no key material
   at all: the document and the bundle never contain a token, and the
   masked key is not displayed here. See the design doc, ch. 18 and
   ch. 20.
@@ -531,7 +543,11 @@ each sub-page owns its own form state and handlers.
   (Active / Done groups; zero-count states behind a "Show empty
   states" toggle; clarification states amber with a warning mark when
   they hold tickets; clicking a status row opens the Tickets list
-  filtered to that status), and the most recent audit entries with the
+  filtered to that status), an Onboarding sync section (ticket 474f772a:
+  per project the current onboarding version, the agents whose recorded
+  version is stale, and the stale / current / never-recorded counts —
+  an agent that never recorded a version is listed as never-recorded,
+  not stale), and the most recent audit entries with the
   actor's display name (short id fallback) plus result chips (All /
   Applied / Rejected) and a role select.
 - **Users:** Humans / Agents subtabs (see [Users split](#users-split-humans-and-agents)):

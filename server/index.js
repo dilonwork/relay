@@ -204,6 +204,9 @@ app.post('/api/tickets/:id/transitions', async (req, res) => {
       reason: req.body ? req.body.reason : undefined,
       handoff: req.body ? req.body.handoff : undefined,
       artifacts: req.body ? req.body.artifacts : undefined,
+      // The onboarding version the caller works from (ticket 474f772a):
+      // recorded when it matches the current fingerprint, never blocks.
+      onboardingVersion: req.body ? req.body.onboarding_version : undefined,
       // An account assigned to one project may not transition tickets
       // of any other project (403 out_of_scope, audited).
       assignedProjectId: req.user.project_id,
@@ -223,6 +226,10 @@ app.post('/api/tickets/:id/claim', async (req, res) => {
     const result = await tickets.claimTicket(db, req.params.id, {
       actorId: req.user.id,
       actorRoles: req.user.roles,
+      // The onboarding version the caller works from (ticket 474f772a):
+      // a stale version is 403 onboarding_stale with the current
+      // version, so the caller knows what to re-fetch.
+      onboardingVersion: req.body ? req.body.onboarding_version : undefined,
       // An account assigned to one project may not claim tickets of
       // any other project (403 out_of_scope).
       assignedProjectId: req.user.project_id,
@@ -231,10 +238,13 @@ app.post('/api/tickets/:id/claim', async (req, res) => {
       // A claim blocked by sequencing or files (ticket d9f355b4)
       // carries the structured block, so an API caller can see which
       // tickets and files stand in the way without parsing the message.
+      // A stale onboarding version (ticket 474f772a) carries the
+      // current version the same way.
       return res.status(result.status).json({
         error: result.error,
         message: result.message,
         ...(result.blocking ? { blocking: result.blocking } : {}),
+        ...(result.current_version ? { current_version: result.current_version } : {}),
       });
     }
     res.json({ ticket: result.ticket, transition: result.transition });

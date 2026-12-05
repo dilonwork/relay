@@ -297,6 +297,21 @@ export interface AdminOverview {
   users: { count: number; list: User[] };
   tickets: { total: number; byStatus: Record<string, number> };
   transitions: { total: number; recent: Transition[] };
+  onboarding_sync: {
+    projects: {
+      project: { id: string; name: string };
+      version: string | null;
+      stale: {
+        user_id: string;
+        username: string | null;
+        role: string;
+        synced_version: string | null;
+        synced_at: string | null;
+        stale: boolean;
+      }[];
+      counts: { total: number; stale: number; current: number; never_recorded: number };
+    }[];
+  };
   db: { ok: boolean };
 }
 

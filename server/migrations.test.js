@@ -472,6 +472,25 @@ async function main() {
     assert.ok(sql.includes('END IF;'), '028: guard must close with END IF');
   });
 
+  await ok('migration 029 creates agent_onboarding_sync with a unique (project, agent, role) and the never-recorded state', async () => {
+    const sql = readMigration('029_create_agent_onboarding_sync.sql');
+    assert.ok(sql.includes('CREATE TABLE IF NOT EXISTS agent_onboarding_sync'), '029: missing agent_onboarding_sync table');
+    assert.ok(sql.includes('project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE'), '029: missing project FK');
+    assert.ok(sql.includes('user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE'), '029: missing user FK');
+    assert.ok(sql.includes('role TEXT NOT NULL'), '029: missing role column');
+    // synced_version is nullable by design: NULL means never recorded
+    // (grandfathered, treated as current), not stale.
+    assert.ok(sql.includes('synced_version TEXT'), '029: missing synced_version column');
+    assert.ok(!sql.includes('synced_version TEXT NOT NULL'), '029: synced_version must stay nullable');
+    assert.ok(sql.includes('synced_at TIMESTAMPTZ'), '029: missing synced_at column');
+    assert.ok(sql.includes('PRIMARY KEY (project_id, user_id, role)'), '029: missing the (project, agent, role) primary key');
+    // Backfill: one row per existing (project, role agent), NULL
+    // version — existing agents are grandfathered, not blocked.
+    assert.ok(sql.includes('INSERT INTO agent_onboarding_sync (project_id, user_id, role)'), '029: missing backfill INSERT');
+    assert.ok(sql.includes('unnest(u.roles) AS r(role)'), '029: backfill must expand each agent role into its own row');
+    assert.ok(sql.includes('ON CONFLICT (project_id, user_id, role) DO NOTHING'), '029: backfill must be a no-op on re-run');
+  });
+
   await ok('migration 015 creates documents and document_categories, seeded with Prototype and Undefined', async () => {
     const sql = readMigration('015_create_documents.sql');
     assert.ok(sql.includes('CREATE TABLE IF NOT EXISTS document_categories'), '015: missing document_categories table');

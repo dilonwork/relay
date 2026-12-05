@@ -4,6 +4,7 @@
 // { query, withTransaction } interface as server/database.js.
 const assert = require('node:assert/strict');
 const tickets = require('./tickets.js');
+const onboarding = require('./onboarding.js');
 const workflows = require('./workflows.js');
 const sm = require('./stateMachine.js');
 const examples = require('./workflowExamples.js');
@@ -30,9 +31,10 @@ class FakeDb {
       { id: 'cat-undef', name: 'Undefined', created_by: 'system', created_at: '2026-11-12T00:00:01.000Z' },
     ];
     this.projects = [
-      { id: 'proj-1', name: 'WebTracker', description: '', workflow_id: null },
-      { id: 'proj-2', name: 'Drydock', description: '', workflow_id: null },
+      { id: 'proj-1', name: 'WebTracker', description: '', type: 'external', workflow_id: null },
+      { id: 'proj-2', name: 'Drydock', description: '', type: 'external', workflow_id: null },
     ];
+    this.syncRows = [];
     this.seq = 0;
   }
 
@@ -62,7 +64,7 @@ class FakeDb {
   // ticket): only id and status matter to the duplicate check.
   // depends_on / files default to empty (ticket d9f355b4): a seeded
   // ticket carries no plan unless the test says so.
-  seedTicket({ id, status = 'requirement', depends_on = [], files = [], workflow_id = null }) {
+  seedTicket({ id, status = 'requirement', depends_on = [], files = [], workflow_id = null, project_id = null }) {
     const row = {
       id: id || `ticket-${++this.seq}`,
       title: 'Seed ticket',
@@ -72,7 +74,7 @@ class FakeDb {
       assignee_id: null,
       developer_id: null,
       description: '',
-      project_id: null,
+      project_id,
       workflow_id,
       depends_on: [...depends_on],
       files: [...files],
@@ -310,11 +312,43 @@ class FakeDb {
       const w = this.workflows.find((x) => x.id === params[0]);
       return { rows: w ? [{ ...w }] : [] };
     }
+    // Onboarding sync state (ticket 474f772a): one row per
+    // (project, agent, role); the upsert records the version the
+    // agent last reported.
+    if (sql.startsWith('SELECT * FROM agent_onboarding_sync WHERE project_id = $1')) {
+      const row = this.syncRows.find(
+        (r) => r.project_id === params[0] && r.user_id === params[1] && r.role === params[2]
+      );
+      return { rows: row ? [{ ...row }] : [] };
+    }
+    if (sql.startsWith('INSERT INTO agent_onboarding_sync')) {
+      const now = new Date().toISOString();
+      let row = this.syncRows.find(
+        (r) => r.project_id === params[0] && r.user_id === params[1] && r.role === params[2]
+      );
+      if (row) {
+        row.synced_version = params[3];
+        row.synced_at = now;
+        row.updated_at = now;
+      } else {
+        row = {
+          project_id: params[0],
+          user_id: params[1],
+          role: params[2],
+          synced_version: params[3],
+          synced_at: now,
+          created_at: now,
+          updated_at: now,
+        };
+        this.syncRows.push(row);
+      }
+      return { rows: [{ ...row }] };
+    }
     throw new Error(`FakeDb: unhandled query: ${sql}`);
   }
 
   async withTransaction(fn) {
-    const snap = JSON.stringify({ tickets: this.tickets, transitions: this.transitions, documents: this.documents, tasks: this.tasks });
+    const snap = JSON.stringify({ tickets: this.tickets, transitions: this.transitions, documents: this.documents, tasks: this.tasks, syncRows: this.syncRows });
     try {
       return await fn(this);
     } catch (err) {
@@ -323,6 +357,7 @@ class FakeDb {
       this.transitions = restored.transitions;
       this.documents = restored.documents;
       this.tasks = restored.tasks;
+      this.syncRows = restored.syncRows;
       throw err;
     }
   }
@@ -2215,6 +2250,96 @@ async function main() {
     });
     assert.equal(cancelled.ok, true);
     assert.equal(cancelled.ticket.status, 'cancelled');
+  });
+
+  await ok('onboarding sync (ticket 474f772a): a stale reported version blocks the claim with the current version', async () => {
+    const db = new FakeDb();
+    db.seedActiveWorkflow('proj-1');
+    const ticket = db.seedTicket({ status: 'pending_dev', project_id: 'proj-1' });
+    const current = await onboarding.computeOnboardingVersion(db, 'proj-1');
+    assert.equal(current.ok, true, JSON.stringify(current));
+    const blocked = await tickets.claimTicket(db, ticket.id, {
+      actorId: 'dev-2', actorRoles: ['engineer'], onboardingVersion: 'deadbeef0000',
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.status, 403);
+    assert.equal(blocked.error, 'onboarding_stale');
+    assert.equal(blocked.current_version, current.version);
+    assert.ok(blocked.message.includes(current.version), 'the agent is told the current version to fetch');
+    // The ticket is still unassigned: the block happens before the update.
+    const stored = await tickets.getTicket(db, ticket.id);
+    assert.equal(stored.assignee_id, null);
+  });
+
+  await ok('onboarding sync (ticket 474f772a): a matching reported version claims and records the sync row', async () => {
+    const db = new FakeDb();
+    db.seedActiveWorkflow('proj-1');
+    const ticket = db.seedTicket({ status: 'pending_dev', project_id: 'proj-1' });
+    const current = await onboarding.computeOnboardingVersion(db, 'proj-1');
+    const res = await tickets.claimTicket(db, ticket.id, {
+      actorId: 'dev-2', actorRoles: ['engineer'], onboardingVersion: current.version,
+    });
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(res.ticket.assignee_id, 'dev-2');
+    const row = await onboarding.getSyncRow(db, { projectId: 'proj-1', userId: 'dev-2', role: 'engineer' });
+    assert.ok(row, 'the sync row is recorded');
+    assert.equal(row.synced_version, current.version);
+  });
+
+  await ok('onboarding sync (ticket 474f772a): a stored stale version blocks a version-less claim until re-sync', async () => {
+    const db = new FakeDb();
+    db.seedActiveWorkflow('proj-1');
+    const ticket = db.seedTicket({ status: 'pending_dev', project_id: 'proj-1' });
+    const current = await onboarding.computeOnboardingVersion(db, 'proj-1');
+    await onboarding.recordSyncVersion(db, {
+      projectId: 'proj-1', userId: 'dev-2', role: 'engineer', version: 'deadbeef0000',
+    });
+    const blocked = await tickets.claimTicket(db, ticket.id, { actorId: 'dev-2', actorRoles: ['engineer'] });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.error, 'onboarding_stale');
+    // Re-syncing (reporting the current version) unblocks the claim.
+    const unblocked = await tickets.claimTicket(db, ticket.id, {
+      actorId: 'dev-2', actorRoles: ['engineer'], onboardingVersion: current.version,
+    });
+    assert.equal(unblocked.ok, true, JSON.stringify(unblocked));
+    assert.equal(unblocked.ticket.assignee_id, 'dev-2');
+  });
+
+  await ok('onboarding sync (ticket 474f772a): no version and no row is grandfathered, and a ticket without a project skips the gate', async () => {
+    const db = new FakeDb();
+    db.seedActiveWorkflow('proj-1');
+    const ticket = db.seedTicket({ status: 'pending_dev', project_id: 'proj-1' });
+    const res = await tickets.claimTicket(db, ticket.id, { actorId: 'dev-2', actorRoles: ['engineer'] });
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(db.syncRows.length, 0, 'grandfathered: no version is written');
+    const noProject = db.seedTicket({ status: 'pending_dev' });
+    const plain = await tickets.claimTicket(db, noProject.id, { actorId: 'dev-3', actorRoles: ['engineer'] });
+    assert.equal(plain.ok, true, JSON.stringify(plain));
+  });
+
+  await ok('onboarding sync (ticket 474f772a): a transition records a matching version and never blocks mid-work', async () => {
+    const db = new FakeDb();
+    db.seedActiveWorkflow('proj-1');
+    const current = await onboarding.computeOnboardingVersion(db, 'proj-1');
+    // A stale version on a transition is ignored, never blocks, never writes.
+    const stale = db.seedTicket({ status: 'pending_dev', project_id: 'proj-1' });
+    const movedStale = await tickets.transitionTicket(db, stale.id, {
+      actorId: 'dev-2', actorRoles: ['engineer'], toStatus: 'in_dev',
+      reason: '', handoff: '', onboardingVersion: 'deadbeef0000',
+    });
+    assert.equal(movedStale.ok, true, JSON.stringify(movedStale));
+    assert.equal(movedStale.ticket.status, 'in_dev');
+    assert.equal(db.syncRows.length, 0);
+    // A current version on a transition is recorded.
+    const fresh = db.seedTicket({ status: 'pending_dev', project_id: 'proj-1' });
+    const moved = await tickets.transitionTicket(db, fresh.id, {
+      actorId: 'dev-2', actorRoles: ['engineer'], toStatus: 'in_dev',
+      reason: '', handoff: '', onboardingVersion: current.version,
+    });
+    assert.equal(moved.ok, true, JSON.stringify(moved));
+    const row = await onboarding.getSyncRow(db, { projectId: 'proj-1', userId: 'dev-2', role: 'engineer' });
+    assert.ok(row, 'the transition recorded the version');
+    assert.equal(row.synced_version, current.version);
   });
 
   await ok('task counts (ticket 0ae37c3b): list and detail carry task_completed / task_total; 0/0 with no Tasks; completing a Task moves the count', async () => {
