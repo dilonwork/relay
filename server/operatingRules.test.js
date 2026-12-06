@@ -117,6 +117,7 @@ class FakeDb {
         name: params[1],
         key_hash: params[2],
         key_prefix: params[3],
+        created_by: params[4] ?? null,
         created_at: new Date().toISOString(),
         last_used_at: null,
         revoked_at: null,

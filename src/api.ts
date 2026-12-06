@@ -321,11 +321,17 @@ export interface AdminOverview {
 
 // An API key as the API ever shows it: no hash, and no full key except in
 // the single create response (where `key` is present, exactly once).
+// created_by is the acting admin who issued or rotated the key (ticket
+// 46af7899); created_by_name is that admin's display name, resolved by
+// the per-user key list — null on old rows or when the issuer is gone,
+// which the key pages render as "unknown".
 export interface ApiKey {
   id: string;
   user_id: string;
   name: string;
   key_prefix: string;
+  created_by: string | null;
+  created_by_name: string | null;
   created_at: string;
   last_used_at: string | null;
   revoked_at: string | null;

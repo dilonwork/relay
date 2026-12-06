@@ -57,6 +57,29 @@ class FakeDb {
     return u;
   }
 
+  // Ticket 46af7899: provisioning records the acting admin as the new
+  // key's created_by, and createApiKey validates that the admin exists
+  // — so the standard test actors are real user rows here (human
+  // admins, like Dylan), not synthetic ids. Seeding the actor creates
+  // no key and assigns it to no project; it only makes the id valid
+  // for the created_by lookup. Tests that never provision never seed.
+  seedActor(id, roles) {
+    const u = {
+      id,
+      username: id,
+      password_hash: 'seeded',
+      display_name: id,
+      roles: [...roles],
+      kind: 'human',
+      project_id: null,
+      is_active: true,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+    this.users.push(u);
+    return u;
+  }
+
   // Seed a Global workflow row directly (bypassing the service), e.g.
   // the former Default row or a custom flow a project may choose.
   seedWorkflow({ id, project_id = null, name, roles, states, transitions }) {
@@ -147,6 +170,7 @@ class FakeDb {
         name: params[1],
         key_hash: params[2],
         key_prefix: params[3],
+        created_by: params[4] ?? null,
         created_at: new Date().toISOString(),
         last_used_at: null,
         revoked_at: null,
@@ -156,6 +180,14 @@ class FakeDb {
     }
     if (sql.startsWith('SELECT * FROM api_keys WHERE key_prefix')) {
       return { rows: this.apiKeys.filter((k) => k.key_prefix === params[0] && !k.revoked_at).map((k) => ({ ...k })) };
+    }
+    // listApiKeys (the key page's history, ticket 46af7899): every key
+    // the agent ever had, revoked rows included.
+    if (sql.startsWith('SELECT * FROM api_keys WHERE user_id = $1 ORDER BY')) {
+      const matches = this.apiKeys
+        .filter((k) => k.user_id === params[0])
+        .sort((a, b) => (a.created_at < b.created_at ? -1 : 1));
+      return { rows: matches.map((k) => ({ ...k })) };
     }
     if (sql.startsWith('UPDATE api_keys SET last_used_at')) {
       const k = this.apiKeys.find((x) => x.id === params[0]);
@@ -363,6 +395,7 @@ async function main() {
 
   await ok('external creation with a chosen workflow creates agents from that flow', async () => {
     const db = new FakeDb();
+    db.seedActor('pm-1', ['pm']);
     const incident = db.seedWorkflow({ name: 'Incident flow', roles: examples.FLOW_INCIDENT.roles, states: examples.FLOW_INCIDENT.states, transitions: examples.FLOW_INCIDENT.transitions });
     const res = await projects.createProject(db, {
       actorId: 'pm-1', actorRoles: ['pm'], name: 'Acme Support', description: 'External client project.', type: 'external', workflowId: incident.id,
@@ -380,6 +413,7 @@ async function main() {
 
   await ok('external creation creates one agent per built-in flow role, each with a key and onboarding package', async () => {
     const db = new FakeDb();
+    db.seedActor('pm-1', ['pm']);
     const res = await projects.createProject(db, {
       actorId: 'pm-1', actorRoles: ['pm'], name: 'Acme Support', description: 'External client project.', type: 'external',
     });
@@ -424,8 +458,8 @@ async function main() {
     assert.ok(byRole.leader.onboarding.markdown.includes('**Requirement**'), 'leader doc lists its states');
     assert.ok(byRole.deployer.onboarding.markdown.includes('**Pending deploy**'), 'deployer doc lists its states');
     // Stored, not just returned: six agent users and six hashed keys.
-    assert.equal(db.users.length, 6);
-    assert.ok(db.users.every((u) => u.kind === 'agent' && u.password_hash === null));
+    assert.equal(db.users.filter((u) => u.kind === 'agent').length, 6);
+    assert.ok(db.users.filter((u) => u.kind === 'agent').every((u) => u.password_hash === null));
     assert.equal(db.apiKeys.length, 6);
     assert.ok(db.apiKeys.every((k) => k.key_hash.startsWith('scrypt$')));
     const list = await projects.listProjects(db);
@@ -434,6 +468,7 @@ async function main() {
 
   await ok('external creation attaches the same prompt bundle to every role agent', async () => {
     const db = new FakeDb();
+    db.seedActor('pm-1', ['pm']);
     const saved = process.env.PUBLIC_URL;
     try {
       delete process.env.PUBLIC_URL;
@@ -474,6 +509,7 @@ async function main() {
 
   await ok('a taken agent username gets a numeric suffix', async () => {
     const db = new FakeDb();
+    db.seedActor('pm-1', ['pm']);
     db.seedUser('acme-support-engineer');
     const res = await projects.createProject(db, {
       actorId: 'pm-1', actorRoles: ['pm'], name: 'Acme Support', description: '', type: 'external',
@@ -481,11 +517,12 @@ async function main() {
     assert.equal(res.ok, true, JSON.stringify(res));
     const engineer = res.agents.find((a) => a.user.roles[0] === 'engineer');
     assert.equal(engineer.user.username, 'acme-support-engineer-2');
-    assert.equal(db.users.length, 7);
+    assert.equal(db.users.length, 8);
   });
 
   await ok('external creation rolls back when no free username exists for a role', async () => {
     const db = new FakeDb();
+    db.seedActor('pm-1', ['pm']);
     // Block every candidate for the engineer agent: the plain name
     // plus -2 through -10. PM and Leader agents are created first,
     // so a rollback must remove them too.
@@ -498,7 +535,7 @@ async function main() {
     assert.equal(res.status, 409);
     assert.equal(res.error, 'username_taken');
     assert.equal(db.projects.length, 0, 'the project must not survive a failed agent creation');
-    assert.equal(db.users.length, 10, 'no role agent may survive a failed creation');
+    assert.equal(db.users.length, 11, 'no role agent may survive a failed creation');
     assert.equal(db.apiKeys.length, 0);
   });
 
@@ -517,6 +554,7 @@ async function main() {
     const internal = await projects.createProject(db, {
       actorId: 'pm-1', actorRoles: ['pm'], name: 'Relay', description: '', type: 'internal',
     });
+    db.seedActor('pm-1', ['pm']);
     const external = await projects.createProject(db, {
       actorId: 'pm-1', actorRoles: ['pm'], name: 'Acme Support', description: '', type: 'external',
     });
@@ -564,6 +602,7 @@ async function main() {
 
   await ok('admin flips an internal project to external, creating the role agents with keys and onboarding', async () => {
     const db = new FakeDb();
+    db.seedActor('admin-1', ['admin']);
     const created = await projects.createProject(db, {
       actorId: 'admin-1', actorRoles: ['admin'], name: 'Acme Support', description: 'External client project.', type: 'internal',
     });
@@ -595,7 +634,7 @@ async function main() {
       assert.ok(a.onboarding.markdown.includes('Acme Support'), 'doc names the project');
       assert.ok(!a.onboarding.markdown.includes(a.key), 'doc never contains the token');
     }
-    assert.equal(db.users.length, 6);
+    assert.equal(db.users.length, 7);
     assert.equal(db.apiKeys.length, 6);
     const list = await projects.listProjects(db);
     assert.equal(list[0].type, 'external');
@@ -604,6 +643,7 @@ async function main() {
 
   await ok('admin flips an external project to internal: agents and keys stay, onboarding stops, tickets undisturbed', async () => {
     const db = new FakeDb();
+    db.seedActor('admin-1', ['admin']);
     const created = await projects.createProject(db, {
       actorId: 'admin-1', actorRoles: ['admin'], name: 'Acme Support', description: '', type: 'external',
       origin: 'http://129.146.97.44:3000',
@@ -621,7 +661,7 @@ async function main() {
     assert.equal(flipped.project.type, 'internal');
     assert.deepEqual(flipped.agents, []);
     // D1: the agents and their keys are intact — nothing is lost.
-    assert.equal(db.users.length, 6);
+    assert.equal(db.users.length, 7);
     assert.equal(db.apiKeys.length, 6);
     assert.deepEqual(db.apiKeys.map((k) => k.key_hash), keyHashesBefore);
     assert.equal(db.tickets[0].assignee_id, engineer.user.id, 'the ticket keeps its assignee');
@@ -637,6 +677,7 @@ async function main() {
 
   await ok('re-flipping external -> internal -> external creates no duplicates and re-issues no keys', async () => {
     const db = new FakeDb();
+    db.seedActor('admin-1', ['admin']);
     const created = await projects.createProject(db, {
       actorId: 'admin-1', actorRoles: ['admin'], name: 'Acme Support', description: '', type: 'external',
       origin: 'http://129.146.97.44:3000',
@@ -657,7 +698,7 @@ async function main() {
     // Idempotent: every role already has an agent, so no new agent
     // is created and no key is re-issued.
     assert.deepEqual(back.agents, []);
-    assert.equal(db.users.length, 6, 'no duplicate agents');
+    assert.equal(db.users.length, 7, 'no duplicate agents');
     assert.equal(db.apiKeys.length, 6, 'no re-issued keys');
     assert.deepEqual(db.apiKeys.map((k) => k.key_hash), keyHashesBefore);
     assert.deepEqual(keysBefore.length, 6);
@@ -665,6 +706,7 @@ async function main() {
 
   await ok('a deactivated role agent is replaced on re-flip; active role agents are not duplicated or re-issued', async () => {
     const db = new FakeDb();
+    db.seedActor('admin-1', ['admin']);
     const created = await projects.createProject(db, {
       actorId: 'admin-1', actorRoles: ['admin'], name: 'Acme Support', description: '', type: 'external',
       origin: 'http://129.146.97.44:3000',
@@ -695,7 +737,7 @@ async function main() {
     assert.equal(back.agents[0].user.username, 'acme-support-engineer-2');
     assert.ok(back.agents[0].key.startsWith('rl_'), 'the fresh agent gets a one-time key');
     assert.ok(back.agents[0].onboarding.markdown.includes('Acme Support'), 'the fresh agent gets its onboarding package');
-    assert.equal(db.users.length, 7, 'the deactivated agent plus six live ones');
+    assert.equal(db.users.length, 8, 'the deactivated agent plus six live ones');
     assert.equal(db.apiKeys.length, 7, 'one fresh key; the other five keys are untouched');
     for (const h of keyHashesBefore) {
       assert.ok(db.apiKeys.some((k) => k.key_hash === h), 'no original key is lost');
@@ -707,6 +749,7 @@ async function main() {
 
   await ok('flipping to external creates only the missing role agents', async () => {
     const db = new FakeDb();
+    db.seedActor('admin-1', ['admin']);
     const created = await projects.createProject(db, {
       actorId: 'admin-1', actorRoles: ['admin'], name: 'Acme Support', description: '', type: 'internal',
     });
@@ -724,7 +767,7 @@ async function main() {
       flipped.agents.map((a) => a.user.roles[0]),
       ['leader', 'pm', 'reviewer', 'tester', 'deployer']
     );
-    assert.equal(db.users.length, 6, 'one manual agent plus five new ones');
+    assert.equal(db.users.length, 7, 'one manual agent plus five new ones');
     assert.equal(db.users.filter((u) => u.roles.includes('engineer')).length, 1, 'the engineer agent is not duplicated');
     assert.equal(db.apiKeys.length, 5, 'only the five new agents get keys');
   });
@@ -743,6 +786,7 @@ async function main() {
     assert.equal(same.project.type, 'internal');
     assert.deepEqual(same.agents, []);
     assert.equal(db.users.length, 0, 'no agents created by a no-op flip');
+    db.seedActor('admin-1', ['admin']);
     const external = await projects.createProject(db, {
       actorId: 'admin-1', actorRoles: ['admin'], name: 'Acme Support', description: '', type: 'external',
       origin: 'http://129.146.97.44:3000',
@@ -753,7 +797,7 @@ async function main() {
     });
     assert.equal(sameExternal.ok, true);
     assert.deepEqual(sameExternal.agents, []);
-    assert.equal(db.users.length, 6, 'no duplicate agents from a no-op flip');
+    assert.equal(db.users.length, 7, 'no duplicate agents from a no-op flip');
     assert.equal(db.apiKeys.length, 6);
   });
 
@@ -807,6 +851,7 @@ async function main() {
       actorId: 'pm-1', actorRoles: ['pm'], name: 'Acme Support', description: '', type: 'internal', workflowId: incident.id,
     });
     assert.equal(created.ok, true);
+    db.seedActor('admin-1', ['admin']);
     const flipped = await projects.updateProjectType(db, {
       actorId: 'admin-1', actorRoles: ['admin'], projectId: created.project.id, type: 'external',
       origin: 'http://129.146.97.44:3000',
@@ -818,6 +863,7 @@ async function main() {
 
   await ok('a failed external flip rolls back the type change too', async () => {
     const db = new FakeDb();
+    db.seedActor('admin-1', ['admin']);
     const created = await projects.createProject(db, {
       actorId: 'admin-1', actorRoles: ['admin'], name: 'Acme Support', description: '', type: 'internal',
     });
@@ -835,7 +881,7 @@ async function main() {
     assert.equal(res.error, 'username_taken');
     const after = await projects.getProject(db, created.project.id);
     assert.equal(after.type, 'internal', 'the type flip must not survive a failed provisioning');
-    assert.equal(db.users.length, 10, 'no role agent may survive a failed flip');
+    assert.equal(db.users.length, 11, 'no role agent may survive a failed flip');
     assert.equal(db.apiKeys.length, 0);
   });
 
@@ -844,13 +890,14 @@ async function main() {
     // Direct creation on the narrow workflow: only pm and engineer
     // get agents and keys — no agent or key for any other role.
     const db = new FakeDb();
+    db.seedActor('pm-1', ['pm']);
     incident(db);
     const created = await projects.createProject(db, {
       actorId: 'pm-1', actorRoles: ['pm'], name: 'Acme Support', description: '', type: 'external', workflowId: db.workflows[0].id,
     });
     assert.equal(created.ok, true, JSON.stringify(created));
     assert.deepEqual(created.agents.map((a) => a.user.roles[0]), ['pm', 'engineer']);
-    assert.equal(db.users.length, 2, 'no agents for roles outside the workflow');
+    assert.equal(db.users.length, 3, 'no agents for roles outside the workflow');
     assert.equal(db.apiKeys.length, 2, 'no keys for roles outside the workflow');
     // Same for the type flip: an internal project on the narrow
     // workflow flips to external with the same two roles only.
@@ -860,13 +907,14 @@ async function main() {
       actorId: 'pm-1', actorRoles: ['pm'], name: 'Acme Support', description: '', type: 'internal', workflowId: db2.workflows[0].id,
     });
     assert.equal(internal.ok, true);
+    db2.seedActor('admin-1', ['admin']);
     const flipped = await projects.updateProjectType(db2, {
       actorId: 'admin-1', actorRoles: ['admin'], projectId: internal.project.id, type: 'external',
       origin: 'http://129.146.97.44:3000',
     });
     assert.equal(flipped.ok, true, JSON.stringify(flipped));
     assert.deepEqual(flipped.agents.map((a) => a.user.roles[0]), ['pm', 'engineer']);
-    assert.equal(db2.users.length, 2, 'no agents for roles outside the workflow');
+    assert.equal(db2.users.length, 3, 'no agents for roles outside the workflow');
     assert.equal(db2.apiKeys.length, 2, 'no keys for roles outside the workflow');
   });
 
@@ -875,6 +923,7 @@ async function main() {
   // change creates no agents and issues no keys.
   await ok('updateProjectOnboardingMode flips the mode and is a no-op on the same value', async () => {
     const db = new FakeDb();
+    db.seedActor('pm-1', ['pm']);
     const created = await projects.createProject(db, {
       actorId: 'pm-1', actorRoles: ['pm'], name: 'Acme Support', description: '', type: 'external', workflowId: null,
     });
@@ -887,7 +936,7 @@ async function main() {
     assert.equal(flipped.ok, true, JSON.stringify(flipped));
     assert.equal(flipped.project.onboarding_mode, 'one-agent');
     assert.equal(flipped.project.type, 'external', 'the type is untouched');
-    assert.equal(db.users.length, 6, 'flipping the mode creates no agents');
+    assert.equal(db.users.length, 7, 'flipping the mode creates no agents');
     assert.equal(db.apiKeys.length, 6, 'flipping the mode issues no keys');
     // Same mode again: no-op, unchanged project.
     const noop = await projects.updateProjectOnboardingMode(db, {
@@ -904,6 +953,7 @@ async function main() {
 
   await ok('updateProjectOnboardingMode rejects non-admins, bad modes, and unknown projects', async () => {
     const db = new FakeDb();
+    db.seedActor('pm-1', ['pm']);
     const created = await projects.createProject(db, {
       actorId: 'pm-1', actorRoles: ['pm'], name: 'Acme Support', description: '', type: 'external', workflowId: null,
     });
@@ -942,6 +992,7 @@ async function main() {
   // create-key endpoint, and it authenticates (last_used_at set).
   await ok('preprovisionProjectAgent creates an account with no key, then a minted key binds it', async () => {
     const db = new FakeDb();
+    db.seedActor('pm-1', ['pm']);
     // An external project on the Incident flow (pm, engineer): the
     // tester role is not provisioned at creation, so pre-provisioning
     // it is the announcement step of one-agent mode.
@@ -984,6 +1035,7 @@ async function main() {
 
   await ok('preprovisionProjectAgent rejects duplicates, non-external projects, bad roles, and non-admins', async () => {
     const db = new FakeDb();
+    db.seedActor('pm-1', ['pm']);
     const created = await projects.createProject(db, {
       actorId: 'pm-1', actorRoles: ['pm'], name: 'Acme Support', description: '', type: 'external', workflowId: null,
     });
@@ -1028,6 +1080,7 @@ async function main() {
 
   await ok('preprovisioning a role whose only agent is deactivated proceeds with a suffixed username', async () => {
     const db = new FakeDb();
+    db.seedActor('pm-1', ['pm']);
     const created = await projects.createProject(db, {
       actorId: 'pm-1', actorRoles: ['pm'], name: 'Acme Support', description: '', type: 'external', workflowId: null,
     });
@@ -1043,6 +1096,34 @@ async function main() {
     assert.equal(provisioned.user.username, 'acme-support-engineer-2');
     assert.equal('key' in provisioned, false);
     assert.equal(db.apiKeys.length, 6, 'no new key row: the deactivated agent keeps its (dead) key');
+  });
+
+  // Ticket 46af7899: provisioning records the acting admin as each
+  // new key's created_by; the list endpoint resolves the issuer name.
+  await ok('external creation and the type flip record the acting admin as each key\'s created_by (ticket 46af7899)', async () => {
+    const db = new FakeDb();
+    db.seedActor('pm-1', ['pm']);
+    const created = await projects.createProject(db, {
+      actorId: 'pm-1', actorRoles: ['pm'], name: 'Acme Support', description: '', type: 'external',
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    assert.equal(db.apiKeys.length, 6);
+    assert.ok(db.apiKeys.every((k) => k.created_by === 'pm-1'), 'every provisioned key names the acting admin');
+    const listed = await auth.listApiKeys(db, created.agents[0].user.id);
+    assert.equal(listed.keys[0].created_by_name, 'pm-1', 'the issuer name resolves from the admin row');
+    // The flip path records the flipping admin the same way.
+    const db2 = new FakeDb();
+    db2.seedActor('admin-1', ['admin']);
+    const internal = await projects.createProject(db2, {
+      actorId: 'admin-1', actorRoles: ['admin'], name: 'Acme Support', description: '', type: 'internal',
+    });
+    assert.equal(internal.ok, true);
+    const flipped = await projects.updateProjectType(db2, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: internal.project.id, type: 'external',
+      origin: 'http://129.146.97.44:3000',
+    });
+    assert.equal(flipped.ok, true, JSON.stringify(flipped));
+    assert.ok(db2.apiKeys.every((k) => k.created_by === 'admin-1'), 'the flip records the flipping admin');
   });
 
   console.log(`\n${passed} project service tests passed.`);

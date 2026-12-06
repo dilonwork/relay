@@ -156,6 +156,7 @@ class FakeDb {
         name: params[1],
         key_hash: params[2],
         key_prefix: params[3],
+        created_by: params[4] ?? null,
         created_at: new Date().toISOString(),
         last_used_at: null,
         revoked_at: null,
@@ -735,6 +736,25 @@ async function main() {
     assert.ok(dead.revoked_at, 'the old key row carries revoked_at');
   });
 
+  await ok('rotation records the acting admin as the new key\'s created_by (ticket 46af7899)', async () => {
+    const db = new FakeDb();
+    const admin = await auth.createUser(db, {
+      username: 'dylan', password: 'correct horse battery staple', displayName: 'Dylan', roles: ['admin', 'pm'],
+    });
+    const project = db.seedProject('Acme Support', 'external');
+    const agent = await auth.createAgent(db, {
+      username: 'acme-support-engineer', displayName: 'Acme Support Engineer', role: 'engineer', projectId: project.id,
+    });
+    assert.equal(agent.ok, true, JSON.stringify(agent));
+    const rotated = await onboarding.rotateOnboardingKey(db, { projectId: project.id, role: 'engineer', actorId: admin.user.id });
+    assert.equal(rotated.ok, true, JSON.stringify(rotated));
+    const live = db.apiKeys.filter((k) => k.user_id === agent.user.id && !k.revoked_at);
+    assert.equal(live.length, 1);
+    assert.equal(live[0].created_by, admin.user.id, 'the rotation records who pressed the button');
+    const listed = await auth.listApiKeys(db, agent.user.id);
+    assert.equal(listed.keys.find((k) => !k.revoked_at).created_by_name, 'Dylan');
+  });
+
   await ok('rotation is atomic: a failure mid-rotation leaves the old key alive', async () => {
     const db = new FakeDb();
     const project = db.seedProject('Acme Support', 'external');
@@ -930,6 +950,11 @@ async function main() {
     // History: every key, newest first, with revoked state.
     assert.match(page, /Issuance history/, 'the page shows the issuance history');
     assert.match(page, /Revoked/, 'revoked keys are marked in the history');
+    // Ticket 46af7899: the history names the issuing admin, and a
+    // key with no issuer (old rows, deleted admin) reads "unknown".
+    assert.match(page, /Issued by/, 'the history names the issuing admin');
+    assert.match(page, /created_by_name/, 'the issuer name comes from the key list');
+    assert.match(page, /'unknown'/, 'no issuer reads unknown, not blank');
     // Back to the onboarding tab.
     assert.match(page, /Back to onboarding/, 'the page links back to onboarding');
   });

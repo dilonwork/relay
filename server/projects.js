@@ -133,6 +133,9 @@ async function createProject(db, { actorId, actorRoles, name, description, type,
           displayName: `${cleanName} ${onboarding.roleLabel(role)}`,
           role,
           projectId: project.id,
+          // Ticket 46af7899: the acting admin is recorded as the new
+          // key's created_by (who issued it).
+          createdBy: actorId,
         });
         if (!created.ok) abort(created);
         const doc = await onboarding.buildOnboardingDocument(client, { projectId: project.id, role });
@@ -258,6 +261,9 @@ async function updateProjectType(db, { actorId, actorRoles, projectId, type, ori
           displayName: `${updated.name} ${onboarding.roleLabel(role)}`,
           role,
           projectId: updated.id,
+          // Ticket 46af7899: the acting admin is recorded as the new
+          // key's created_by (who issued it).
+          createdBy: actorId,
         });
         if (!created.ok) abort(created);
         const doc = await onboarding.buildOnboardingDocument(client, { projectId: updated.id, role });
@@ -378,6 +384,9 @@ async function preprovisionProjectAgent(db, { actorId, actorRoles, projectId, ro
       role,
       projectId: project.id,
       skipKey: true,
+      // Ticket 46af7899: no key is issued here (skipKey), so this is
+      // unused — passed for uniformity with the other call sites.
+      createdBy: actorId,
     });
     if (!created.ok) return created;
     return { ok: true, status: 201, user: created.user };

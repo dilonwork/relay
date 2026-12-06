@@ -336,6 +336,7 @@ export default function AdminApiKeys({
                   <th>Name</th>
                   <th>Prefix</th>
                   <th>Created</th>
+                  <th>Issued by</th>
                   <th>Last used</th>
                   <th>Status</th>
                   <th>Actions</th>
@@ -349,6 +350,7 @@ export default function AdminApiKeys({
                       <code>{k.key_prefix}…</code>
                     </td>
                     <td>{formatTime(k.created_at)}</td>
+                    <td>{k.created_by_name ?? 'unknown'}</td>
                     <td>
                       {k.last_used_at ? (
                         formatTime(k.last_used_at)

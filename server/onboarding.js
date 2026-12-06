@@ -704,9 +704,10 @@ function abort(result) {
 // the issuance is recorded by the api_keys rows themselves — the new
 // key row (created_at = when, user_id = which role agent) and the
 // old key row (revoked_at = when the old key died). WHO pressed the
-// button is not recorded, same as the existing key endpoints; if
-// per-admin attribution is wanted, that is a separate ticket.
-async function rotateOnboardingKey(db, { projectId, role }) {
+// button IS recorded (ticket 46af7899): actorId, the acting admin,
+// is stored as the new key's created_by and shown on the dedicated
+// key page; omitted, the key is recorded without an issuer.
+async function rotateOnboardingKey(db, { projectId, role, actorId }) {
   const doc = await buildOnboardingDocument(db, { projectId, role });
   if (!doc.ok) return doc;
   try {
@@ -733,7 +734,7 @@ async function rotateOnboardingKey(db, { projectId, role }) {
         // fewer live keys than it started with.
         if (!revoked.ok) abort(revoked);
       }
-      const created = await auth.createApiKey(client, { userId: agent.id, name: `${agent.username} key` });
+      const created = await auth.createApiKey(client, { userId: agent.id, name: `${agent.username} key`, createdBy: actorId });
       // A failed create must abort, not return: returning would
       // commit the revoke above and leave the agent keyless.
       if (!created.ok) abort(created);

@@ -296,6 +296,7 @@ export default function AgentKeyPage({
                 <tr>
                   <th>Key</th>
                   <th>Created</th>
+                  <th>Issued by</th>
                   <th>Last used</th>
                   <th>Status</th>
                 </tr>
@@ -307,6 +308,7 @@ export default function AgentKeyPage({
                       <code>{k.key_prefix}…</code>
                     </td>
                     <td>{formatTime(k.created_at)}</td>
+                    <td>{k.created_by_name ?? 'unknown'}</td>
                     <td>{k.last_used_at ? formatTime(k.last_used_at) : 'Never'}</td>
                     <td>
                       {k.revoked_at ? `Revoked ${formatTime(k.revoked_at)}` : 'Active'}

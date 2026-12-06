@@ -77,6 +77,7 @@ class FakeDb {
         name: params[1],
         key_hash: params[2],
         key_prefix: params[3],
+        created_by: params[4] ?? null,
         created_at: new Date().toISOString(),
         last_used_at: null,
         revoked_at: null,
@@ -193,6 +194,40 @@ async function main() {
     assert.equal('key' in listed.keys[0], false);
     assert.equal(listed.keys[0].key_prefix, created.key.key_prefix);
     assert.equal(listed.keys[0].name, 'decomposer');
+  });
+
+  // Ticket 46af7899: the issuing admin is recorded on each key, and
+  // the list endpoint resolves the admin's name for the key page.
+  await ok('createApiKey records the issuing admin; the list shows the issuer name, unknown when none', async () => {
+    const db = new FakeDb();
+    const admin = await auth.createUser(db, {
+      username: 'dylan', password: 'correct horse battery staple', displayName: 'Dylan', roles: ['admin', 'pm'],
+    });
+    const agent = await auth.createUser(db, {
+      username: 'agent-1', displayName: 'Agent One', roles: ['engineer'], kind: 'agent',
+    });
+    const issued = await auth.createApiKey(db, { userId: agent.user.id, name: 'first', createdBy: admin.user.id });
+    assert.equal(issued.ok, true, JSON.stringify(issued));
+    assert.equal(db.apiKeys[0].created_by, admin.user.id, 'the issuing admin is recorded');
+    const listed = await auth.listApiKeys(db, agent.user.id);
+    assert.equal(listed.keys.length, 1);
+    assert.equal(listed.keys[0].created_by, admin.user.id);
+    assert.equal(listed.keys[0].created_by_name, 'Dylan', 'the issuer name is resolved');
+    // No issuer: old rows stay NULL and the list reports no name.
+    const plain = await auth.createApiKey(db, { userId: agent.user.id, name: 'second' });
+    assert.equal(plain.ok, true, JSON.stringify(plain));
+    assert.equal(db.apiKeys[1].created_by, null, 'omitted createdBy stays NULL');
+    const listed2 = await auth.listApiKeys(db, agent.user.id);
+    assert.equal(listed2.keys.length, 2);
+    const second = listed2.keys.find((k) => k.name === 'second');
+    assert.equal(second.created_by, null);
+    assert.equal(second.created_by_name, null, 'no issuer, no name');
+    // A createdBy that is not a user is a 404, not a database error.
+    const bad = await auth.createApiKey(db, { userId: agent.user.id, name: 'bad', createdBy: 'no-such-user' });
+    assert.equal(bad.ok, false);
+    assert.equal(bad.status, 404);
+    assert.equal(bad.error, 'user_not_found');
+    assert.equal(db.apiKeys.length, 2, 'the rejected key was not stored');
   });
 
   await ok('a valid key authenticates and inherits the account roles', async () => {
