@@ -773,6 +773,16 @@ async function main() {
     assert.ok(sql.includes('d9f355b4'), '026: header must name this ticket');
   });
 
+  await ok('migration 032 adds api_keys.created_by, a nullable audit reference to the issuing admin (ticket 46af7899)', async () => {
+    const sql = readMigration('032_add_api_keys_created_by.sql');
+    // Idempotent: the server re-runs every migration on each startup.
+    assert.ok(sql.includes('ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS created_by UUID'), '032: must add created_by idempotently');
+    assert.ok(sql.includes('REFERENCES users(id) ON DELETE SET NULL'), '032: the FK must reference users(id) with ON DELETE SET NULL — deleting the issuing admin degrades the issuer to unknown, never blocks admin removal and never deletes the key');
+    assert.ok(!sql.includes('NOT NULL'), '032: the column must be nullable — old rows stay NULL, no backfill');
+    assert.ok(!sql.includes('CREATE INDEX'), '032: no index on created_by — display-only; lookup is by user_id');
+    assert.ok(sql.includes('46af7899'), '032: header must name this ticket');
+  });
+
   await ok('migration 033 backfills developer_id for Default-workflow tickets from their latest development pickup (ticket b6fdf0c2)', async () => {
     const sql = readMigration('033_backfill_tickets_developer_id.sql');
     assert.ok(sql.includes('UPDATE tickets t SET developer_id = ('), '033: must set developer_id from the transition history');

@@ -857,6 +857,9 @@ app.post('/api/admin/users/agents', async (req, res) => {
       role: req.body ? req.body.role : undefined,
       roles: req.body ? req.body.roles : undefined,
       projectId: req.body ? req.body.project_id : undefined,
+      // Ticket 46af7899: the acting admin is recorded as the new
+      // key's created_by (who issued it).
+      actorId: req.user.id,
     });
     if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
     res.status(201).json({ user: result.user, key: result.key });
@@ -927,6 +930,9 @@ app.post('/api/admin/users/:id/api-keys', async (req, res) => {
     const result = await auth.createApiKey(db, {
       userId: req.params.id,
       name: req.body ? req.body.name : undefined,
+      // Ticket 46af7899: the acting admin is recorded as the key's
+      // created_by (who issued it), not the key owner's userId.
+      createdBy: req.user.id,
     });
     if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
     res.status(201).json(result.key);
@@ -1043,6 +1049,9 @@ app.post('/api/admin/projects/:id/onboarding/:role/rotate-key', async (req, res)
     const result = await onboarding.rotateOnboardingKey(db, {
       projectId: req.params.id,
       role: req.params.role,
+      // Ticket 46af7899: the acting admin is recorded as the new
+      // key's created_by (who rotated it).
+      actorId: req.user.id,
     });
     if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
     res.status(201).json(result.key);

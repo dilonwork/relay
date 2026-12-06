@@ -226,7 +226,11 @@ async function createUser(db, { username, password, displayName, roles, kind, pr
 // `key` property at all (not even null): a pre-provisioned account
 // must never look like it has a key to hand out. Default is false:
 // every existing caller keeps its current behavior.
-async function createAgentTx(client, { username, displayName, role, roles, projectId, skipKey }) {
+//
+// createdBy (ticket 46af7899): the acting admin who issues the
+// key, recorded as api_keys.created_by. Omitted, the key is
+// recorded without an issuer (the key still issues fine).
+async function createAgentTx(client, { username, displayName, role, roles, projectId, skipKey, createdBy }) {
   // Accept either the legacy single `role` (external project creation)
   // or the `roles` array (Admin create-agent form). No validation here:
   // the caller (createAgent, or a flow that supplies valid roles by
@@ -239,7 +243,7 @@ async function createAgentTx(client, { username, displayName, role, roles, proje
   if (skipKey) {
     return { ok: true, status: 201, user: created.user };
   }
-  const key = await createApiKey(client, { userId: created.user.id, name: `${created.user.username} key` });
+  const key = await createApiKey(client, { userId: created.user.id, name: `${created.user.username} key`, createdBy });
   if (!key.ok) return key;
   return { ok: true, status: 201, user: created.user, key: key.key.key };
 }
@@ -250,7 +254,9 @@ async function createAgentTx(client, { username, displayName, role, roles, proje
 // caller supplies no password (agents have none); the project, when
 // given, must exist — the foreign key is the backstop, this check is
 // the readable error. The full key is returned exactly once, here.
-async function createAgent(db, { username, displayName, role, roles, projectId }) {
+// actorId (ticket 46af7899): the acting admin, recorded as the new
+// key's created_by; omitted, the key is recorded without an issuer.
+async function createAgent(db, { username, displayName, role, roles, projectId, actorId }) {
   // Accept either the legacy single `role` or the `roles` array (Admin
   // create-agent form). At least one workflow role is required.
   const roleList = Array.isArray(roles) ? roles : (role !== undefined && role !== null ? [role] : []);
@@ -267,7 +273,7 @@ async function createAgent(db, { username, displayName, role, roles, projectId }
     }
   }
   return db.withTransaction(async (client) => createAgentTx(client, {
-    username, displayName, roles: roleList, projectId: cleanProjectId,
+    username, displayName, roles: roleList, projectId: cleanProjectId, createdBy: actorId,
   }));
 }
 
@@ -469,7 +475,12 @@ function apiKeyPrefix(key) {
 }
 
 // The key as the API ever shows it: no hash, and no full key except in
-// the single create response that carries it.
+// the single create response that carries it. created_by is the acting
+// admin who issued or rotated the key (ticket 46af7899); created_by_name
+// is that admin's display name, resolved by listApiKeys — null on rows
+// that were never resolved (create / revoke responses) or whose issuer
+// is gone (old rows, deleted admin), which the key page renders as
+// "unknown".
 function publicApiKey(row) {
   if (!row) return null;
   return {
@@ -477,13 +488,15 @@ function publicApiKey(row) {
     user_id: row.user_id,
     name: row.name,
     key_prefix: row.key_prefix,
+    created_by: row.created_by ?? null,
+    created_by_name: row.created_by_name ?? null,
     created_at: row.created_at,
     last_used_at: row.last_used_at,
     revoked_at: row.revoked_at,
   };
 }
 
-async function createApiKey(db, { userId, name }) {
+async function createApiKey(db, { userId, name, createdBy }) {
   const user = await findUserById(db, userId);
   if (!user) {
     return { ok: false, status: 404, error: 'user_not_found', message: 'User not found.' };
@@ -494,14 +507,27 @@ async function createApiKey(db, { userId, name }) {
   if ((user.kind || 'human') !== 'agent') {
     return { ok: false, status: 403, error: 'human_no_api_key', message: 'Only agent accounts can have API keys.' };
   }
+  // createdBy (ticket 46af7899) is the acting admin who issues the
+  // key — the caller at the route, not the key owner's userId. When
+  // provided, the admin must exist (a clean 404 beats the FK's 500);
+  // omitted, the key is recorded without an issuer (old callers keep
+  // working — backward compatible).
+  let issuerId = null;
+  if (createdBy !== undefined && createdBy !== null && String(createdBy).trim() !== '') {
+    const issuer = await findUserById(db, String(createdBy).trim());
+    if (!issuer) {
+      return { ok: false, status: 404, error: 'user_not_found', message: 'User not found.' };
+    }
+    issuerId = issuer.id;
+  }
   const cleanName = typeof name === 'string' ? name.trim() : '';
   if (cleanName.length > MAX_API_KEY_NAME_LENGTH) {
     return { ok: false, status: 400, error: 'bad_request', message: `Key name must be at most ${MAX_API_KEY_NAME_LENGTH} characters.` };
   }
   const fullKey = newApiKey();
   const { rows } = await db.query(
-    'INSERT INTO api_keys (user_id, name, key_hash, key_prefix) VALUES ($1, $2, $3, $4) RETURNING *',
-    [user.id, cleanName, hashPassword(fullKey), apiKeyPrefix(fullKey)]
+    'INSERT INTO api_keys (user_id, name, key_hash, key_prefix, created_by) VALUES ($1, $2, $3, $4, $5) RETURNING *',
+    [user.id, cleanName, hashPassword(fullKey), apiKeyPrefix(fullKey), issuerId]
   );
   // The full key is returned exactly once, here. It is never stored.
   return { ok: true, status: 201, key: { ...publicApiKey(rows[0]), key: fullKey } };
@@ -516,7 +542,26 @@ async function listApiKeys(db, userId) {
     'SELECT * FROM api_keys WHERE user_id = $1 ORDER BY created_at ASC, id ASC',
     [user.id]
   );
-  return { ok: true, status: 200, keys: rows.map(publicApiKey) };
+  // Resolve created_by to the issuing admin's name for the key page
+  // (ticket 46af7899): display name, falling back to the username. A
+  // deleted issuer — or a pre-46af7899 row with created_by NULL — has
+  // no name; the page renders "unknown". One lookup per distinct
+  // issuer; key lists are small and issuers are usually one admin.
+  const names = new Map();
+  for (const row of rows) {
+    if (row.created_by && !names.has(row.created_by)) {
+      const issuer = await findUserById(db, row.created_by);
+      names.set(row.created_by, issuer ? (issuer.display_name || issuer.username || null) : null);
+    }
+  }
+  return {
+    ok: true,
+    status: 200,
+    keys: rows.map((row) => publicApiKey({
+      ...row,
+      created_by_name: row.created_by ? (names.get(row.created_by) ?? null) : null,
+    })),
+  };
 }
 
 // Every key of every account, for the Admin API keys overview strip

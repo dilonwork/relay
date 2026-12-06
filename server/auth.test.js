@@ -91,6 +91,7 @@ class FakeDb {
         name: params[1],
         key_hash: params[2],
         key_prefix: params[3],
+        created_by: params[4] ?? null,
         created_at: new Date().toISOString(),
         last_used_at: null,
         revoked_at: null,
@@ -804,6 +805,33 @@ async function main() {
     assert.equal(withKey.ok, true, JSON.stringify(withKey));
     assert.ok(withKey.key.startsWith('rl_'));
     assert.equal(db.apiKeys.length, 1);
+  });
+
+  // Ticket 46af7899: the acting admin is recorded as the new key's
+  // created_by, through createAgentTx and createAgent.
+  await ok('createAgentTx and createAgent record the acting admin as created_by', async () => {
+    const db = new FakeDb();
+    const admin = await auth.createUser(db, {
+      username: 'dylan', password: 'correct horse battery staple', displayName: 'Dylan', roles: ['admin', 'pm'],
+    });
+    const withAdmin = await auth.createAgentTx(db, {
+      username: 'acme-support-engineer', displayName: 'Acme Support Engineer', role: 'engineer', projectId: 'proj-1', createdBy: admin.user.id,
+    });
+    assert.equal(withAdmin.ok, true, JSON.stringify(withAdmin));
+    assert.equal(db.apiKeys[0].created_by, admin.user.id, 'createAgentTx records the admin');
+    const listed = await auth.listApiKeys(db, withAdmin.user.id);
+    assert.equal(listed.keys[0].created_by_name, 'Dylan');
+    // Without an actor the key is still issued, with no issuer.
+    const plain = await auth.createAgent(db, {
+      username: 'worker-1', displayName: 'Worker One', role: 'tester',
+    });
+    assert.equal(plain.ok, true, JSON.stringify(plain));
+    assert.equal(db.apiKeys[1].created_by, null, 'no actor, no issuer');
+    const withActor = await auth.createAgent(db, {
+      username: 'worker-2', displayName: 'Worker Two', role: 'tester', actorId: admin.user.id,
+    });
+    assert.equal(withActor.ok, true, JSON.stringify(withActor));
+    assert.equal(db.apiKeys[2].created_by, admin.user.id, 'createAgent records the actor');
   });
 
   console.log(`\n${passed} auth service tests passed.`);
