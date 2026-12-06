@@ -17,15 +17,16 @@
 //   1. the current state allows this transition,
 //   2. the actor holds the role the transition requires,
 //   3. the actor is not handling their own work (review/test/deploy).
-// Any failure rejects the transition; the rejection itself is audited
-// (see server/tickets.js).
+// Any failure rejects the transition; the rejection itself is not
+// recorded in history (ticket a0767724) — the reason travels in the
+// error response (see server/tickets.js).
 //
 // Accounts hold roles, not the other way round (ch. 11): one account may
 // hold several roles, so validation takes the actor's full role list and
 // checks membership. The result carries `attemptedRole` — the role the
 // transition requires when one applies, otherwise the actor's first
-// workflow role (or 'pm' when they hold none) — so the audit log always
-// records a role for the attempt.
+// workflow role (or 'pm' when they hold none) — so a successful
+// transition's history row always records the role that performed it.
 
 const STATUSES = [
   'requirement',
@@ -90,6 +91,19 @@ const TRANSITIONS = [
   { from: 'decomposing', to: 'needs_clarification', role: 'leader', requiresReason: true, requiresHandoff: false, selfCheck: false, kind: 'clarify' },
   { from: 'decomposing', to: 'pending_dev', role: 'leader', requiresReason: false, requiresHandoff: true, selfCheck: false, kind: 'forward' },
   { from: 'pending_dev', to: 'in_dev', role: 'engineer', requiresReason: false, requiresHandoff: false, selfCheck: false, kind: 'pickup' },
+  // (ticket a0767724, ch. 12): a pending_dev ticket that is not ready to
+  // be picked up goes back to the Leader's queue for a plan/handoff
+  // correction, with a reason. Kind 'return': a move back to a working
+  // state for the same ticket, not a fresh pickup or a forward step.
+  // The Leader sends it back with a reason and re-submits it through
+  // the existing decomposing -> pending_dev path once corrected; the
+  // history then shows a clean round trip with reasons, and nothing is
+  // recorded for the correction itself. The transition keeps its own
+  // 'leader' role: it is the first exception to the "one responsible
+  // role per state" model (ch. 15) — pending_dev is picked up by an
+  // engineer but sent back by the Leader — so the roles-map override
+  // must not rewrite it (see effectiveTransitionRole below).
+  { from: 'pending_dev', to: 'decomposing', role: 'leader', requiresReason: true, requiresHandoff: false, selfCheck: false, kind: 'return' },
   { from: 'in_dev', to: 'pending_review', role: 'engineer', requiresReason: false, requiresHandoff: true, selfCheck: false, kind: 'forward' },
   { from: 'in_dev', to: 'needs_clarification', role: 'engineer', requiresReason: true, requiresHandoff: false, selfCheck: false, kind: 'clarify' },
   { from: 'pending_review', to: 'in_review', role: 'reviewer', requiresReason: false, requiresHandoff: false, selfCheck: true, kind: 'pickup' },
@@ -217,6 +231,26 @@ function checkProjectScope(ticket, actorRoles, assignedProjectId) {
   return { ok: true };
 }
 
+// The role a transition actually requires under a roles map (design doc
+// ch. 14): the map names the role responsible for a state, and that role
+// replaces the transition's built-in role — but only for the transitions
+// the state's owner performs. A transition performed by a different role
+// keeps its own role: the map assigns who owns a state, not who may
+// send work back from it. (Ticket a0767724: pending_dev is picked up by
+// an engineer but sent back to decomposing by the Leader; the map's
+// engineer must not rewrite the return's leader role.)
+// The reference is the BUILTIN roles map, not the definition's own map:
+// a workflow's own map already agrees with its transitions, so the
+// comparison is only meaningful against the built-in assignment —
+// comparing against the definition's own map would mistake a custom
+// workflow's override for an intrinsic role (see the 'workflow
+// override' test in stateMachine.test.js).
+function effectiveTransitionRole(rule, mapRole) {
+  if (!mapRole || !ROLES.includes(mapRole)) return rule.role;
+  if (rule.role !== BUILTIN_DEFINITION.roles[rule.from]) return rule.role;
+  return mapRole;
+}
+
 // Validate one transition attempt against a workflow definition.
 // Returns { ok: true, rule, attemptedRole } or
 // { ok: false, error, message, attemptedRole }. `ticket` needs
@@ -227,7 +261,10 @@ function checkProjectScope(ticket, actorRoles, assignedProjectId) {
 // `roleOverrides` is an optional roles map (design doc ch. 14): when it
 // names a valid workflow role for the ticket's current state, that role
 // replaces the rule's built-in role — including in the returned rule, so
-// the audit row records the role actually exercised. Cancel stays
+// the history row records the role actually exercised — except for a
+// transition performed by a different role than the state's owner,
+// which keeps its own role (ticket a0767724: the Leader's return from
+// pending_dev is not rewritten to the map's engineer). Cancel stays
 // PM-only and ignores overrides. Missing-content failures
 // (reason_required, handoff_required) are validation errors, not
 // authorization failures: the caller distinguishes them by error code,
@@ -277,11 +314,14 @@ function validateTransitionFor(definition, { ticket, actorId, actorRoles, toStat
   }
   // Workflow override (design doc ch. 14): the active workflow may
   // reassign the role responsible for this state. Only a valid workflow
-  // role counts; anything else keeps the built-in role.
+  // role counts; anything else keeps the built-in role. The override
+  // applies to the transitions the state's owner performs; a transition
+  // performed by a different role keeps its own role (ticket a0767724).
   let rule = found;
   const override = roleOverrides && roleOverrides[from];
-  if (override && ROLES.includes(override.role) && override.role !== found.role) {
-    rule = { ...found, role: override.role };
+  const effectiveRole = effectiveTransitionRole(found, override && override.role);
+  if (effectiveRole !== found.role) {
+    rule = { ...found, role: effectiveRole };
   }
   if (!roles.includes(rule.role)) {
     return { ok: false, error: 'wrong_role', message: `Moving from ${from} to ${toStatus} requires role ${rule.role}, which you do not hold.`, attemptedRole: rule.role };
@@ -311,10 +351,10 @@ function validateTransition(opts) {
 function allowedTransitionsFor(definition, ticket, actorRole, roleOverrides) {
   if (!ROLES.includes(actorRole) || isTerminalFor(definition, ticket.status)) return [];
   const override = roleOverrides && roleOverrides[ticket.status];
-  const effectiveRole = override && ROLES.includes(override.role) ? override.role : null;
+  const mapRole = override && ROLES.includes(override.role) ? override.role : null;
   const out = [];
   for (const rule of definition.transitions || []) {
-    if (rule.from === ticket.status && (effectiveRole || rule.role) === actorRole) {
+    if (rule.from === ticket.status && effectiveTransitionRole(rule, mapRole) === actorRole) {
       out.push({ to: rule.to, requiresReason: rule.requiresReason, requiresHandoff: rule.requiresHandoff, kind: rule.kind });
     }
   }
@@ -352,4 +392,5 @@ module.exports = {
   validateTransitionFor,
   allowedTransitions,
   allowedTransitionsFor,
+  effectiveTransitionRole,
 };

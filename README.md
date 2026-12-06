@@ -44,23 +44,27 @@ capture list.
   `pending_review` → `in_review` → `pending_test` → `in_test` →
   `pending_deploy` → `deploying` → `delivered`; `cancelled` is the other
   terminal state. Review or test failure returns to `in_dev`; deploy failure
-  returns to `in_test`. A tester who cannot judge acceptance asks the PM
+  returns to `in_test`. A Leader may send a `pending_dev` ticket back to
+  `decomposing` for a plan or handoff correction (reason required, ticket
+  a0767724); the ticket re-enters `pending_dev` through the existing path
+  once corrected. A tester who cannot judge acceptance asks the PM
   instead of returning the ticket to development: `in_test` →
   `needs_acceptance_clarification` → `in_test`, with a required reason
   each way, and the ticket stays in the testing stage throughout.
-- **Who may transition what (20 legal transitions):** PM, Leader, Engineer,
+- **Who may transition what (21 legal transitions):** PM, Leader, Engineer,
   Reviewer, Tester and Deployer each own their own transitions. Reviewer,
   Tester and Deployer may be the same engineer wearing different hats, but
   nobody may review, test or deploy their own work — the server enforces
   this, it is not left to self-discipline. The PM may cancel a ticket
-  from any non-terminal state (reason required); that is the 20th
+  from any non-terminal state (reason required); that is the 21st
   transition.
 - **Storage:** a separate, independent PostgreSQL database on the same
   PostgreSQL server as WebTracker (own database, own credentials). No Jira,
   no shared tables with WebTracker.
 - **Audit:** every transition records who, when, from which state, to which
-  state, and why, plus attached output. History is append-only; rejected
-  transition attempts are logged too.
+  state, and why, plus attached output. History is append-only; a rejected
+  transition attempt writes no history row (ticket a0767724) — the reason
+  travels in the error response.
 - **Accounts & authentication (locked 2026-11-11):** every caller logs in
   as an account that holds one or more roles (`pm`, `leader`, `engineer`,
   `reviewer`, `tester`, `deployer`, `ui_ux`, `planner`, `worker`, `reporter`, `guest`, `admin`). Passwords are hashed with
@@ -129,7 +133,7 @@ relay/
 ├── server/               # Express backend (Node.js)
 │   ├── index.js          # entry point, API routes
 │   ├── database.js       # pg Pool, auto-creates tables on startup
-│   ├── stateMachine.js   # definition-driven state machine; built-in 14 states, 20 legal transitions, role checks
+│   ├── stateMachine.js   # definition-driven state machine; built-in 14 states, 21 legal transitions, role checks
 │   ├── workflowExamples.js # the three example flows (spec with/without confirmation, incident), test fixtures
 │   ├── tickets.js        # ticket service: create / transition / history / claim queue
 │   ├── documents.js      # document service: file / list / categories / download
@@ -158,7 +162,7 @@ relay/
 │   ├── viewHash.test.js
 │   └── migrations.test.js
 ├── db/
-│   └── migrations/       # schema as SQL migrations (001-025)
+│   └── migrations/       # schema as SQL migrations (001-031)
 ├── doc/
 │   └── design.md         # design document (Traditional Chinese)
 ├── screenshots/          # README screenshots (see screenshots/README.md)
@@ -186,7 +190,7 @@ The backend needs a PostgreSQL database (default name `relay`, see
 not done by the code in this repo; the server creates the `tickets`,
 `ticket_transitions`, `users`, `sessions`, `api_keys`, `projects`,
 `monitor_reminders`, `workflows` and `tasks` tables itself on startup (migrations
-`db/migrations/001-025`). The `tasks` table holds the Task sub-dimension
+`db/migrations/001-031`). The `tasks` table holds the Task sub-dimension
 under Tickets: leaders decompose a ticket into Tasks (Pending / In
 Progress / Completed), engineers update Task statuses, and the ticket
 detail and list payloads carry `task_completed` / `task_total`.
@@ -320,8 +324,8 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-699 tests in total: state machine 21, tickets 82, tasks 12, projects 32, onboarding 45, agent-readable operating rules 13, public base URL 5, auth 30,
-admin 8, API keys 8, monitor 18, workflows 32, quick-create builder 12, documents 36, document tickets 16, document render 18, gantt helpers 27, admin nav 5, view hash 8, migrations 45, role lists 5, title bar 11, dashboard redesign 17, ticket detail redesign 20, projects redesign 22, tickets list redesign 18, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 4, admin users 3, theme tints 12, new ticket redesign 11, admin overview redesign 9, admin users redesign 11.
+706 tests in total: state machine 22, tickets 86, tasks 12, projects 32, onboarding 45, agent-readable operating rules 13, public base URL 5, auth 30,
+admin 8, API keys 8, monitor 18, workflows 33, quick-create builder 12, documents 36, document tickets 16, document render 18, gantt helpers 27, admin nav 5, view hash 8, migrations 46, role lists 5, title bar 11, dashboard redesign 17, ticket detail redesign 20, projects redesign 22, tickets list redesign 18, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 4, admin users 3, theme tints 12, new ticket redesign 11, admin overview redesign 9, admin users redesign 11.
 
 ## Accounts & authentication
 
@@ -408,8 +412,8 @@ admin 8, API keys 8, monitor 18, workflows 32, quick-create builder 12, document
   the blocking tickets and files. The same checks also run on a pickup
   made through `POST /api/tickets/:id/transitions` (ticket 09495bf3):
   picking up a blocked ticket that way is refused with the same 403
-  `dependency_unmet` / `file_conflict` and `blocking` array, the attempt
-  is audited as a `rejected` transition, and the detail page shows the
+  `dependency_unmet` / `file_conflict` and `blocking` array, and the attempt
+  writes no history row (ticket a0767724), and the detail page shows the
   blocked reason for a transitions pickup too. A second exception (ch. 18, ticket
   474f772a): a claim carries the onboarding version the agent last read
   (`onboarding_version` in the claim body), and an agent holding a stale
@@ -429,8 +433,9 @@ admin 8, API keys 8, monitor 18, workflows 32, quick-create builder 12, document
   session or a key. An assigned account's queue (`GET /api/queue`) and
   ticket list (`GET /api/tickets`) only return that project's tickets,
   whatever project filter it passes, and a transition on another
-  project's ticket is rejected server-side (403 `out_of_scope`, audited
-  as a rejected attempt). The same scope covers reading a ticket:
+  project's ticket is rejected server-side (403 `out_of_scope`; no history
+  row is written for the refusal, ticket a0767724). The same scope covers
+  reading a ticket:
   `GET /api/tickets/:id` and `GET /api/tickets/:id/transitions` on
   another project's ticket return 403 `out_of_scope`, audited as a
   rejected read. An unassigned account sees all projects, as
@@ -446,7 +451,8 @@ admin 8, API keys 8, monitor 18, workflows 32, quick-create builder 12, document
   sends the ticket back to `needs_clarification` with a specific
   question. A missing required reason or handoff note is a validation
   error (400); a wrong role, illegal transition or self-work attempt is
-  an authorization error (403). Both are audited as rejected attempts.
+  an authorization error (403). Neither writes a history row
+  (ticket a0767724): the error response carries the reason.
 - **PM monitor:** the PM duty agent polls `GET /api/monitor/stalled`
   every 15 minutes for tickets stuck in a working state (or
   `needs_clarification`) with no transition for over 30 minutes. The
@@ -974,7 +980,7 @@ log records the role actually exercised.
 | `GET` | `/api/auth/me` | Current account and roles |
 | `GET` | `/api/meta/transitions` | Legal transition table (source of truth for the UI); `?workflow_id=` returns that workflow's table instead of the built-in one |
 | `POST` | `/api/tickets` | Create a ticket (PM role required; optional `project_id` and `workflow_id`, defaulting to the built-in flow; optional `depends_on` (UUID[] — ticket ids this ticket depends on) and `files` (TEXT[] — repo-relative paths this ticket will touch); entries are trimmed and de-duplicated, a non-UUID dependency or an empty file string is 400; both default to empty, so existing tickets carry no constraint) |
-| `PATCH` | `/api/tickets/:id/plan` | Set or adjust a ticket's plan after creation (leader only; the ticket must exist and not be terminal — a delivered ticket's plan is history; a field left out keeps its current value, null clears it; no transition row is written, since this is not a state change) |
+| `PATCH` | `/api/tickets/:id/plan` | Set or adjust a ticket's plan after creation (leader only; the ticket must exist and not be terminal — a delivered ticket's plan is history; a field left out keeps its current value, null clears it; no transition row is written, since this is not a state change; verified to work on an `in_dev` ticket as well, ticket a0767724) |
 | `GET` | `/api/tickets?status=<state>&project_id=<id\|none>` | List tickets, optionally filtered by state and project; an assigned caller only sees their project's tickets |
 | `GET` | `/api/tickets/:id` | One ticket with its full transition history; reading another project's ticket is rejected 403 `out_of_scope` for an assigned caller |
 | `GET` | `/api/tickets/:id/transitions` | Transition history of one ticket; same scope check as the detail |

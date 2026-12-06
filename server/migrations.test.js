@@ -268,7 +268,11 @@ async function main() {
     const m = sql.match(/SET states = '(\[.*?\])'::jsonb, transitions = '(\[.*?\])'::jsonb/);
     assert.ok(m, '013: missing default-workflow seed UPDATE');
     assert.deepEqual(JSON.parse(m[1]), BUILTIN_STATES, '013: seeded states must equal BUILTIN_STATES');
-    assert.deepEqual(JSON.parse(m[2]), BUILTIN_DEFINITION.transitions, '013: seeded transitions must equal BUILTIN_DEFINITION.transitions');
+    // The seed predates migration 031 (ticket a0767724), which adds the
+    // pending_dev -> decomposing return to the stored Default row — so
+    // the 013 seed equals the built-in transitions minus that one row.
+    const before031 = BUILTIN_DEFINITION.transitions.filter((t) => !(t.from === 'pending_dev' && t.to === 'decomposing'));
+    assert.deepEqual(JSON.parse(m[2]), before031, '013: seeded transitions must equal BUILTIN_DEFINITION.transitions as of 013');
     assert.ok(sql.includes("WHERE is_default AND states = '[]'::jsonb"), '013: seed must only fill an empty default workflow');
     // The seed UPDATE is guarded on the is_default column existing:
     // migration 020 drops it, and the server re-runs every migration
@@ -778,6 +782,27 @@ async function main() {
     assert.ok(sql.includes("onboarding_mode IN ('platform', 'one-agent')"), '030: the CHECK must allow exactly platform and one-agent');
     assert.ok(sql.includes('DO $$'), '030: the CHECK add must be inside a DO block guard (idempotence)');
     assert.ok(sql.includes('20559c3f'), '030: header must name this ticket');
+  });
+
+  await ok('migration 031 adds the pending_dev -> decomposing return to the stored Default workflow (ticket a0767724)', async () => {
+    const sql = readMigration('031_add_pending_dev_to_decomposing.sql');
+    // Idempotent: the server re-runs every migration on each startup,
+    // so the UPDATE only runs when the row exists, the pickup it
+    // anchors on is present, and the return is not already there.
+    assert.ok(sql.includes("WHERE name = 'Default' AND project_id IS NULL"), '031: must target the stored Default workflow row');
+    assert.ok(sql.includes("t->>'from' = 'pending_dev' AND t->>'to' = 'decomposing'"), '031: must guard on the return not already existing');
+    assert.ok(sql.includes('jsonb_insert'), '031: must insert the return in position, not append it');
+    assert.ok(sql.includes('"role":"leader"'), '031: the inserted transition must be Leader-only');
+    assert.ok(sql.includes('"kind":"return"'), '031: the inserted transition must be kind return');
+    assert.ok(sql.includes('"requiresReason":true'), '031: the return must require a reason');
+    assert.ok(sql.includes('a0767724'), '031: header must name this ticket');
+    // The inserted object must match the built-in definition exactly,
+    // so the stored row still matches it after the migration.
+    const m = sql.match(/'(\{"from":"pending_dev","to":"decomposing".*?\})'::jsonb/);
+    assert.ok(m, '031: must carry the transition object as a JSON literal');
+    const inserted = JSON.parse(m[1]);
+    const builtin = BUILTIN_DEFINITION.transitions.find((t) => t.from === 'pending_dev' && t.to === 'decomposing');
+    assert.deepEqual(inserted, builtin, '031: the inserted transition must equal the built-in one');
   });
 
   console.log(`\n${passed} migration tests passed.`);

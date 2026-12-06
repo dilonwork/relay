@@ -596,31 +596,30 @@ async function main() {
     const id = made.ticket.id;
     await tickets.transitionTicket(db, id, { actorId: 'leader-1', actorRoles: ['leader'], toStatus: 'decomposing', reason: '' });
     await tickets.transitionTicket(db, id, { actorId: 'leader-1', actorRoles: ['leader'], toStatus: 'pending_dev', reason: 'done', handoff: 'work list' });
-    // The guest may not pick it up: wrong_role, and the audit row
-    // names the rule's role (engineer), never 'guest' — the audit
-    // table's actor_role CHECK allows only workflow roles.
+    // The guest may not pick it up: wrong_role, and no history row is
+    // written for the refusal (ticket a0767724).
     const pickup = await tickets.transitionTicket(db, id, {
       actorId: 'guest-1', actorRoles: ['guest'], toStatus: 'in_dev', reason: '',
     });
     assert.equal(pickup.ok, false);
     assert.equal(pickup.status, 403);
     assert.equal(pickup.error, 'wrong_role');
-    assert.equal(pickup.transition.actor_role, 'engineer');
+    assert.equal(pickup.transition, undefined);
     assert.equal((await tickets.getTicket(db, id)).status, 'pending_dev');
-    // A rule-less attempt falls back to 'pm' in the audit row, which
-    // the CHECK also allows.
+    // A rule-less attempt is refused the same way, with no row.
     const illegal = await tickets.transitionTicket(db, id, {
       actorId: 'guest-1', actorRoles: ['guest'], toStatus: 'delivered', reason: '',
     });
     assert.equal(illegal.ok, false);
     assert.equal(illegal.error, 'illegal_transition');
-    assert.equal(illegal.transition.actor_role, 'pm');
+    assert.equal(illegal.transition, undefined);
     // Reads work: detail, history, and the ticket list.
     const detail = await tickets.getTicketDetail(db, id, { actorId: 'guest-1', actorRoles: ['guest'] });
     assert.equal(detail.ok, true);
     assert.equal(detail.ticket.id, id);
     const history = await tickets.getTicketTransitions(db, id, { actorId: 'guest-1', actorRoles: ['guest'] });
     assert.equal(history.ok, true);
+    assert.equal(history.transitions.length, 3);
     assert.equal((await tickets.listTickets(db, null)).length, 1);
     // Nothing is claimable: the queue answers "what is waiting for
     // me", and nothing ever waits for a read-only guest.
@@ -743,7 +742,7 @@ async function main() {
     assert.equal(res.ticket.developer_id, 'dev-1');
   });
 
-  await ok('illegal transitions are rejected, ticket unchanged, rejection audited', async () => {
+  await ok('illegal transitions are rejected, ticket unchanged, no history row written', async () => {
     const db = new FakeDb();
     const created = await tickets.createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 't', description: 'd',
@@ -757,13 +756,16 @@ async function main() {
     assert.equal(res.error, 'illegal_transition');
     const ticket = await tickets.getTicket(db, id);
     assert.equal(ticket.status, 'requirement');
+    // Ticket a0767724: a rejected attempt writes no history row and
+    // carries no transition field — the history holds only the
+    // creation row.
+    assert.equal(res.transition, undefined);
     const history = await tickets.listTransitions(db, id);
-    assert.equal(history.length, 2);
-    assert.equal(history[1].result, 'rejected');
-    assert.equal(history[1].to_status, 'in_dev');
+    assert.equal(history.length, 1);
+    assert.equal(history[0].result, 'applied');
   });
 
-  await ok('self-work is enforced through the service, with a rejected audit row', async () => {
+  await ok('self-work is enforced through the service, and the rejection writes no history row', async () => {
     const db = new FakeDb();
     const created = await tickets.createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 't', description: 'd',
@@ -781,9 +783,9 @@ async function main() {
     });
     assert.equal(selfReview.ok, false);
     assert.equal(selfReview.error, 'self_work');
-    // The rejected attempt is audited under the role that was exercised.
-    assert.equal(selfReview.transition.actor_role, 'reviewer');
-    assert.equal(selfReview.transition.result, 'rejected');
+    // Ticket a0767724: the rejected attempt writes no history row and
+    // carries no transition field.
+    assert.equal(selfReview.transition, undefined);
     const otherReview = await tickets.transitionTicket(db, id, {
       actorId: 'rev-2', actorRoles: ['reviewer'], toStatus: 'in_review', reason: '',
     });
@@ -808,7 +810,12 @@ async function main() {
     });
     assert.equal(noRole.ok, false);
     assert.equal(noRole.error, 'wrong_role');
-    assert.equal(noRole.transition.actor_role, 'reviewer');
+    // Ticket a0767724: the rejection writes no history row and carries
+    // no transition field — the history still holds only the four
+    // applied moves plus the creation row.
+    assert.equal(noRole.transition, undefined);
+    const noRoleHistory = await tickets.listTransitions(db, id);
+    assert.equal(noRoleHistory.length, 5);
     const ticket = await tickets.getTicket(db, id);
     assert.equal(ticket.status, 'pending_review');
   });
@@ -895,7 +902,7 @@ async function main() {
     });
     const id = created.ticket.id;
     await tickets.transitionTicket(db, id, { actorId: 'leader-1', actorRoles: ['leader'], toStatus: 'decomposing', reason: '' });
-    // Missing handoff: 400, ticket unchanged, rejection audited.
+    // Missing handoff: 400, ticket unchanged, no history row written.
     const noHandoff = await tickets.transitionTicket(db, id, {
       actorId: 'leader-1', actorRoles: ['leader'], toStatus: 'pending_dev', reason: 'split done', handoff: '   ',
     });
@@ -903,10 +910,10 @@ async function main() {
     assert.equal(noHandoff.status, 400);
     assert.equal(noHandoff.error, 'handoff_required');
     assert.equal((await tickets.getTicket(db, id)).status, 'decomposing');
+    // Ticket a0767724: the rejected attempt writes no history row.
+    assert.equal(noHandoff.transition, undefined);
     const history = await tickets.listTransitions(db, id);
-    assert.equal(history.length, 3);
-    assert.equal(history[2].result, 'rejected');
-    assert.equal(history[2].to_status, 'pending_dev');
+    assert.equal(history.length, 2);
     // With a handoff note the transition applies and the note is stored.
     const withHandoff = await tickets.transitionTicket(db, id, {
       actorId: 'leader-1', actorRoles: ['leader'], toStatus: 'pending_dev', reason: 'split done',
@@ -1495,7 +1502,7 @@ async function main() {
     assert.equal(cancelled.ticket.status, 'cancelled');
   });
 
-  await ok('pickup via transitions (ticket 09495bf3): a rejected pickup is audited as a rejected transition row', async () => {
+  await ok('pickup via transitions (ticket 09495bf3): a rejected pickup writes no history row (ticket a0767724)', async () => {
     const db = new FakeDb();
     const dep = db.seedTicket({ status: 'in_review' });
     const waiting = db.seedTicket({ status: 'pending_dev', depends_on: [dep.id] });
@@ -1504,16 +1511,14 @@ async function main() {
     });
     assert.equal(refused.ok, false);
     assert.equal(refused.status, 403);
-    assert.ok(refused.transition, 'the rejection carries its audit row');
-    assert.equal(refused.transition.result, 'rejected');
-    assert.equal(refused.transition.actor_role, 'engineer');
-    assert.equal(refused.transition.from_status, 'pending_dev');
-    assert.equal(refused.transition.to_status, 'in_dev');
-    assert.ok(refused.transition.reason.includes(dep.id.slice(0, 8)), refused.transition.reason);
-    // The history shows the attempt and nothing applied.
+    // The blocked pickup is refused with the same 403 and blocking
+    // array, but writes no history row and carries no transition
+    // field — the reason travels in the response, not in the audit log.
+    assert.equal(refused.transition, undefined);
+    assert.ok(refused.message.includes(dep.id.slice(0, 8)), refused.message);
+    assert.ok(Array.isArray(refused.blocking) && refused.blocking.length > 0);
     const history = await tickets.listTransitions(db, waiting.id);
-    assert.equal(history.length, 1);
-    assert.equal(history[0].result, 'rejected');
+    assert.equal(history.length, 0);
     assert.equal((await tickets.getTicket(db, waiting.id)).status, 'pending_dev');
   });
 
@@ -1528,6 +1533,150 @@ async function main() {
     assert.ok(inTransitions > -1 && inTransitions < claimRoute, 'the transitions route must forward blocking on a failed result');
     const inClaim = src.indexOf(spread, claimRoute);
     assert.ok(inClaim > -1, 'the claim route still forwards blocking');
+  });
+
+  await ok('return to decomposing (ticket a0767724): leader sends a pending_dev ticket back, corrects it, and re-submits it; the history is a clean round trip', async () => {
+    const db = new FakeDb();
+    const created = await tickets.createTicket(db, {
+      actorId: 'pm-1', actorRoles: ['pm'], title: 't', description: 'd',
+    });
+    const id = created.ticket.id;
+    await tickets.transitionTicket(db, id, { actorId: 'leader-1', actorRoles: ['leader'], toStatus: 'decomposing', reason: '' });
+    await tickets.transitionTicket(db, id, { actorId: 'leader-1', actorRoles: ['leader'], toStatus: 'pending_dev', reason: 'split done', handoff: 'work list: 1) build 2) test' });
+    // A non-Leader may not send it back — and the refusal writes no row.
+    const byEngineer = await tickets.transitionTicket(db, id, {
+      actorId: 'dev-1', actorRoles: ['engineer'], toStatus: 'decomposing', reason: 'looks wrong',
+    });
+    assert.equal(byEngineer.ok, false);
+    assert.equal(byEngineer.error, 'wrong_role');
+    assert.equal(byEngineer.transition, undefined);
+    // The Leader sends it back with a reason; the ticket returns to
+    // the Leader's queue unassigned (decomposing is owned by whoever
+    // claims it), and the developer is untouched (none yet).
+    const back = await tickets.transitionTicket(db, id, {
+      actorId: 'leader-1', actorRoles: ['leader'], toStatus: 'decomposing', reason: 'plan needs a correction',
+    });
+    assert.equal(back.ok, true, JSON.stringify(back));
+    assert.equal(back.ticket.status, 'decomposing');
+    assert.equal(back.ticket.assignee_id, null);
+    assert.equal(back.transition.from_status, 'pending_dev');
+    assert.equal(back.transition.to_status, 'decomposing');
+    assert.equal(back.transition.reason, 'plan needs a correction');
+    // The Leader corrects the plan while it sits in decomposing...
+    const edited = await tickets.updateTicketPlan(db, id, {
+      actorId: 'leader-1', actorRoles: ['leader'], files: ['src/index.css'],
+    });
+    assert.equal(edited.ok, true, JSON.stringify(edited));
+    assert.deepEqual(edited.ticket.files, ['src/index.css']);
+    // ...and re-submits it through the existing path.
+    const resubmit = await tickets.transitionTicket(db, id, {
+      actorId: 'leader-1', actorRoles: ['leader'], toStatus: 'pending_dev', reason: 'split corrected', handoff: 'work list: 1) build 2) test',
+    });
+    assert.equal(resubmit.ok, true, JSON.stringify(resubmit));
+    assert.equal(resubmit.ticket.status, 'pending_dev');
+    // The history is a clean round trip: create, decompose, submit,
+    // return, re-submit — applied rows only, no rejected rows.
+    const history = await tickets.listTransitions(db, id);
+    assert.deepEqual(
+      history.map((t) => `${t.from_status || '(created)'} -> ${t.to_status}`),
+      [
+        '(created) -> requirement',
+        'requirement -> decomposing',
+        'decomposing -> pending_dev',
+        'pending_dev -> decomposing',
+        'decomposing -> pending_dev',
+      ]
+    );
+    assert.ok(history.every((t) => t.result === 'applied'));
+    // The Leader's next step from pending_dev is the return, and the
+    // engineer's is the pickup.
+    const leaderNext = await tickets.attachNextTransitions(db, [await tickets.getTicket(db, id)], ['leader']);
+    assert.equal(leaderNext[0].next_transition.to, 'decomposing');
+    assert.equal(leaderNext[0].next_transition.kind, 'return');
+    const engineerNext = await tickets.attachNextTransitions(db, [await tickets.getTicket(db, id)], ['engineer']);
+    assert.equal(engineerNext[0].next_transition.to, 'in_dev');
+    assert.equal(engineerNext[0].next_transition.kind, 'pickup');
+  });
+
+  await ok('return to pending_dev re-runs the claim-block checks (ticket a0767724)', async () => {
+    const db = new FakeDb();
+    const dep = db.seedTicket({ id: '44444444-4444-4444-8444-444444444444', status: 'in_review' });
+    const created = await tickets.createTicket(db, {
+      actorId: 'pm-1', actorRoles: ['pm'], title: 't', description: 'd',
+    });
+    const id = created.ticket.id;
+    await tickets.transitionTicket(db, id, { actorId: 'leader-1', actorRoles: ['leader'], toStatus: 'decomposing', reason: '' });
+    await tickets.transitionTicket(db, id, { actorId: 'leader-1', actorRoles: ['leader'], toStatus: 'pending_dev', reason: 'split done', handoff: 'work list' });
+    // The Leader sends it back and adds a dependency that has not
+    // reached a terminal state yet.
+    await tickets.transitionTicket(db, id, { actorId: 'leader-1', actorRoles: ['leader'], toStatus: 'decomposing', reason: 'depends on the review outcome' });
+    const edited = await tickets.updateTicketPlan(db, id, {
+      actorId: 'leader-1', actorRoles: ['leader'], dependsOn: [dep.id],
+    });
+    assert.equal(edited.ok, true, JSON.stringify(edited));
+    await tickets.transitionTicket(db, id, { actorId: 'leader-1', actorRoles: ['leader'], toStatus: 'pending_dev', reason: 'split corrected', handoff: 'work list' });
+    // The next pickup is blocked by the new dependency — the check
+    // reads the live plan, so no code was needed to re-run it.
+    const blocked = await tickets.transitionTicket(db, id, {
+      actorId: 'dev-1', actorRoles: ['engineer'], toStatus: 'in_dev', reason: '',
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.status, 403);
+    assert.equal(blocked.error, 'dependency_unmet');
+    assert.equal(blocked.transition, undefined);
+    // The same block applies on the claim endpoint.
+    const blockedClaim = await tickets.claimTicket(db, id, { actorId: 'dev-1', actorRoles: ['engineer'] });
+    assert.equal(blockedClaim.ok, false);
+    assert.equal(blockedClaim.error, 'dependency_unmet');
+    // The dependency finishes, and the pickup works.
+    dep.status = 'delivered';
+    const pickedUp = await tickets.transitionTicket(db, id, {
+      actorId: 'dev-1', actorRoles: ['engineer'], toStatus: 'in_dev', reason: '',
+    });
+    assert.equal(pickedUp.ok, true, JSON.stringify(pickedUp));
+    assert.equal(pickedUp.ticket.status, 'in_dev');
+  });
+
+  await ok('pickup via transitions (ticket a0767724): a file_conflict refusal writes no history row', async () => {
+    const db = new FakeDb();
+    const busy = db.seedTicket({ status: 'in_dev', files: ['src/index.css'] });
+    busy.assignee_id = 'dev-1';
+    const waiting = db.seedTicket({ status: 'pending_dev', files: ['src/index.css'] });
+    const refused = await tickets.transitionTicket(db, waiting.id, {
+      actorId: 'dev-2', actorRoles: ['engineer'], toStatus: 'in_dev', reason: '',
+    });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.status, 403);
+    assert.equal(refused.error, 'file_conflict');
+    assert.equal(refused.transition, undefined);
+    assert.ok(Array.isArray(refused.blocking) && refused.blocking.length > 0);
+    const history = await tickets.listTransitions(db, waiting.id);
+    assert.equal(history.length, 0);
+  });
+
+  await ok('plan PATCH works on an in_dev ticket (ticket a0767724)', async () => {
+    const db = new FakeDb();
+    const created = await tickets.createTicket(db, {
+      actorId: 'pm-1', actorRoles: ['pm'], title: 't', description: 'd',
+    });
+    const id = created.ticket.id;
+    await tickets.transitionTicket(db, id, { actorId: 'leader-1', actorRoles: ['leader'], toStatus: 'decomposing', reason: '' });
+    await tickets.transitionTicket(db, id, { actorId: 'leader-1', actorRoles: ['leader'], toStatus: 'pending_dev', reason: 'split done', handoff: 'work list' });
+    await tickets.transitionTicket(db, id, { actorId: 'dev-1', actorRoles: ['engineer'], toStatus: 'in_dev', reason: '' });
+    // updateTicketPlan only refuses a terminal ticket (and a
+    // non-Leader): an in_dev ticket's plan can still be adjusted by
+    // the Leader. See README / design doc ch. 12 for the documented
+    // behaviour.
+    const updated = await tickets.updateTicketPlan(db, id, {
+      actorId: 'leader-1', actorRoles: ['leader'], files: ['src/index.css'],
+    });
+    assert.equal(updated.ok, true, JSON.stringify(updated));
+    assert.deepEqual(updated.ticket.files, ['src/index.css']);
+    assert.equal(updated.ticket.status, 'in_dev');
+    // The plan edit writes no transition row: the history is unchanged.
+    const history = await tickets.listTransitions(db, id);
+    assert.equal(history.length, 4);
+    assert.ok(history.every((t) => t.result === 'applied'));
   });
 
   await ok('claim (ticket c1ff08e3): an assigned account may not claim another project ticket', async () => {
@@ -1587,7 +1736,8 @@ async function main() {
       to: 'in_dev', role: 'engineer', kind: 'pickup', requires_reason: false, requires_handoff: false,
     });
     // The tester may pick up the custom-workflow ticket; the engineer
-    // is refused with wrong_role, and the audit row names the tester.
+    // is refused with wrong_role, and no history row is written for
+    // the refusal (ticket a0767724).
     const byTester = await tickets.transitionTicket(db, a.ticket.id, {
       actorId: 'qa-1', actorRoles: ['tester'], toStatus: 'in_dev', reason: '',
     });
@@ -1609,7 +1759,7 @@ async function main() {
     });
     assert.equal(refused.ok, false);
     assert.equal(refused.error, 'wrong_role');
-    assert.equal(refused.transition.actor_role, 'tester');
+    assert.equal(refused.transition, undefined);
     assert.equal((await tickets.getTicket(db, c.ticket.id)).status, 'pending_dev');
   });
 
@@ -1780,7 +1930,7 @@ async function main() {
     assert.equal(unassigned.length, 2);
   });
 
-  await ok('cross-project transitions are rejected and audited; same-project transitions pass', async () => {
+  await ok('cross-project transitions are rejected and write no history row; same-project transitions pass', async () => {
     const db = new FakeDb();
     const pm = { actorId: 'pm-1', actorRoles: ['pm'] };
     db.seedActiveWorkflow('proj-1');
@@ -1800,9 +1950,12 @@ async function main() {
     assert.equal(cross.status, 403);
     assert.equal(cross.error, 'out_of_scope');
     assert.equal((await tickets.getTicket(db, a.ticket.id)).status, 'pending_dev');
+    // Ticket a0767724: the refusal writes no history row — the last
+    // row is still the applied move into pending_dev.
+    assert.equal(cross.transition, undefined);
     const history = await tickets.listTransitions(db, a.ticket.id);
-    assert.equal(history[history.length - 1].result, 'rejected');
-    assert.equal(history[history.length - 1].to_status, 'in_dev');
+    assert.equal(history[history.length - 1].result, 'applied');
+    assert.equal(history[history.length - 1].to_status, 'pending_dev');
     // An uncategorized ticket is out of scope for an assigned engineer too.
     const uncategorized = await tickets.transitionTicket(db, c.ticket.id, {
       actorId: 'dev-1', actorRoles: ['engineer'], toStatus: 'in_dev', assignedProjectId: 'proj-1',
@@ -1958,9 +2111,11 @@ async function main() {
     assert.equal(noReason.ok, false);
     assert.equal(noReason.status, 400);
     assert.equal(noReason.error, 'reason_required');
+    assert.equal(noReason.transition, undefined);
     const wrongRole = await tickets.transitionTicket(db, id, { ...leader, toStatus: 'feature_planning', reason: 'nope' });
     assert.equal(wrongRole.ok, false);
     assert.equal(wrongRole.status, 403);
+    assert.equal(wrongRole.transition, undefined);
     const back = await tickets.transitionTicket(db, id, { ...pm, toStatus: 'feature_planning', reason: 'Acceptance metric missing' });
     assert.equal(back.ok, true, JSON.stringify(back));
     assert.equal(back.ticket.status, 'feature_planning');
@@ -1978,9 +2133,11 @@ async function main() {
     assert.equal(stuck.ok, false);
     assert.equal(stuck.status, 403);
     assert.equal(stuck.error, 'terminal');
+    assert.equal(stuck.transition, undefined);
     const full = await tickets.getTicketWithHistory(db, id);
     // The applied rows trace the path; the three rejected attempts
-    // (no reason, wrong role, terminal) are audited too (ch. 7).
+    // (no reason, wrong role, terminal) write no history row
+    // (ticket a0767724) — the history holds only the applied moves.
     assert.deepEqual(
       full.transitions.filter((t) => t.result === 'applied').map((t) => `${t.from_status || '(created)'} -> ${t.to_status}`),
       [
@@ -1994,15 +2151,7 @@ async function main() {
       ]
     );
     const rejected = full.transitions.filter((t) => t.result === 'rejected');
-    assert.equal(rejected.length, 3);
-    assert.deepEqual(
-      rejected.map((t) => `${t.from_status} -> ${t.to_status}`),
-      [
-        'user_confirmation -> feature_planning',
-        'user_confirmation -> feature_planning',
-        'delivered -> user_requirement',
-      ]
-    );
+    assert.equal(rejected.length, 0);
   });
 
   await ok('flow B walks end to end without a confirmation step', async () => {
@@ -2355,7 +2504,7 @@ async function main() {
     assert.deepEqual((await tickets.listClaimable(db, ['reviewer'])).map((q) => q.id), [inReview.id]);
   });
 
-  await ok('closure guard (ticket 0ae37c3b): move to delivered with open Tasks is 409 tasks_incomplete, names them, and is audited', async () => {
+  await ok('closure guard (ticket 0ae37c3b): move to delivered with open Tasks is 409 tasks_incomplete, names them, and writes no history row', async () => {
     const db = new FakeDb();
     const ticket = db.seedTicket({ status: 'deploying' });
     db.seedTask({ ticket_id: ticket.id, title: 'Draft spec', sort_order: 0 });
@@ -2370,13 +2519,14 @@ async function main() {
     assert.ok(res.message.includes('2 task(s) still open'), res.message);
     assert.ok(res.message.includes('Draft spec'), res.message);
     assert.ok(res.message.includes('Wireframes'), res.message);
-    // The ticket does not move, and the blocked attempt is audited as
-    // a rejected transition.
+    // The ticket does not move, and the blocked attempt writes no
+    // history row (ticket a0767724); the reason travels in the 409
+    // response instead.
+    assert.equal(res.transition, undefined);
     const stored = db.tickets.find((t) => t.id === ticket.id);
     assert.equal(stored.status, 'deploying');
     const rejected = db.transitions.filter((tr) => tr.result === 'rejected' && tr.to_status === 'delivered');
-    assert.equal(rejected.length, 1);
-    assert.equal(rejected[0].reason, res.message);
+    assert.equal(rejected.length, 0);
   });
 
   await ok('closure guard (ticket 0ae37c3b): the message names up to 5 open Tasks, then "and N more"', async () => {

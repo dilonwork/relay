@@ -834,6 +834,31 @@ async function main() {
     assert.equal(updated.workflow.states.length, 14);
   });
 
+  await ok('create/update: a backward transition keeps the role the designer gave it (ticket a0767724)', async () => {
+    const db = new FakeDb();
+    // The built-in flow's pending_dev -> decomposing return is
+    // performed by the Leader, not by pending_dev's owner (engineer).
+    // Creating a workflow from the built-in definition must keep that
+    // role; re-deriving it from the roles map would silently hand the
+    // return to the engineer.
+    const created = await workflows.createWorkflow(db, { ...ADMIN, name: 'Built-in copy', projectId: 'proj-1', roles: workflows.BUILTIN_WORKFLOW_ROLES });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    const ret = created.workflow.transitions.find((t) => t.from === 'pending_dev' && t.to === 'decomposing');
+    assert.ok(ret, 'the return transition must exist');
+    assert.equal(ret.role, 'leader');
+    assert.equal(ret.kind, 'return');
+    // A roles-only update that reassigns pending_dev still keeps the
+    // return with the Leader while the pickup follows the map.
+    const updated = await workflows.updateWorkflow(db, created.workflow.id, {
+      ...ADMIN, roles: rolesWith({ pending_dev: { role: 'tester' } }),
+    });
+    assert.equal(updated.ok, true, JSON.stringify(updated));
+    const moved = updated.workflow.transitions.find((t) => t.from === 'pending_dev' && t.to === 'in_dev');
+    assert.equal(moved.role, 'tester');
+    const kept = updated.workflow.transitions.find((t) => t.from === 'pending_dev' && t.to === 'decomposing');
+    assert.equal(kept.role, 'leader');
+  });
+
   await ok('update: removing a state that has live tickets is refused; removing an unused state is fine', async () => {
     const db = new FakeDb();
     const ex = examples.FLOW_WITH_CONFIRMATION;
