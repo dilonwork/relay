@@ -783,6 +783,29 @@ async function main() {
     assert.equal(revokedOnly.user.kind, 'agent');
   });
 
+  // createAgentTx skipKey (ticket 20559c3f, D2): pre-provisioning
+  // creates the account WITHOUT a key; the default still creates
+  // one, so every existing caller is unchanged.
+  await ok('createAgentTx with skipKey creates the account with no key', async () => {
+    const db = new FakeDb();
+    const created = await auth.createAgentTx(db, {
+      username: 'acme-support-tester', displayName: 'Acme Support Tester', role: 'tester', projectId: 'proj-1', skipKey: true,
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    assert.equal(created.status, 201);
+    assert.equal(created.user.username, 'acme-support-tester');
+    assert.equal(created.user.kind, 'agent');
+    assert.equal('key' in created, false, 'the result carries no key property at all');
+    assert.equal(db.apiKeys.length, 0, 'no key row was created');
+    // The default still creates a key, exactly as before.
+    const withKey = await auth.createAgentTx(db, {
+      username: 'acme-support-engineer', displayName: 'Acme Support Engineer', role: 'engineer', projectId: 'proj-1',
+    });
+    assert.equal(withKey.ok, true, JSON.stringify(withKey));
+    assert.ok(withKey.key.startsWith('rl_'));
+    assert.equal(db.apiKeys.length, 1);
+  });
+
   console.log(`\n${passed} auth service tests passed.`);
 }
 

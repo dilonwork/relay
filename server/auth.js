@@ -218,7 +218,15 @@ async function createUser(db, { username, password, displayName, roles, kind, pr
 // commit together, or neither does). No validation here: the caller
 // (createAgent, or a flow that supplies valid roles by construction)
 // is responsible for it.
-async function createAgentTx(client, { username, displayName, role, roles, projectId }) {
+//
+// skipKey (ticket 20559c3f, D2): pre-provisioning creates the
+// account WITHOUT a key — the credential is minted later, at
+// binding time, via the existing create-key endpoint, and Dylan
+// hands it over in the chatroom. With skipKey the result carries no
+// `key` property at all (not even null): a pre-provisioned account
+// must never look like it has a key to hand out. Default is false:
+// every existing caller keeps its current behavior.
+async function createAgentTx(client, { username, displayName, role, roles, projectId, skipKey }) {
   // Accept either the legacy single `role` (external project creation)
   // or the `roles` array (Admin create-agent form). No validation here:
   // the caller (createAgent, or a flow that supplies valid roles by
@@ -228,6 +236,9 @@ async function createAgentTx(client, { username, displayName, role, roles, proje
     username, password: null, displayName, roles: roleList, kind: 'agent', projectId,
   });
   if (!created.ok) return created;
+  if (skipKey) {
+    return { ok: true, status: 201, user: created.user };
+  }
   const key = await createApiKey(client, { userId: created.user.id, name: `${created.user.username} key` });
   if (!key.ok) return key;
   return { ok: true, status: 201, user: created.user, key: key.key.key };

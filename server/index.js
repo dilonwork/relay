@@ -418,27 +418,78 @@ app.get('/api/projects/:id', async (req, res) => {
 });
 
 // Change a project's type between internal and external (ticket
-// e21dda61). Admin-only; the service enforces it. Flipping to
-// external provisions the missing role agents (keys shown once);
-// flipping to internal keeps the agents and their keys and stops
-// external onboarding. Flipping to the same type is a no-op.
+// e21dda61) and/or its onboarding mode between 'platform' and
+// 'one-agent' (ticket 20559c3f). Admin-only; the services enforce
+// it. Flipping to external provisions the missing role agents (keys
+// shown once); flipping to internal keeps the agents and their keys
+// and stops external onboarding. Flipping to the same type is a
+// no-op. Changing the onboarding mode only selects which onboarding
+// narrative the document builders generate — no agents are created
+// or removed, no key is issued. A body with neither field is 400;
+// a body with both applies the type flip first, then the mode.
 app.patch('/api/projects/:id', async (req, res) => {
   try {
-    const result = await projects.updateProjectType(db, {
+    const body = req.body || {};
+    const hasType = body.type !== undefined;
+    const hasMode = body.onboarding_mode !== undefined;
+    if (!hasType && !hasMode) {
+      return res.status(400).json({ error: 'bad_request', message: 'Nothing to update: provide type or onboarding_mode.' });
+    }
+    let project = null;
+    let agents = [];
+    if (hasType) {
+      const typed = await projects.updateProjectType(db, {
+        actorId: req.user.id,
+        actorRoles: req.user.roles,
+        projectId: req.params.id,
+        type: body.type,
+        // The origin the request came in on: the project prompt bundle
+        // prints it as the platform's base URL (PUBLIC_URL env wins
+        // when it is set; see server/publicUrl.js).
+        origin: `${req.protocol}://${req.get('host')}`,
+      });
+      if (!typed.ok) return res.status(typed.status).json({ error: typed.error, message: typed.message });
+      project = typed.project;
+      agents = typed.agents;
+    }
+    if (hasMode) {
+      const moded = await projects.updateProjectOnboardingMode(db, {
+        actorId: req.user.id,
+        actorRoles: req.user.roles,
+        projectId: req.params.id,
+        onboardingMode: body.onboarding_mode,
+      });
+      if (!moded.ok) return res.status(moded.status).json({ error: moded.error, message: moded.message });
+      project = moded.project;
+    }
+    // A flip to external returns the newly created role agents, each
+    // with its API key (shown exactly once, here) and onboarding
+    // package; any other change returns an empty agents list.
+    res.json({ project, agents });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Pre-provision one role agent for an external project, without a
+// key (ticket 20559c3f, D2): the announcement step of one-agent
+// mode. Admin only (the /api/admin router enforces it); the service
+// enforces the project and role gates. The account is created with
+// no API key — the credential is minted later, at binding time, via
+// the existing create-key endpoint, and Dylan hands it over in the
+// chatroom. A role that already has an active agent in the project
+// is 409 `username_taken`; a non-external project is 400
+// `not_external`.
+app.post('/api/admin/projects/:id/agents', async (req, res) => {
+  try {
+    const result = await projects.preprovisionProjectAgent(db, {
       actorId: req.user.id,
       actorRoles: req.user.roles,
       projectId: req.params.id,
-      type: req.body ? req.body.type : undefined,
-      // The origin the request came in on: the project prompt bundle
-      // prints it as the platform's base URL (PUBLIC_URL env wins
-      // when it is set; see server/publicUrl.js).
-      origin: `${req.protocol}://${req.get('host')}`,
+      role: req.body ? req.body.role : undefined,
     });
     if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
-    // A flip to external returns the newly created role agents, each
-    // with its API key (shown exactly once, here) and onboarding
-    // package; any other flip returns an empty agents list.
-    res.json({ project: result.project, agents: result.agents });
+    res.status(201).json({ user: result.user });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

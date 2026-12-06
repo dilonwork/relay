@@ -320,8 +320,8 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-671 tests in total: state machine 21, tickets 75, tasks 12, projects 27, onboarding 36, agent-readable operating rules 13, public base URL 5, auth 29,
-admin 8, API keys 8, monitor 18, workflows 32, quick-create builder 12, documents 36, document tickets 16, document render 18, gantt helpers 27, admin nav 5, view hash 8, migrations 44, role lists 5, title bar 9, dashboard redesign 17, ticket detail redesign 20, projects redesign 19, tickets list redesign 18, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 4, admin users 3, theme tints 12, new ticket redesign 11, admin overview redesign 9, admin users redesign 11.
+687 tests in total: state machine 21, tickets 75, tasks 12, projects 32, onboarding 40, agent-readable operating rules 13, public base URL 5, auth 30,
+admin 8, API keys 8, monitor 18, workflows 32, quick-create builder 12, documents 36, document tickets 16, document render 18, gantt helpers 27, admin nav 5, view hash 8, migrations 45, role lists 5, title bar 11, dashboard redesign 17, ticket detail redesign 20, projects redesign 22, tickets list redesign 18, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 4, admin users 3, theme tints 12, new ticket redesign 11, admin overview redesign 9, admin users redesign 11.
 
 ## Accounts & authentication
 
@@ -508,7 +508,22 @@ admin 8, API keys 8, monitor 18, workflows 32, quick-create builder 12, document
   changes the version, so the claim gate can tell a stale copy from a
   fresh one. The view shows no key material
   at all: the document and the bundle never contain a token, and the
-  masked key is not displayed here. See the design doc, ch. 18 and
+  masked key is not displayed here. Each project also carries an
+  **onboarding mode** (ticket 20559c3f, migration 030, default
+  `platform`): `platform` is the shown-once key flow, `one-agent` is
+  the split-chatroom flow — the document gains a "One-agent mode
+  (split chatrooms)" section (announcement, chatroom switch, key
+  handoff, store, verify, confirm) and the bundle's key-source
+  sentences switch to the chatroom handoff, while every other section
+  stays identical; the package response carries a `mode` field. The
+  version fingerprint does not include the mode. An Admin flips the
+  mode from the Projects panel (next to the type control) or via
+  `PATCH /api/projects/:id`; a mode change creates no agents and
+  issues no key. Role agents for one-agent mode are pre-provisioned
+  without a key via `POST /api/admin/projects/:id/agents` (admin
+  only, external projects only, one active agent per role); the key
+  is minted later on the agent's key page and Dylan hands it over in
+  the chatroom. See the design doc, ch. 18 and
   ch. 20.
 - **Agent-readable rules and own onboarding:** any authenticated role
   agent may also read the live operating rules (`GET
@@ -971,7 +986,7 @@ log records the role actually exercised.
 | `GET` | `/api/projects` | List projects with ticket counts and agent counts |
 | `POST` | `/api/projects` | Create a project (PM or Admin); `type` internal (default) or external — external auto-creates one role agent per flow role, each with a key and onboarding package (including the shared project prompt bundle); optional `workflow_id` (a Global workflow) becomes the project's chosen workflow |
 | `GET` | `/api/projects/:id` | One project |
-| `PATCH` | `/api/projects/:id` | Change a project's type (`type` internal or external; admin only; flipping to the same type is a no-op returning the unchanged project with `agents: []`; flipping to external provisions the missing role agents, each with its key shown once; flipping to internal keeps the agents and their keys and stops external onboarding) |
+| `PATCH` | `/api/projects/:id` | Change a project's type (`type` internal or external; admin only; flipping to the same type is a no-op returning the unchanged project with `agents: []`; flipping to external provisions the missing role agents, each with its key shown once; flipping to internal keeps the agents and their keys and stops external onboarding) and/or its onboarding mode (`onboarding_mode` `platform` or `one-agent`, ticket 20559c3f; a mode change creates no agents and issues no key; a body with neither field is 400) |
 | `GET` | `/api/document-categories` | All categories, by name (seeded Prototype, Undefined) |
 | `POST` | `/api/document-categories` | Add a category (PM or Admin; duplicate name answers 409 `category_name_taken`) |
 | `GET` | `/api/documents?project_id=<id\|none>&category_id=<id>` | List documents, optionally filtered by project and category; an assigned caller only sees their project's documents |
@@ -994,6 +1009,7 @@ log records the role actually exercised.
 | `DELETE` | `/api/admin/users/:id` | Remove an account (admin only): unassigns in-progress tickets, revokes API keys, ends sessions, deletes the row; refused for self (403 `cannot_delete_self`), last active admin (409 `last_admin`), unknown account (404 `user_not_found`) |
 | `GET` | `/api/admin/projects/:id/onboarding/:role` | Onboarding package for a role agent: masked key, live document, project prompt bundle, chat room (admin only) |
 | `POST` | `/api/admin/projects/:id/onboarding/:role/rotate-key` | Rotate a role agent's API key: revokes the active key(s) and returns the fresh full key exactly once, 201 (admin only); the package keeps showing only the masked key afterwards |
+| `POST` | `/api/admin/projects/:id/agents` | Pre-provision one role agent for an external project, without a key (ticket 20559c3f, one-agent mode; admin only; `role` must be a workflow role; a role with an active agent is 409 `username_taken`; a non-external project is 400 `not_external`); the response carries the account and no key — the key is minted later via `POST /api/admin/users/:id/api-keys` |
 | `GET` | `/api/operating-rules` | The live operating rules for any authenticated agent: `{work_mode_rules: [{id, text}], standing_rules: [{id, text}]}`, read from `server/operatingRules.js` on every call |
 | `GET` | `/api/projects/:id/onboarding/:role` | The caller's own onboarding package: same live document and prompt bundle as the admin endpoint, but only for the caller's own project and a role it holds (anything else is 403 `out_of_scope`), and with no key data of any kind |
 | `PATCH` | `/api/admin/users/:id/project` | Assign an account to a project, or clear the assignment (`project_id` null; admin only) |

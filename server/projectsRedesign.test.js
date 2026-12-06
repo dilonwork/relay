@@ -278,7 +278,7 @@ async function main() {
     const index = fs.readFileSync(path.join(__dirname, 'index.js'), 'utf8');
     assert.ok(index.includes("app.patch('/api/projects/:id'"), 'PATCH /api/projects/:id route exists');
     assert.ok(index.includes('projects.updateProjectType'), 'route delegates to the service');
-    assert.ok(index.includes("type: req.body ? req.body.type : undefined"), 'route passes the requested type');
+    assert.ok(index.includes('type: body.type'), 'route passes the requested type');
     assert.ok(index.includes('origin: `${req.protocol}://${req.get(\'host\')}`'), 'route passes origin for the prompt bundle');
     // No HTTP-level route harness exists in this repo (every route is
     // a thin pass-through tested at the service level); the admin-only
@@ -287,6 +287,41 @@ async function main() {
     const api = readSrc('api.ts');
     assert.ok(api.includes('updateProjectType'), 'client call exists');
     assert.ok(api.includes("method: 'PATCH'"), 'client uses PATCH');
+  });
+
+  // Onboarding mode (ticket 20559c3f, D4): the PATCH route also
+  // accepts onboarding_mode, and the panel gets a mode control next
+  // to the type control.
+  await ok('the PATCH route also accepts onboarding_mode and delegates to the mode service', () => {
+    const index = fs.readFileSync(path.join(__dirname, 'index.js'), 'utf8');
+    assert.ok(index.includes('projects.updateProjectOnboardingMode'), 'route delegates to the mode service');
+    assert.ok(index.includes('onboardingMode: body.onboarding_mode'), 'route passes the requested mode');
+    assert.ok(index.includes('Nothing to update: provide type or onboarding_mode.'), 'a body with neither field is 400');
+    const api = readSrc('api.ts');
+    assert.ok(api.includes('updateProjectOnboardingMode'), 'client call exists');
+    assert.ok(api.includes('onboarding_mode: mode'), 'client sends onboarding_mode');
+    assert.ok(api.includes('onboarding_mode: string'), 'Project interface carries the mode');
+  });
+
+  await ok('panel shows the onboarding mode and an admin-only mode control with confirmation', () => {
+    const panel = readSrc('ProjectsPanel.tsx');
+    assert.ok(panel.includes('onChangeProjectOnboardingMode'), 'panel takes the mode handler');
+    assert.ok(panel.includes('Onboarding: '), 'mode control names the current mode');
+    assert.ok(panel.includes('switch to '), 'mode control names the target mode');
+    assert.ok(panel.includes('modeChange'), 'mode switch has its own confirmation state');
+    assert.ok(panel.includes('onChangeProjectOnboardingMode(p.id, targetMode)'), 'confirm calls the mode handler');
+    assert.ok(panel.includes('split-chatroom handoff section'), 'one-agent confirmation names what changes');
+    assert.ok(panel.includes('shown-once key flow'), 'platform confirmation names what it goes back to');
+  });
+
+  await ok('App wires the onboarding-mode change and the pre-provision route exists', () => {
+    const app = readSrc('App.tsx');
+    assert.ok(app.includes('handleChangeProjectOnboardingMode'), 'App owns the mode handler');
+    assert.ok(app.includes('api.updateProjectOnboardingMode'), 'handler calls the client');
+    assert.ok(app.includes('onChangeProjectOnboardingMode={handleChangeProjectOnboardingMode}'), 'handler passed to the panel');
+    const index = fs.readFileSync(path.join(__dirname, 'index.js'), 'utf8');
+    assert.ok(index.includes("app.post('/api/admin/projects/:id/agents'"), 'pre-provision route exists');
+    assert.ok(index.includes('projects.preprovisionProjectAgent'), 'route delegates to the service');
   });
 
   await ok('CSS covers the card wrapper and the type-change actions row', () => {

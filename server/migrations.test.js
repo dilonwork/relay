@@ -769,6 +769,17 @@ async function main() {
     assert.ok(sql.includes('d9f355b4'), '026: header must name this ticket');
   });
 
+  await ok('migration 030 adds projects.onboarding_mode, platform by default, with a two-value CHECK', async () => {
+    const sql = readMigration('030_add_projects_onboarding_mode.sql');
+    // Idempotent: the server re-runs every migration on each startup,
+    // so the ADD COLUMN and the CHECK both use IF NOT EXISTS.
+    assert.ok(sql.includes("ALTER TABLE projects ADD COLUMN IF NOT EXISTS onboarding_mode TEXT NOT NULL DEFAULT 'platform'"), '030: must add onboarding_mode idempotently with the platform default');
+    assert.ok(sql.includes('projects_onboarding_mode_check'), '030: must name the CHECK projects_onboarding_mode_check');
+    assert.ok(sql.includes("onboarding_mode IN ('platform', 'one-agent')"), '030: the CHECK must allow exactly platform and one-agent');
+    assert.ok(sql.includes('DO $$'), '030: the CHECK add must be inside a DO block guard (idempotence)');
+    assert.ok(sql.includes('20559c3f'), '030: header must name this ticket');
+  });
+
   console.log(`\n${passed} migration tests passed.`);
 }
 

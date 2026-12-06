@@ -42,6 +42,12 @@ interface ProjectsPanelProps {
   // confirmation first, since the flip provisions role agents (to
   // external) or stops external onboarding (to internal).
   onChangeProjectType: (projectId: string, type: string) => void;
+  // Switch a project's onboarding mode (admin-only, ticket 20559c3f):
+  // 'platform' is the shown-once key flow, 'one-agent' is the
+  // split-chatroom flow. The panel asks for confirmation first, like
+  // the type switch — the change rewrites what the onboarding
+  // document says about the key handoff.
+  onChangeProjectOnboardingMode: (projectId: string, mode: string) => void;
   onClearCreatedAgents: () => void;
   // Clicking a project filters the ticket list to it and switches to the
   // Tickets view, so the user sees that project's tickets (as before,
@@ -91,6 +97,7 @@ export default function ProjectsPanel(props: ProjectsPanelProps) {
     onNewProjectWorkflowIdChange,
     onCreateProject,
     onChangeProjectType,
+    onChangeProjectOnboardingMode,
     onClearCreatedAgents,
     onSelectProject,
   } = props;
@@ -101,6 +108,10 @@ export default function ProjectsPanel(props: ProjectsPanelProps) {
   // the card shows a confirmation inline first, so a flip is never
   // a misclick (ticket e21dda61).
   const [typeChange, setTypeChange] = useState<{ id: string; to: string } | null>(null);
+  // The project whose onboarding mode is being switched, and the
+  // target mode: same inline-confirmation pattern as the type
+  // switch (ticket 20559c3f).
+  const [modeChange, setModeChange] = useState<{ id: string; to: string } | null>(null);
 
   // The workflows list is loaded when the panel mounts: the project
   // cards show each project's chosen workflow, and the create form
@@ -334,6 +345,13 @@ export default function ProjectsPanel(props: ProjectsPanelProps) {
             const attn = attention[p.id] || { waiting: 0, stalled: 0 };
             const targetType = p.type === 'external' ? 'internal' : 'external';
             const confirming = typeChange && typeChange.id === p.id;
+            // The onboarding mode (ticket 20559c3f): a row written
+            // before migration 030 reads as 'platform'.
+            const mode = p.onboarding_mode === 'one-agent' ? 'one-agent' : 'platform';
+            const targetMode = mode === 'one-agent' ? 'platform' : 'one-agent';
+            const modeLabel = mode === 'one-agent' ? 'One-agent' : 'Platform';
+            const targetModeLabel = targetMode === 'one-agent' ? 'One-agent' : 'Platform';
+            const modeConfirming = modeChange && modeChange.id === p.id;
             return (
               <div className="project-card-wrap" key={p.id}>
                 <button
@@ -405,6 +423,40 @@ export default function ProjectsPanel(props: ProjectsPanelProps) {
                         onClick={() => setTypeChange({ id: p.id, to: targetType })}
                       >
                         Change to {targetType === 'external' ? 'External' : 'Internal'}
+                      </button>
+                    )}
+                    {modeConfirming ? (
+                      <>
+                        <span className="muted">
+                          {targetMode === 'one-agent'
+                            ? 'Switch to One-agent mode? The onboarding document gains the split-chatroom handoff section; the shown-once key text is replaced for this project.'
+                            : 'Switch to Platform mode? The onboarding document goes back to the shown-once key flow.'}
+                        </span>
+                        <span>
+                          <button
+                            type="button"
+                            className="primary"
+                            disabled={busy}
+                            onClick={() => {
+                              onChangeProjectOnboardingMode(p.id, targetMode);
+                              setModeChange(null);
+                            }}
+                          >
+                            Confirm switch
+                          </button>{' '}
+                          <button type="button" className="secondary" onClick={() => setModeChange(null)}>
+                            Cancel
+                          </button>
+                        </span>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="link"
+                        disabled={busy}
+                        onClick={() => setModeChange({ id: p.id, to: targetMode })}
+                      >
+                        Onboarding: {modeLabel} — switch to {targetModeLabel}
                       </button>
                     )}
                   </div>

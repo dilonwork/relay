@@ -723,6 +723,29 @@ export default function App() {
     }
   }
 
+  // Change a project's onboarding mode (ticket 20559c3f, admin-only).
+  // No agents are created or removed and no key is issued — the mode
+  // only selects which onboarding narrative the document builders
+  // generate — so this just leaves a notice and reloads the list.
+  async function handleChangeProjectOnboardingMode(projectId: string, mode: string) {
+    setError('');
+    setNotice('');
+    setBusy(true);
+    try {
+      const changed = await api.updateProjectOnboardingMode(projectId, mode);
+      setCreatedAgents(null);
+      setCreatedAgentsHeading(null);
+      setNotice(
+        `Project onboarding mode changed to ${changed.project.onboarding_mode === 'one-agent' ? 'One-agent' : 'Platform'}.`
+      );
+      await loadProjects();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to change project onboarding mode.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleAssignProject(e: React.FormEvent) {
     e.preventDefault();
     if (!detail) return;
@@ -1375,6 +1398,7 @@ export default function App() {
           onNewProjectWorkflowIdChange={setNewProjectWorkflowId}
           onCreateProject={handleCreateProject}
           onChangeProjectType={handleChangeProjectType}
+          onChangeProjectOnboardingMode={handleChangeProjectOnboardingMode}
           onClearCreatedAgents={() => {
             setCreatedAgents(null);
             setCreatedAgentsHeading(null);
