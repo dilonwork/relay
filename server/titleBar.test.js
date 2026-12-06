@@ -102,6 +102,46 @@ async function main() {
     assert.match(css, /\.titlebar-theme \{[^}]*display: inline-flex/, 'the toggle must be visible at all widths');
   });
 
+  await ok('the title bar colors come from theme variables (ticket 409a73f4)', async () => {
+    // Main once shipped the title bar with hard-coded light colors
+    // (#e2e8ee / #94a3b8 / #0f2a3d) while develop used theme variables,
+    // so the bar rendered wrong in dark theme (ticket 409a73f4). The
+    // titlebar block must reference the variables, never the hex values.
+    const css = fs.readFileSync(path.join(__dirname, '..', 'src', 'index.css'), 'utf8');
+    const start = css.indexOf('.titlebar {');
+    assert.ok(start !== -1, 'the .titlebar rule must exist');
+    const hereStart = css.indexOf('.titlebar .crumbs .here {', start);
+    assert.ok(hereStart !== -1, 'the .here rule must exist');
+    const end = css.indexOf('}', hereStart);
+    const block = css.slice(start, end);
+    assert.match(block, /\.titlebar \{[^}]*border-bottom: 1px solid var\(--border\)/, 'the bar border must use var(--border)');
+    assert.match(block, /\.titlebar \.crumbs \.sep \{ color: var\(--text-muted\); \}/, 'the crumb separator must use var(--text-muted)');
+    assert.match(block, /\.titlebar \.crumbs \.here \{[^}]*color: var\(--text\);/, 'the current page must use var(--text)');
+    assert.doesNotMatch(block, /#e2e8ee|#94a3b8|#0f2a3d/, 'no hard-coded light color may remain in the titlebar block');
+  });
+
+  await ok('the title bar theme variables are defined in both themes (ticket 409a73f4)', async () => {
+    // The variables the title bar references must exist in both theme
+    // blocks, or the bar falls back to an unstyled (or wrong) color in
+    // one theme. In particular the dark --text must not be the old
+    // dark-on-dark #0f2a3d.
+    const css = fs.readFileSync(path.join(__dirname, '..', 'src', 'index.css'), 'utf8');
+    function themeBlock(selector) {
+      const start = css.indexOf(selector);
+      assert.ok(start !== -1, `${selector} must exist`);
+      const end = css.indexOf('}', start);
+      return css.slice(start, end);
+    }
+    for (const selector of [':root {', "[data-theme='dark'] {"]) {
+      const block = themeBlock(selector);
+      for (const name of ['--border:', '--text-muted:', '--text:']) {
+        assert.ok(block.includes(name), `${selector} must define ${name}`);
+      }
+    }
+    const dark = themeBlock("[data-theme='dark'] {");
+    assert.doesNotMatch(dark, /--text: #0f2a3d/, 'dark --text must not be the old dark-on-dark value');
+  });
+
   console.log(`\n${passed} title bar tests passed.`);
 }
 

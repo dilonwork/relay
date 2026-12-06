@@ -1817,6 +1817,7 @@ Three small changes, no rewrite of `index.css`:
 ### Tests
 
 - `server/titleBar.test.js` (+2 tests, now 9): the toggle lives in the title bar next to the hamburger (props, `titlebar-theme` class, `onClick={onToggleTheme}`, switching aria-label, sun/moon glyphs, placement after the hamburger); App passes the theme state and `toggleTheme` to the title bar, persists the choice in `localStorage`, and the toggle has its own always-visible style rule.
+- `server/titleBar.test.js` (+2 tests, now 11; ticket 409a73f4): the title bar colors come from theme variables — the `.titlebar` border uses `var(--border)`, the crumb separator `var(--text-muted)`, the current page `var(--text)`, and no hard-coded light color (`#e2e8ee` / `#94a3b8` / `#0f2a3d`) remains in the titlebar block; the three variables are defined in both the `:root` and `[data-theme='dark']` blocks, and dark `--text` is not the old dark-on-dark `#0f2a3d`. This pins the main/develop drift the Tester found during 3c34953d acceptance (main shipped the three hard-coded lines, develop the variables) so it cannot recur.
 - Full suite 519 tests pass; `vite build` passes.
 
 ## 38. Task Sub-Dimension: Tasks under Tickets, Progress, and the Closure Guard
