@@ -60,12 +60,16 @@ export interface Task {
 // 'external' (ticket 0f26169c): external projects are created together
 // with one role agent per role in the configured flow. workflow_id is
 // the project's chosen workflow (design doc ch. 19); null means the
-// project has chosen none.
+// project has chosen none. onboarding_mode is 'platform' or
+// 'one-agent' (ticket 20559c3f): 'platform' is the original shown-once
+// key flow, 'one-agent' is the split-chatroom flow, where the
+// onboarding document carries the chatroom-handoff section instead.
 export interface Project {
   id: string;
   name: string;
   description: string;
   type: string;
+  onboarding_mode: string;
   workflow_id: string | null;
   created_by: string;
   created_at: string;
@@ -449,6 +453,15 @@ export const api = {
     request<ProjectCreation>(`/api/projects/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify({ type }),
+    }),
+  // Change a project's onboarding mode (ticket 20559c3f, admin-only):
+  // 'platform' keeps the shown-once key flow, 'one-agent' switches
+  // the onboarding document to the split-chatroom handoff section.
+  // No agents are created or removed and no key is issued.
+  updateProjectOnboardingMode: (id: string, mode: string) =>
+    request<ProjectCreation>(`/api/projects/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ onboarding_mode: mode }),
     }),
   listDocumentCategories: () => request<DocumentCategory[]>('/api/document-categories'),
   createDocumentCategory: (name: string) =>

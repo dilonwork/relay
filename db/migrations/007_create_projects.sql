@@ -9,6 +9,10 @@
 -- external, default internal): external projects are created together
 -- with one role agent per role in the configured flow, plus an
 -- onboarding package each; internal projects create no agents.
+-- Migration 030 (ticket 20559c3f) adds the onboarding mode
+-- (platform | one-agent, default platform): a one-agent project
+-- carries the split-chatroom handoff section in its onboarding
+-- document, a platform project keeps the shown-once key flow.
 -- Idempotent: safe to run on every server startup.
 
 CREATE TABLE IF NOT EXISTS projects (

@@ -29,6 +29,11 @@ const workflows = require('./workflows');
 
 const PROJECT_TYPES = ['internal', 'external'];
 
+// Onboarding modes (ticket 20559c3f): the values live in
+// server/onboarding.js; this module reuses that list so the two
+// cannot drift apart.
+const ONBOARDING_MODES = onboarding.ONBOARDING_MODES;
+
 // The project-name slug used for auto-created role agents:
 // lowercase, non-alphanumerics become one hyphen, no leading or
 // trailing hyphen. A name with no alphanumerics at all falls back to
@@ -280,6 +285,105 @@ async function updateProjectType(db, { actorId, actorRoles, projectId, type, ori
   }
 }
 
+// Change a project's onboarding mode between 'platform' and
+// 'one-agent' (ticket 20559c3f, D4). Admin-only, same rule as the
+// e21dda61 type flip. The mode only selects which onboarding
+// narrative the document builders generate — 'platform' keeps the
+// shown-once key flow, 'one-agent' adds the split-chatroom handoff
+// section — so the change is a single UPDATE: no agents are created
+// or removed, no key is issued, and the version fingerprint is
+// mode-agnostic (it does not change). Flipping to the same mode is
+// a no-op returning the unchanged project.
+async function updateProjectOnboardingMode(db, { actorId, actorRoles, projectId, onboardingMode }) {
+  if (!actorRoles || !actorRoles.includes('admin')) {
+    return { ok: false, status: 403, error: 'wrong_role', message: 'Only an Admin may change a project onboarding mode.' };
+  }
+  if (!actorId || !String(actorId).trim()) {
+    return { ok: false, status: 400, error: 'bad_request', message: 'actor_id is required.' };
+  }
+  if (!ONBOARDING_MODES.includes(onboardingMode)) {
+    return { ok: false, status: 400, error: 'bad_request', message: `Onboarding mode must be one of: ${ONBOARDING_MODES.join(', ')}.` };
+  }
+  const { rows } = await db.query(
+    'SELECT * FROM projects WHERE id = $1',
+    [String(projectId).trim()]
+  );
+  const project = rows[0];
+  if (!project) {
+    return { ok: false, status: 404, error: 'project_not_found', message: 'Project not found.' };
+  }
+  // A row written before migration 030 has no column value; it reads
+  // as 'platform', the same default the migration applies.
+  if (onboarding.projectOnboardingMode(project) === onboardingMode) {
+    return { ok: true, status: 200, project };
+  }
+  const { rows: updatedRows } = await db.query(
+    'UPDATE projects SET onboarding_mode = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 RETURNING *',
+    [onboardingMode, project.id]
+  );
+  return { ok: true, status: 200, project: updatedRows[0] };
+}
+
+// Pre-provision one role agent for an external project, WITHOUT a
+// key (ticket 20559c3f, D2): the announcement step of one-agent
+// mode. The identity binding (account ↔ project + role) exists from
+// pre-provisioning; the credential is minted later, at binding time,
+// via the existing create-key endpoint, and Dylan hands it over in
+// the chatroom. Admin-only. The role must be a workflow role; the
+// project must exist and be external; a role that already has an
+// ACTIVE agent in the project is a duplicate (409 username_taken,
+// the same error as the creation path). A role whose only agent is
+// deactivated counts as missing — the deactivated agent's key is
+// dead — so provisioning proceeds and the username takes a numeric
+// suffix when the plain form is taken, exactly like the type flip.
+// The response carries the account and NO key property at all.
+async function preprovisionProjectAgent(db, { actorId, actorRoles, projectId, role }) {
+  if (!actorRoles || !actorRoles.includes('admin')) {
+    return { ok: false, status: 403, error: 'wrong_role', message: 'Only an Admin may pre-provision a project agent.' };
+  }
+  if (!actorId || !String(actorId).trim()) {
+    return { ok: false, status: 400, error: 'bad_request', message: 'actor_id is required.' };
+  }
+  if (!role || !auth.WORKFLOW_ROLES.includes(role)) {
+    return { ok: false, status: 400, error: 'bad_request', message: `Role must be one of: ${auth.WORKFLOW_ROLES.join(', ')}.` };
+  }
+  return db.withTransaction(async (client) => {
+    const { rows } = await client.query(
+      'SELECT * FROM projects WHERE id = $1 FOR UPDATE',
+      [String(projectId).trim()]
+    );
+    const project = rows[0];
+    if (!project) {
+      return { ok: false, status: 404, error: 'project_not_found', message: 'Project not found.' };
+    }
+    if (project.type !== 'external') {
+      return { ok: false, status: 400, error: 'not_external', message: 'Pre-provisioning is for external projects only.' };
+    }
+    const { rows: existingRows } = await client.query(
+      'SELECT * FROM users WHERE project_id = $1 AND kind = $2',
+      [project.id, 'agent']
+    );
+    if (existingRows.some((u) => u.is_active && (u.roles || []).includes(role))) {
+      return { ok: false, status: 409, error: 'username_taken', message: `A ${onboarding.roleLabel(role)} agent already exists for this project.` };
+    }
+    const slug = slugifyProjectName(project.name);
+    const base = `${slug}-${role}`;
+    const username = await uniqueAgentUsername(client, base);
+    if (!username) {
+      return { ok: false, status: 409, error: 'username_taken', message: `No free username for role agent ${base}.` };
+    }
+    const created = await auth.createAgentTx(client, {
+      username,
+      displayName: `${project.name} ${onboarding.roleLabel(role)}`,
+      role,
+      projectId: project.id,
+      skipKey: true,
+    });
+    if (!created.ok) return created;
+    return { ok: true, status: 201, user: created.user };
+  });
+}
+
 // Every project with its ticket count and its agent count, oldest
 // first. The counts are cast to int so the JSON carries numbers, not
 // pg bigint strings. agent_count counts agent-kind accounts assigned
@@ -343,9 +447,12 @@ async function assignTicketProject(db, { actorId, actorRoles, ticketId, projectI
 
 module.exports = {
   PROJECT_TYPES,
+  ONBOARDING_MODES,
   slugifyProjectName,
   createProject,
   updateProjectType,
+  updateProjectOnboardingMode,
+  preprovisionProjectAgent,
   listProjects,
   getProject,
   assignTicketProject,

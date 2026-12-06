@@ -42,6 +42,23 @@ function roleLabel(role) {
   return ROLE_LABELS[role] || role;
 }
 
+// Onboarding modes (ticket 20559c3f): 'platform' is the original
+// flow (project creation auto-creates the role agents and each key
+// is shown once); 'one-agent' is the split-chatroom flow (Dylan
+// announces in the main chat, each agent switches to its own
+// chatroom, Dylan hands the key over in that chatroom). The mode is
+// per-project (projects.onboarding_mode, migration 030, default
+// 'platform'). A missing or unknown value is 'platform', so existing
+// projects — and rows written before the migration — behave exactly
+// as before. The mode is NOT part of the version fingerprint
+// (computePackageVersion): the fingerprint is mode-agnostic, the
+// same inputs in both modes.
+const ONBOARDING_MODES = ['platform', 'one-agent'];
+
+function projectOnboardingMode(project) {
+  return project && project.onboarding_mode === 'one-agent' ? 'one-agent' : 'platform';
+}
+
 // The chat room for a role agent: "<Project> <Role>", e.g. "Acme
 // Support Engineer". A display label only — it names the duty-chat
 // room the agent works in; Relay has no chat system and this string
@@ -268,6 +285,10 @@ async function buildOnboardingDocument(db, { projectId, role }) {
   // rules / project change changes the version, so the document
   // carries the version it was generated from.
   const version = computePackageVersion({ definition, project });
+  // The onboarding mode (ticket 20559c3f, D4/D4b): 'platform' builds
+  // exactly the document below, byte-identical to before this
+  // ticket — the one-agent flow is ADDITIVE and displaces nothing.
+  const mode = projectOnboardingMode(project);
   const lines = [
     `# Onboarding — ${label} · ${project.name}`,
     '',
@@ -302,10 +323,34 @@ async function buildOnboardingDocument(db, { projectId, role }) {
     `Open the **${room}** chat room for this project and follow the work mode above. If you are stuck, ask the PM — do not silently stall.`,
     ''
   );
+  if (mode === 'one-agent') {
+    // One-agent mode (split chatrooms, ticket 20559c3f D4/D4b): the
+    // flow section, added at the end — every section above is still
+    // present, generated from the same live inputs. The flow is:
+    // Dylan announces in the main chat → the agent switches to its
+    // chatroom → Dylan hands the key over there → the agent stores
+    // it, verifies it, and confirms back. The key is never in this
+    // document, not even a masked prefix — same rule as the bundle.
+    lines.push(
+      '',
+      '## One-agent mode (split chatrooms)',
+      '',
+      'This project uses one-agent mode: each role agent works in its own chatroom, and Dylan hands over the API key in that chatroom.',
+      '',
+      `- Dylan announces in the main chat how many agents are needed; switch to your own chatroom, labelled **${room}** for this role.`,
+      '- Dylan provides your API key in this chatroom, in a single handoff message. Take the key from that ONE message only.',
+      '- Store the key in your key file immediately. Never repeat, quote, echo, or log the key anywhere else — not in chat, not in handoffs, not in ticket text, not in logs.',
+      '- Verify the key: call `GET /api/auth/me` — a successful call proves the key works and returns your identity. Your first queue read (`GET /api/queue`) proves the binding the same way.',
+      '- Confirm the binding back in this chatroom: project, role, and "key installed and verified" — without the key value.',
+      '- Later key changes (rotation) happen on the project\'s dedicated API key page (Admin → Onboarding → API keys), not in this chatroom — the initial install is the only key handoff here.',
+      ''
+    );
+  }
   return {
     ok: true,
     status: 200,
     version,
+    mode,
     document: {
       markdown: lines.join('\n'),
       generated_at: generatedAt,
@@ -362,6 +407,12 @@ async function buildProjectPromptBundle(db, { projectId, baseUrl, origin }) {
   // is generated from the same live inputs, so it carries the same
   // fingerprint.
   const version = computePackageVersion({ definition, project });
+  // The onboarding mode (ticket 20559c3f, D4/D4b): the bundle is the
+  // FULL project context in both modes — the mode only switches the
+  // key-source sentences below. The platform text is the exact
+  // wording from before this ticket, so a platform bundle is
+  // byte-identical to before.
+  const mode = projectOnboardingMode(project);
   const stateLabel = (code) => {
     const found = definition.states.find((s) => s.code === code);
     return found ? (found.label || found.code) : code;
@@ -421,7 +472,9 @@ async function buildProjectPromptBundle(db, { projectId, baseUrl, origin }) {
     '',
     `The platform lives at **${base}**. Every request below is against that base URL.`,
     '',
-    'Authenticate with your API key: send it in the `X-API-Key` header on every request. Your API key was handed to you with this package — it was shown once when the project was created and is not written in this document. Keep it in your key file, never in chat logs.',
+    mode === 'one-agent'
+      ? 'Authenticate with your API key: send it in the `X-API-Key` header on every request. Dylan will provide your API key in this chatroom; store it in your key file only, never in chat logs — never repeat, quote, echo, or log it anywhere else.'
+      : 'Authenticate with your API key: send it in the `X-API-Key` header on every request. Your API key was handed to you with this package — it was shown once when the project was created and is not written in this document. Keep it in your key file, never in chat logs.',
     '',
     `- \`GET ${base}/api/queue\` — tickets you can claim, with the transition you would take next.`,
     `- \`GET ${base}/api/tickets?status=<status>\` — tickets in one state (for example \`pending_dev\` or \`in_dev\`).`,
@@ -434,13 +487,16 @@ async function buildProjectPromptBundle(db, { projectId, baseUrl, origin }) {
     '',
     '## Your assignment',
     '',
-    `You are joining the project **${project.name}**. Your role agent account and your API key are in the handoff that came with this bundle.`,
+    mode === 'one-agent'
+      ? `You are joining the project **${project.name}**. Your role agent account was pre-provisioned for this project; Dylan will provide your API key in this chatroom. Store it in your key file, verify it with \`GET /api/auth/me\`, and confirm the binding back here without the key value.`
+      : `You are joining the project **${project.name}**. Your role agent account and your API key are in the handoff that came with this bundle.`,
     ''
   );
   return {
     ok: true,
     status: 200,
     version,
+    mode,
     bundle: {
       markdown: lines.join('\n'),
       generated_at: generatedAt,
@@ -488,6 +544,10 @@ async function getOnboardingPackage(db, { projectId, role, baseUrl, origin }) {
     ok: true,
     status: 200,
     version: doc.version,
+    // The project's onboarding mode (ticket 20559c3f, D4): the
+    // package carries it so a caller can tell which flow the
+    // document and bundle follow — 'platform' or 'one-agent'.
+    mode: doc.mode,
     project: doc.project,
     role: doc.role,
     role_label: doc.role_label,
@@ -620,6 +680,8 @@ async function getOwnOnboardingPackage(db, { actor, projectId, role, baseUrl, or
 
 module.exports = {
   ROLE_LABELS,
+  ONBOARDING_MODES,
+  projectOnboardingMode,
   roleLabel,
   chatRoomLabel,
   ownedStates,

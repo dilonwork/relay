@@ -4,6 +4,7 @@
 // { query, withTransaction } interface as server/database.js.
 const assert = require('node:assert/strict');
 const projects = require('./projects.js');
+const auth = require('./auth.js');
 const onboarding = require('./onboarding.js');
 const sm = require('./stateMachine.js');
 const workflows = require('./workflows.js');
@@ -95,6 +96,9 @@ class FakeDb {
         name: params[0],
         description: params[1],
         type: params[2],
+        // The real INSERT omits onboarding_mode, so migration 030's
+        // DEFAULT 'platform' applies — the fake mirrors that.
+        onboarding_mode: 'platform',
         workflow_id: params[3] === undefined ? null : params[3],
         created_by: params[4],
         created_at: new Date().toISOString(),
@@ -150,6 +154,14 @@ class FakeDb {
       this.apiKeys.push(k);
       return { rows: [{ ...k }] };
     }
+    if (sql.startsWith('SELECT * FROM api_keys WHERE key_prefix')) {
+      return { rows: this.apiKeys.filter((k) => k.key_prefix === params[0] && !k.revoked_at).map((k) => ({ ...k })) };
+    }
+    if (sql.startsWith('UPDATE api_keys SET last_used_at')) {
+      const k = this.apiKeys.find((x) => x.id === params[0]);
+      if (k) k.last_used_at = new Date().toISOString();
+      return { rows: [] };
+    }
     if (sql.startsWith('SELECT * FROM workflows WHERE id = $1')) {
       const w = this.workflows.find((x) => x.id === params[0]);
       return { rows: w ? [{ ...w }] : [] };
@@ -172,6 +184,13 @@ class FakeDb {
       const p = this.projects.find((x) => x.id === params[1]);
       if (!p) return { rows: [] };
       p.type = params[0];
+      p.updated_at = new Date().toISOString();
+      return { rows: [{ ...p }] };
+    }
+    if (sql.startsWith('UPDATE projects SET onboarding_mode')) {
+      const p = this.projects.find((x) => x.id === params[1]);
+      if (!p) return { rows: [] };
+      p.onboarding_mode = params[0];
       p.updated_at = new Date().toISOString();
       return { rows: [{ ...p }] };
     }
@@ -849,6 +868,181 @@ async function main() {
     assert.deepEqual(flipped.agents.map((a) => a.user.roles[0]), ['pm', 'engineer']);
     assert.equal(db2.users.length, 2, 'no agents for roles outside the workflow');
     assert.equal(db2.apiKeys.length, 2, 'no keys for roles outside the workflow');
+  });
+
+  // Onboarding mode (ticket 20559c3f, D4): PATCH /api/projects/:id
+  // accepts onboarding_mode, admin-only, validated, and the mode
+  // change creates no agents and issues no keys.
+  await ok('updateProjectOnboardingMode flips the mode and is a no-op on the same value', async () => {
+    const db = new FakeDb();
+    const created = await projects.createProject(db, {
+      actorId: 'pm-1', actorRoles: ['pm'], name: 'Acme Support', description: '', type: 'external', workflowId: null,
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    const project = created.project;
+    assert.equal(project.onboarding_mode, 'platform', 'a new project defaults to platform');
+    const flipped = await projects.updateProjectOnboardingMode(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: project.id, onboardingMode: 'one-agent',
+    });
+    assert.equal(flipped.ok, true, JSON.stringify(flipped));
+    assert.equal(flipped.project.onboarding_mode, 'one-agent');
+    assert.equal(flipped.project.type, 'external', 'the type is untouched');
+    assert.equal(db.users.length, 6, 'flipping the mode creates no agents');
+    assert.equal(db.apiKeys.length, 6, 'flipping the mode issues no keys');
+    // Same mode again: no-op, unchanged project.
+    const noop = await projects.updateProjectOnboardingMode(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: project.id, onboardingMode: 'one-agent',
+    });
+    assert.equal(noop.ok, true, JSON.stringify(noop));
+    assert.equal(noop.project.onboarding_mode, 'one-agent');
+    const back = await projects.updateProjectOnboardingMode(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: project.id, onboardingMode: 'platform',
+    });
+    assert.equal(back.ok, true, JSON.stringify(back));
+    assert.equal(back.project.onboarding_mode, 'platform');
+  });
+
+  await ok('updateProjectOnboardingMode rejects non-admins, bad modes, and unknown projects', async () => {
+    const db = new FakeDb();
+    const created = await projects.createProject(db, {
+      actorId: 'pm-1', actorRoles: ['pm'], name: 'Acme Support', description: '', type: 'external', workflowId: null,
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    const project = created.project;
+    const nonAdmin = await projects.updateProjectOnboardingMode(db, {
+      actorId: 'pm-1', actorRoles: ['pm'], projectId: project.id, onboardingMode: 'one-agent',
+    });
+    assert.equal(nonAdmin.ok, false);
+    assert.equal(nonAdmin.status, 403);
+    assert.equal(nonAdmin.error, 'wrong_role');
+    const badMode = await projects.updateProjectOnboardingMode(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: project.id, onboardingMode: 'chatroom',
+    });
+    assert.equal(badMode.ok, false);
+    assert.equal(badMode.status, 400);
+    const noActor = await projects.updateProjectOnboardingMode(db, {
+      actorId: '', actorRoles: ['admin'], projectId: project.id, onboardingMode: 'one-agent',
+    });
+    assert.equal(noActor.ok, false);
+    assert.equal(noActor.status, 400);
+    const unknown = await projects.updateProjectOnboardingMode(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: 'no-such-project', onboardingMode: 'one-agent',
+    });
+    assert.equal(unknown.ok, false);
+    assert.equal(unknown.status, 404);
+    assert.equal(unknown.error, 'project_not_found');
+    // Nothing was written by the rejections.
+    const after = await projects.getProject(db, project.id);
+    assert.ok(after);
+    assert.equal(after.onboarding_mode, 'platform');
+  });
+
+  // Pre-provisioning (ticket 20559c3f, D2/D5): the account is
+  // created with NO key, the key is minted later via the existing
+  // create-key endpoint, and it authenticates (last_used_at set).
+  await ok('preprovisionProjectAgent creates an account with no key, then a minted key binds it', async () => {
+    const db = new FakeDb();
+    // An external project on the Incident flow (pm, engineer): the
+    // tester role is not provisioned at creation, so pre-provisioning
+    // it is the announcement step of one-agent mode.
+    const incident = db.seedWorkflow({ name: 'Incident flow', roles: examples.FLOW_INCIDENT.roles, states: examples.FLOW_INCIDENT.states, transitions: examples.FLOW_INCIDENT.transitions });
+    const created = await projects.createProject(db, {
+      actorId: 'pm-1', actorRoles: ['pm'], name: 'Acme Support', description: '', type: 'external', workflowId: incident.id,
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    const project = created.project;
+    const keysBefore = db.apiKeys.length;
+    assert.equal(keysBefore, 2, 'creation provisioned pm and engineer only');
+    const provisioned = await projects.preprovisionProjectAgent(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: project.id, role: 'tester',
+    });
+    assert.equal(provisioned.ok, true, JSON.stringify(provisioned));
+    assert.equal(provisioned.status, 201);
+    assert.equal(provisioned.user.username, 'acme-support-tester');
+    assert.deepEqual(provisioned.user.roles, ['tester']);
+    assert.equal(provisioned.user.project_id, project.id);
+    assert.equal(provisioned.user.kind, 'agent');
+    assert.equal('key' in provisioned, false, 'the response carries no key property at all');
+    assert.equal(db.apiKeys.length, keysBefore, 'no key row was created');
+    // At binding, the admin mints the key via the existing endpoint
+    // (the route enforces admin; the service is createApiKey).
+    const minted = await auth.createApiKey(db, {
+      userId: provisioned.user.id, name: 'tester key',
+    });
+    assert.equal(minted.ok, true, JSON.stringify(minted));
+    assert.equal(minted.status, 201);
+    assert.ok(minted.key.key.startsWith('rl_'));
+    assert.equal(db.apiKeys.length, keysBefore + 1);
+    // The minted key authenticates and records last use (D5: the
+    // key page shows last used; NULL means binding incomplete).
+    const authn = await auth.authenticateApiKey(db, minted.key.key);
+    assert.ok(authn, 'the minted key authenticates');
+    assert.equal(authn.id, provisioned.user.id);
+    const keyRow = db.apiKeys.find((k) => k.id === minted.key.id);
+    assert.ok(keyRow.last_used_at, 'last_used_at is set after the first use');
+  });
+
+  await ok('preprovisionProjectAgent rejects duplicates, non-external projects, bad roles, and non-admins', async () => {
+    const db = new FakeDb();
+    const created = await projects.createProject(db, {
+      actorId: 'pm-1', actorRoles: ['pm'], name: 'Acme Support', description: '', type: 'external', workflowId: null,
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    const project = created.project;
+    // The external creation already provisioned an engineer (with a key).
+    const duplicate = await projects.preprovisionProjectAgent(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: project.id, role: 'engineer',
+    });
+    assert.equal(duplicate.ok, false);
+    assert.equal(duplicate.status, 409);
+    assert.equal(duplicate.error, 'username_taken');
+    const badRole = await projects.preprovisionProjectAgent(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: project.id, role: 'admin',
+    });
+    assert.equal(badRole.ok, false);
+    assert.equal(badRole.status, 400);
+    const nonAdmin = await projects.preprovisionProjectAgent(db, {
+      actorId: 'pm-1', actorRoles: ['pm'], projectId: project.id, role: 'tester',
+    });
+    assert.equal(nonAdmin.ok, false);
+    assert.equal(nonAdmin.status, 403);
+    assert.equal(nonAdmin.error, 'wrong_role');
+    const unknown = await projects.preprovisionProjectAgent(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: 'no-such-project', role: 'tester',
+    });
+    assert.equal(unknown.ok, false);
+    assert.equal(unknown.status, 404);
+    assert.equal(unknown.error, 'project_not_found');
+    // An internal project is not external.
+    const internal = await projects.createProject(db, {
+      actorId: 'pm-1', actorRoles: ['pm'], name: 'Internal Tooling', description: '', type: 'internal', workflowId: null,
+    });
+    assert.equal(internal.ok, true, JSON.stringify(internal));
+    const notExternal = await projects.preprovisionProjectAgent(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: internal.project.id, role: 'tester',
+    });
+    assert.equal(notExternal.ok, false);
+    assert.equal(notExternal.status, 400);
+    assert.equal(notExternal.error, 'not_external');
+  });
+
+  await ok('preprovisioning a role whose only agent is deactivated proceeds with a suffixed username', async () => {
+    const db = new FakeDb();
+    const created = await projects.createProject(db, {
+      actorId: 'pm-1', actorRoles: ['pm'], name: 'Acme Support', description: '', type: 'external', workflowId: null,
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    const project = created.project;
+    const engineer = db.users.find((u) => u.username === 'acme-support-engineer');
+    assert.ok(engineer);
+    engineer.is_active = false;
+    const provisioned = await projects.preprovisionProjectAgent(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: project.id, role: 'engineer',
+    });
+    assert.equal(provisioned.ok, true, JSON.stringify(provisioned));
+    assert.equal(provisioned.user.username, 'acme-support-engineer-2');
+    assert.equal('key' in provisioned, false);
+    assert.equal(db.apiKeys.length, 6, 'no new key row: the deactivated agent keeps its (dead) key');
   });
 
   console.log(`\n${passed} project service tests passed.`);

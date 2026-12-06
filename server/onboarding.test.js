@@ -1209,6 +1209,154 @@ async function main() {
     assert.equal(db.syncRows.length, 1);
   });
 
+  // One-agent mode (ticket 20559c3f, D4/D4b): the project carries
+  // onboarding_mode (migration 030, default 'platform'); the
+  // document, the bundle and the package carry the mode, and the
+  // one-agent versions are the full platform content plus the flow
+  // section, with only the key-source sentences substituted.
+  await ok('the package carries the onboarding mode, defaulting to platform', async () => {
+    const db = new FakeDb();
+    const project = db.seedProject('Acme Support', 'external');
+    const flow = db.seedGlobalWorkflow();
+    project.workflow_id = flow.id;
+    const agent = await auth.createAgent(db, {
+      username: 'acme-support-engineer', displayName: 'Acme Support Engineer', role: 'engineer', projectId: project.id,
+    });
+    assert.equal(agent.ok, true, JSON.stringify(agent));
+    // A row with no mode column value reads as 'platform'.
+    assert.equal(project.onboarding_mode, undefined);
+    const pkg = await onboarding.getOnboardingPackage(db, { projectId: project.id, role: 'engineer' });
+    assert.equal(pkg.ok, true, JSON.stringify(pkg));
+    assert.equal(pkg.mode, 'platform');
+    const doc = await onboarding.buildOnboardingDocument(db, { projectId: project.id, role: 'engineer' });
+    assert.equal(doc.mode, 'platform');
+    const bundle = await onboarding.buildProjectPromptBundle(db, { projectId: project.id });
+    assert.equal(bundle.mode, 'platform');
+    // An unknown value is also 'platform', never an error.
+    project.onboarding_mode = 'bogus';
+    const bogus = await onboarding.buildOnboardingDocument(db, { projectId: project.id, role: 'engineer' });
+    assert.equal(bogus.mode, 'platform');
+    assert.ok(!bogus.document.markdown.includes('One-agent mode'));
+    // 'one-agent' carries through the document, the bundle and the package.
+    project.onboarding_mode = 'one-agent';
+    const oneAgentDoc = await onboarding.buildOnboardingDocument(db, { projectId: project.id, role: 'engineer' });
+    assert.equal(oneAgentDoc.mode, 'one-agent');
+    const oneAgentBundle = await onboarding.buildProjectPromptBundle(db, { projectId: project.id });
+    assert.equal(oneAgentBundle.mode, 'one-agent');
+    const oneAgentPkg = await onboarding.getOnboardingPackage(db, { projectId: project.id, role: 'engineer' });
+    assert.equal(oneAgentPkg.mode, 'one-agent');
+  });
+
+  await ok('the platform document and bundle are unchanged by the mode column', async () => {
+    const db = new FakeDb();
+    const project = db.seedProject('Acme Support', 'external');
+    const flow = db.seedGlobalWorkflow();
+    project.workflow_id = flow.id;
+    // Generated-at differs per call; the version does not (the
+    // fingerprint is mode-agnostic). Normalize the timestamp line
+    // so the comparison is about content.
+    const norm = (md) => md.replace(/^- \*\*Generated:\*\* .*$/m, '- **Generated:** X');
+    const doc1 = await onboarding.buildOnboardingDocument(db, { projectId: project.id, role: 'engineer' });
+    const bundle1 = await onboarding.buildProjectPromptBundle(db, { projectId: project.id });
+    assert.ok(doc1.document.markdown.includes('**Flow:** Default'));
+    assert.ok(!doc1.document.markdown.includes('One-agent mode'));
+    assert.ok(bundle1.bundle.markdown.includes('Your API key was handed to you with this package — it was shown once when the project was created'));
+    assert.ok(bundle1.bundle.markdown.includes('Your role agent account and your API key are in the handoff that came with this bundle.'));
+    assert.ok(!bundle1.bundle.markdown.includes('Dylan will provide your API key in this chatroom'));
+    // Flip to one-agent and back: the platform output is identical.
+    project.onboarding_mode = 'one-agent';
+    await onboarding.buildOnboardingDocument(db, { projectId: project.id, role: 'engineer' });
+    project.onboarding_mode = 'platform';
+    const doc2 = await onboarding.buildOnboardingDocument(db, { projectId: project.id, role: 'engineer' });
+    const bundle2 = await onboarding.buildProjectPromptBundle(db, { projectId: project.id });
+    assert.equal(norm(doc2.document.markdown), norm(doc1.document.markdown), 'platform doc is stable across a mode round-trip');
+    assert.equal(norm(bundle2.bundle.markdown), norm(bundle1.bundle.markdown), 'platform bundle is stable across a mode round-trip');
+    assert.equal(doc2.version, doc1.version, 'the version is mode-agnostic');
+    assert.equal(bundle2.version, bundle1.version);
+  });
+
+  await ok('the one-agent document carries the full content plus the flow section (D4b)', async () => {
+    const db = new FakeDb();
+    const project = db.seedProject('Acme Support', 'external');
+    project.onboarding_mode = 'one-agent';
+    const flow = db.seedGlobalWorkflow();
+    project.workflow_id = flow.id;
+    // Build the platform reference by flipping the mode on the same
+    // project: same live inputs, so the comparison is exact.
+    project.onboarding_mode = 'platform';
+    const platform = await onboarding.buildOnboardingDocument(db, { projectId: project.id, role: 'engineer' });
+    const platformBundle = await onboarding.buildProjectPromptBundle(db, { projectId: project.id });
+    project.onboarding_mode = 'one-agent';
+    const oneAgent = await onboarding.buildOnboardingDocument(db, { projectId: project.id, role: 'engineer' });
+    const oneAgentBundle = await onboarding.buildProjectPromptBundle(db, { projectId: project.id });
+    assert.equal(oneAgent.mode, 'one-agent');
+    const norm = (md) => md.replace(/^- \*\*Generated:\*\* .*$/m, '- **Generated:** X');
+    const platformMd = norm(platform.document.markdown);
+    const oneAgentMd = norm(oneAgent.document.markdown);
+    // The flow section is ADDITIVE: the one-agent document starts
+    // with the whole platform document, nothing removed.
+    assert.ok(oneAgentMd.startsWith(platformMd), 'one-agent doc contains the full platform doc');
+    assert.ok(oneAgentMd.includes('## One-agent mode (split chatrooms)'), 'the flow section appears');
+    // Every platform section header and responsibility is present.
+    for (const header of ['# Onboarding — Engineer · Acme Support', '## Your work mode', '## What you own in this flow', '## How to reach the team']) {
+      assert.ok(oneAgentMd.includes(header), `one-agent doc keeps ${header}`);
+    }
+    assert.ok(oneAgentMd.includes('**Pending dev** — Pick up the ticket and start development.'));
+    assert.ok(oneAgentMd.includes('**In dev** — Implement the plan, then hand it over for review with a handoff note.'));
+    // The flow spells out the handoff end to end, with the strict
+    // key handling rules (D3) and the rotation pointer (D4).
+    assert.ok(oneAgentMd.includes('Dylan announces in the main chat'));
+    assert.ok(oneAgentMd.includes('Take the key from that ONE message only'));
+    assert.ok(oneAgentMd.includes('Never repeat, quote, echo, or log the key anywhere else'));
+    assert.ok(oneAgentMd.includes('GET /api/auth/me'));
+    assert.ok(oneAgentMd.includes('key installed and verified'));
+    assert.ok(oneAgentMd.includes('dedicated API key page'));
+    assert.ok(!oneAgentMd.includes('rl_'), 'the one-agent document never contains a token');
+    // The bundle: every platform section is present in both modes.
+    const platformBundleMd = norm(platformBundle.bundle.markdown);
+    const oneAgentBundleMd = norm(oneAgentBundle.bundle.markdown);
+    for (const header of ['# Project prompt — Acme Support', '## Project', '## Workflow: Default', '## Standing operating rules', '## Connecting to the platform', '## Your assignment', '### Engineer', '### Transitions']) {
+      assert.ok(oneAgentBundleMd.includes(header), `one-agent bundle keeps ${header}`);
+    }
+    assert.ok(oneAgentBundleMd.includes('**Pending dev** — Pick up the ticket and start development.'));
+    assert.ok(oneAgentBundleMd.includes('Check the queue every 5 minutes'), 'one-agent bundle keeps the standing rules');
+    // The ONLY substitutions are the key-source sentences.
+    assert.ok(!oneAgentBundleMd.includes('Your API key was handed to you with this package'));
+    assert.ok(!oneAgentBundleMd.includes('it was shown once when the project was created'));
+    assert.ok(!oneAgentBundleMd.includes('Your role agent account and your API key are in the handoff that came with this bundle.'));
+    assert.ok(oneAgentBundleMd.includes('Dylan will provide your API key in this chatroom; store it in your key file only, never in chat logs'));
+    assert.ok(oneAgentBundleMd.includes('Your role agent account was pre-provisioned for this project; Dylan will provide your API key in this chatroom.'));
+    assert.ok(oneAgentBundleMd.includes('send it in the `X-API-Key` header on every request'), 'the auth instruction is identical');
+    assert.ok(!oneAgentBundleMd.includes('rl_'), 'the one-agent bundle never contains a token');
+    assert.ok(!platformBundleMd.includes('Dylan will provide your API key in this chatroom'));
+    // The version is the same in both modes.
+    assert.equal(oneAgent.version, platform.version);
+    assert.equal(oneAgentBundle.version, platformBundle.version);
+  });
+
+  await ok('the workflow-role gate applies identically in one-agent mode', async () => {
+    const db = new FakeDb();
+    const project = db.seedProject('Acme Support', 'external');
+    project.onboarding_mode = 'one-agent';
+    const narrow = db.seedProductDesignWorkflow();
+    project.workflow_id = narrow.id;
+    // 'engineer' owns no state in the Product Design flow: 404 in
+    // one-agent mode, exactly as in platform mode (ticket 8594dd73).
+    const blocked = await onboarding.buildOnboardingDocument(db, { projectId: project.id, role: 'engineer' });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.status, 404);
+    assert.equal(blocked.error, 'agent_not_found');
+    project.onboarding_mode = 'platform';
+    const blockedPlatform = await onboarding.buildOnboardingDocument(db, { projectId: project.id, role: 'engineer' });
+    assert.equal(blockedPlatform.ok, false);
+    assert.equal(blockedPlatform.status, 404);
+    // A role in the flow is served in one-agent mode too.
+    project.onboarding_mode = 'one-agent';
+    const served = await onboarding.buildOnboardingDocument(db, { projectId: project.id, role: 'ui_ux' });
+    assert.equal(served.ok, true, JSON.stringify(served));
+    assert.ok(served.document.markdown.includes('## One-agent mode (split chatrooms)'));
+  });
+
   console.log(`\n${passed} onboarding package tests passed.`);
 }
 
