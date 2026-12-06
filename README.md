@@ -385,7 +385,13 @@ admin 8, API keys 9, monitor 18, workflows 33, quick-create builder 12, document
   self-work check and audit rules as a password session — including the
   rule that a key cannot use admin endpoints unless its account holds the
   `admin` role. Revoking a key (or deactivating its account) makes it
-  stop working immediately. Last use is recorded per key.
+  stop working immediately. Last use is recorded per key. Who issued or
+  rotated each key is recorded too (`created_by`, ticket 46af7899,
+  migration 032) and shown as an 'Issued by' column on both the Admin
+  API keys page and the dedicated per-agent key page (the issuing or
+  rotating admin's display name; keys issued before migration 032 show
+  'unknown', and if the issuing admin's account is later deleted the
+  value degrades to 'unknown' instead of blocking the deletion).
 - **Claim queue:** `GET /api/queue` returns the tickets the caller can
   currently pick up, each with the transition they would take next. Any
   non-terminal state except the two clarification states is claimable
@@ -396,7 +402,15 @@ admin 8, API keys 9, monitor 18, workflows 33, quick-create builder 12, document
   has an owner; if its owner was removed, it returns to the queue and
   the role for its state can claim it in place with
   `POST /api/tickets/:id/claim` (the next step is a `pickup` whose
-  destination is the ticket's current state). Clarification and
+  destination is the ticket's current state). Picking up a ticket
+  records the engineer as its developer (`developer_id`, ticket
+  b6fdf0c2, migration 033 backfills it from the pickup history): a
+  ticket sent back for rework is reassigned to that developer instead
+  of the queue, and the self-work check — nobody reviews, tests or
+  deploys their own work — now fires for Default-workflow tickets
+  because the developer is recorded. The Leader's return of a
+  `pending_dev` ticket to `decomposing` is the exception: it goes back
+  to the Leader's queue unassigned. Clarification and
   terminal tickets are never claimable. One exception (ch. 40, ticket
   d9f355b4): a ticket whose dependencies are unmet or whose files
   overlap with an in-progress ticket still appears in the queue, but
@@ -610,7 +624,9 @@ each sub-page owns its own form state and handlers.
   All / Active / Never used / Revoked filter chips, and status pills (Active green, Revoked grey, Never used
   amber for active keys with no last use). Creating a key shows it once in an amber panel with a Copy button
   and an "I have saved this key" confirmation — the panel only closes on confirm, and switching users or
-  closing with an unsaved key warns first. Revoking asks inline first. The Users table's Keys button jumps
+  closing with an unsaved key warns first. Revoking asks inline first. Each key row also shows an 'Issued by'
+  column with the display name of the admin who issued or rotated it ('unknown' for keys issued before
+  migration 032 or whose issuer was deleted, ticket 46af7899). The Users table's Keys button jumps
   here with that user pre-selected. See the design doc, ch. 29.
 
 ## Projects
@@ -1025,7 +1041,7 @@ log records the role actually exercised.
 | `GET` | `/api/projects/:id/onboarding/:role` | The caller's own onboarding package: same live document and prompt bundle as the admin endpoint, but only for the caller's own project and a role it holds (anything else is 403 `out_of_scope`), and with no key data of any kind |
 | `PATCH` | `/api/admin/users/:id/project` | Assign an account to a project, or clear the assignment (`project_id` null; admin only) |
 | `POST` | `/api/admin/users/:id/reset-password` | Set a new password, revokes sessions (admin only) |
-| `GET` | `/api/admin/users/:id/api-keys` | List an account's API keys, without hashes (admin only) |
+| `GET` | `/api/admin/users/:id/api-keys` | List an account's API keys, without hashes (admin only); each key carries `created_by` and `created_by_name` (the issuing or rotating admin's display name, `null` when unrecorded — the key pages render it as 'unknown', ticket 46af7899) |
 | `POST` | `/api/admin/users/:id/api-keys` | Issue an API key; full key returned exactly once (admin only) |
 | `POST` | `/api/admin/api-keys/:id/revoke` | Revoke an API key (admin only) |
 
