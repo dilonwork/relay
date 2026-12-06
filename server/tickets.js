@@ -611,6 +611,17 @@ async function transitionTicket(db, ticketId, { actorId, actorRoles, toStatus, r
       return { ok: false, status: 500, error: 'workflow_not_found', message: 'This ticket names a workflow that no longer exists.' };
     }
     const isCustom = !!ticket.workflow_id;
+    // Ownership uses a separate discriminator (ticket b6fdf0c2, ch.
+    // 15): the roles map stays governed by isCustom, but ownership
+    // follows the workflow's definition — a ticket on the Default
+    // definition (stored or not) gets the built-in ownership rule,
+    // which records the developer on pickup and returns rework to
+    // them; a genuinely custom flow keeps the generic rule, which
+    // never records a developer. If an admin edits the Default
+    // workflow its definition stops matching the built-in one and
+    // the ticket falls to the custom path (drift, documented in
+    // ch. 15, not fixed here).
+    const useBuiltinOwnership = workflows.isBuiltinDefinition(resolved.definition);
     // The required role comes from the ticket's own workflow (ch. 15):
     // for a custom workflow it is that workflow's roles map; for the
     // built-in flow it is the project's chosen workflow roles map,
@@ -684,9 +695,9 @@ async function transitionTicket(db, ticketId, { actorId, actorRoles, toStatus, r
       }
     }
 
-    const { assigneeId, developerId } = isCustom
-      ? nextOwnershipForCustom(ticket, check.rule, String(actorId).trim())
-      : nextOwnership(ticket, check.rule, String(actorId).trim());
+    const { assigneeId, developerId } = useBuiltinOwnership
+      ? nextOwnership(ticket, check.rule, String(actorId).trim())
+      : nextOwnershipForCustom(ticket, check.rule, String(actorId).trim());
     const { rows: updatedRows } = await client.query(
       `UPDATE tickets SET status = $1, assignee_id = $2, developer_id = $3, updated_at = CURRENT_TIMESTAMP
        WHERE id = $4 RETURNING *`,
@@ -1024,8 +1035,19 @@ async function claimTicket(db, ticketId, { actorId, actorRoles, assignedProjectI
     if (block) {
       return { ok: false, status: 403, error: block.error, message: block.message, blocking: block.blocking };
     }
+    // Developer recording (ticket b6fdf0c2, ch. 12): an in-place
+    // claim on a development state of the Default definition records
+    // the claimer as the developer — the claimer is doing the
+    // development work, including an in_dev reclaim, which
+    // overwrites a stale value. Claims on review / test / deploy
+    // states, on Leader states, or on custom workflows leave
+    // developer_id untouched.
+    const recordDeveloper = workflows.isBuiltinDefinition(definition)
+      && (ticket.status === 'pending_dev' || ticket.status === 'in_dev');
     const { rows: updatedRows } = await client.query(
-      'UPDATE tickets SET assignee_id = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND assignee_id IS NULL RETURNING *',
+      recordDeveloper
+        ? 'UPDATE tickets SET assignee_id = $1, developer_id = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND assignee_id IS NULL RETURNING *'
+        : 'UPDATE tickets SET assignee_id = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND assignee_id IS NULL RETURNING *',
       [actor, ticket.id]
     );
     if (updatedRows.length === 0) {
