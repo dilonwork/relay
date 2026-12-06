@@ -61,6 +61,7 @@ Tickets carry project development work through a pipeline: the PM creates a requ
 39. New Ticket Redesign: Guided Fields, a Preview, and a Confirmation
 40. Ticket Sequencing and File-Overlap Prevention: depends_on and files
 41. Backend Restart after a Crash: Crash Propagation to systemd
+42. Leader Return from Pending Dev, and No History Row for Rejected Transitions
 - Appendix A State Code Reference
 - Appendix B Ticket Lifecycle Example
 
