@@ -320,7 +320,7 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-694 tests in total: state machine 21, tickets 82, tasks 12, projects 32, onboarding 40, agent-readable operating rules 13, public base URL 5, auth 30,
+699 tests in total: state machine 21, tickets 82, tasks 12, projects 32, onboarding 45, agent-readable operating rules 13, public base URL 5, auth 30,
 admin 8, API keys 8, monitor 18, workflows 32, quick-create builder 12, documents 36, document tickets 16, document render 18, gantt helpers 27, admin nav 5, view hash 8, migrations 45, role lists 5, title bar 11, dashboard redesign 17, ticket detail redesign 20, projects redesign 22, tickets list redesign 18, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 4, admin users 3, theme tints 12, new ticket redesign 11, admin overview redesign 9, admin users redesign 11.
 
 ## Accounts & authentication
@@ -504,7 +504,7 @@ admin 8, API keys 8, monitor 18, workflows 32, quick-create builder 12, document
   and a Regenerate action that re-reads the live definitions — after a
   workflow edit, Regenerate shows the new definition), the project
   prompt bundle (the whole project context — purpose, workflow, roles,
-  rules, and how to connect — in one shareable document, same bundle
+  rules, how agents communicate, and how to connect — in one shareable document, same bundle
   for every role agent), and the chat-room recommendation — plus a link
   to the agent's dedicated API key page. The document and the bundle
   carry a **Version** line: the first 12 hex characters of the SHA-256
@@ -532,8 +532,8 @@ admin 8, API keys 8, monitor 18, workflows 32, quick-create builder 12, document
   ch. 20.
 - **Agent-readable rules and own onboarding:** any authenticated role
   agent may also read the live operating rules (`GET
-  /api/operating-rules` — the work-mode rules and the standing rules,
-  ids and text exactly as in `server/operatingRules.js`) and its own
+  /api/operating-rules` — the work-mode rules, the standing rules, and the
+  communication rules, ids and text exactly as in `server/operatingRules.js`) and its own
   onboarding package (`GET /api/projects/:id/onboarding/:role` — the
   same live document and prompt bundle as the admin endpoint, but
   scoped to the caller's own project and a role it holds, and with no

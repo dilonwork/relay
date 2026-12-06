@@ -10,7 +10,7 @@
 const assert = require('node:assert/strict');
 const auth = require('./auth.js');
 const onboarding = require('./onboarding.js');
-const { WORK_MODE_RULES, STANDING_RULES } = require('./operatingRules.js');
+const { WORK_MODE_RULES, STANDING_RULES, COMMUNICATION_RULES } = require('./operatingRules.js');
 const workflows = require('./workflows.js');
 const sm = require('./stateMachine.js');
 
@@ -290,22 +290,27 @@ async function main() {
       const res = await get('/api/operating-rules', engineerFullKey);
       assert.equal(res.status, 200);
       const body = await res.json();
-      assert.deepEqual(Object.keys(body).sort(), ['standing_rules', 'work_mode_rules']);
+      assert.deepEqual(Object.keys(body).sort(), ['communication_rules', 'standing_rules', 'work_mode_rules']);
       assert.deepEqual(body.work_mode_rules, WORK_MODE_RULES);
       assert.deepEqual(body.standing_rules, STANDING_RULES);
+      assert.deepEqual(body.communication_rules, COMMUNICATION_RULES);
       assert.equal(body.work_mode_rules.length, 5);
       assert.equal(body.standing_rules.length, 9);
+      assert.equal(body.communication_rules.length, 5);
       assert.deepEqual(body.work_mode_rules.map((r) => r.id), ['five-minute-check', 'one-ticket', 'clarify', 'verify-before-deliver', 'key-handling']);
       assert.deepEqual(body.standing_rules.map((r) => r.id), [...body.work_mode_rules.map((r) => r.id), 'english-only', 'twelve-hour-sync', 'develop-branch', 'leader-decomposition-plan']);
+      assert.deepEqual(body.communication_rules.map((r) => r.id), ['ticket-handoffs', 'pm-routing', 'who-to-ask', 'duty-chats', 'sync-reference']);
     });
 
     await ok('getOperatingRules returns fresh copies: mutating one response leaves the next unchanged', async () => {
       const first = onboarding.getOperatingRules();
       first.work_mode_rules.push({ id: 'forged', text: 'forged' });
       first.standing_rules[0].text = 'forged';
+      first.communication_rules[0].text = 'forged';
       const second = onboarding.getOperatingRules();
       assert.deepEqual(second.work_mode_rules, WORK_MODE_RULES);
       assert.deepEqual(second.standing_rules, STANDING_RULES);
+      assert.deepEqual(second.communication_rules, COMMUNICATION_RULES);
     });
 
     await ok('GET /api/operating-rules without credentials, or with a bad key, is 401', async () => {
