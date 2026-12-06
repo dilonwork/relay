@@ -666,6 +666,31 @@ async function transitionTicket(db, ticketId, { actorId, actorRoles, toStatus, r
       }
     }
 
+    // Claim-block guard (ticket 09495bf3): a pickup via the
+    // transitions endpoint must enforce the same dependency / file
+    // checks as the claim endpoint (ticket d9f355b4) — otherwise any
+    // caller using transitions instead of claim bypasses the
+    // sequencing and file-overlap guarantees. The guard runs after
+    // validation passes and before the status UPDATE, inside the same
+    // transaction, under the same FOR UPDATE row lock, so the check
+    // and the pickup cannot race. It applies to every pickup kind
+    // (dev / review / test / deploy, built-in or custom); non-pickup
+    // transitions are unaffected. A blocked pickup is audited as a
+    // rejected transition, the same INSERT pattern as the closure
+    // guard above, and answers 403 with the same error codes and
+    // blocking array shape as the claim endpoint.
+    if (check.rule.kind === 'pickup') {
+      const block = findClaimBlock(ticket, await loadClaimBlockInputs(client, [ticket]));
+      if (block) {
+        const { rows: rejectedRows } = await client.query(
+          `INSERT INTO ticket_transitions (ticket_id, actor_id, actor_role, from_status, to_status, reason, handoff, artifacts, result)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'rejected') RETURNING *`,
+          [ticket.id, String(actorId).trim(), check.rule.role, ticket.status, toStatus, block.message, cleanHandoff.trim(), JSON.stringify([])]
+        );
+        return { ok: false, status: 403, error: block.error, message: block.message, blocking: block.blocking, transition: rejectedRows[0] };
+      }
+    }
+
     const { assigneeId, developerId } = isCustom
       ? nextOwnershipForCustom(ticket, check.rule, String(actorId).trim())
       : nextOwnership(ticket, check.rule, String(actorId).trim());

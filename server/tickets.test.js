@@ -3,6 +3,8 @@
 // The service is tested against an in-memory FakeDb implementing the same
 // { query, withTransaction } interface as server/database.js.
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const tickets = require('./tickets.js');
 const onboarding = require('./onboarding.js');
 const workflows = require('./workflows.js');
@@ -1346,6 +1348,186 @@ async function main() {
     const detail = await tickets.getTicketDetail(db, waiting.id, { actorId: 'dev-2', actorRoles: ['engineer'] });
     assert.equal(detail.ok, true);
     assert.equal(detail.ticket.claim_blocked.error, 'dependency_unmet');
+  });
+
+  await ok('pickup via transitions (ticket 09495bf3): a dependency-blocked pickup fails 403 dependency_unmet with the blocking array', async () => {
+    const db = new FakeDb();
+    const dep = db.seedTicket({ status: 'in_review' });
+    const waiting = db.seedTicket({ status: 'pending_dev', depends_on: [dep.id] });
+    const refused = await tickets.transitionTicket(db, waiting.id, {
+      actorId: 'dev-2', actorRoles: ['engineer'], toStatus: 'in_dev', reason: '',
+    });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.status, 403);
+    assert.equal(refused.error, 'dependency_unmet');
+    assert.ok(refused.message.includes(dep.id.slice(0, 8)), refused.message);
+    assert.ok(refused.message.includes('in_review'), refused.message);
+    assert.deepEqual(refused.blocking, [{ id: dep.id, status: 'in_review' }]);
+    assert.equal((await tickets.getTicket(db, waiting.id)).status, 'pending_dev');
+    // A dependency that does not exist can never reach a terminal
+    // state, so it blocks the same way (status 'missing').
+    const orphan = db.seedTicket({ status: 'pending_dev', depends_on: ['22222222-2222-4222-8222-222222222222'] });
+    const orphanRefused = await tickets.transitionTicket(db, orphan.id, {
+      actorId: 'dev-2', actorRoles: ['engineer'], toStatus: 'in_dev', reason: '',
+    });
+    assert.equal(orphanRefused.ok, false);
+    assert.equal(orphanRefused.error, 'dependency_unmet');
+    assert.deepEqual(orphanRefused.blocking, [{ id: '22222222-2222-4222-8222-222222222222', status: 'missing' }]);
+    // Once the dependency is delivered, the same pickup succeeds.
+    dep.status = 'delivered';
+    const okPickup = await tickets.transitionTicket(db, waiting.id, {
+      actorId: 'dev-2', actorRoles: ['engineer'], toStatus: 'in_dev', reason: '',
+    });
+    assert.equal(okPickup.ok, true, JSON.stringify(okPickup));
+    assert.equal(okPickup.ticket.status, 'in_dev');
+    assert.equal(okPickup.ticket.assignee_id, 'dev-2');
+  });
+
+  await ok('pickup via transitions (ticket 09495bf3): a file-conflicting pickup fails 403 file_conflict with the blocking array', async () => {
+    const db = new FakeDb();
+    const busy = db.seedTicket({ status: 'in_dev', files: ['src/index.css', 'src/api.ts'] });
+    busy.assignee_id = 'dev-1';
+    const waiting = db.seedTicket({ status: 'pending_dev', files: ['src/index.css', 'src/other.ts'] });
+    const refused = await tickets.transitionTicket(db, waiting.id, {
+      actorId: 'dev-2', actorRoles: ['engineer'], toStatus: 'in_dev', reason: '',
+    });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.status, 403);
+    assert.equal(refused.error, 'file_conflict');
+    assert.ok(refused.message.includes('src/index.css'), refused.message);
+    assert.ok(refused.message.includes(busy.id.slice(0, 8)), refused.message);
+    assert.ok(!refused.message.includes('src/other.ts'), refused.message);
+    assert.deepEqual(refused.blocking, [{ id: busy.id, status: 'in_dev', files: ['src/index.css'] }]);
+    assert.equal((await tickets.getTicket(db, waiting.id)).status, 'pending_dev');
+    // Overlap with a delivered ticket does not block: delivered is
+    // not an in-progress state.
+    busy.status = 'delivered';
+    const okPickup = await tickets.transitionTicket(db, waiting.id, {
+      actorId: 'dev-2', actorRoles: ['engineer'], toStatus: 'in_dev', reason: '',
+    });
+    assert.equal(okPickup.ok, true, JSON.stringify(okPickup));
+  });
+
+  await ok('pickup via transitions (ticket 09495bf3): a legal pickup still works, for every pickup kind', async () => {
+    const db = new FakeDb();
+    const made = await tickets.createTicket(db, {
+      actorId: 'pm-1', actorRoles: ['pm'], title: 't', description: 'd',
+    });
+    const id = made.ticket.id;
+    await tickets.transitionTicket(db, id, { actorId: 'leader-1', actorRoles: ['leader'], toStatus: 'decomposing', reason: 'start decomposing' });
+    await tickets.transitionTicket(db, id, { actorId: 'leader-1', actorRoles: ['leader'], toStatus: 'pending_dev', reason: 'done', handoff: 'work list' });
+    const dev = await tickets.transitionTicket(db, id, { actorId: 'dev-1', actorRoles: ['engineer'], toStatus: 'in_dev', reason: '' });
+    assert.equal(dev.ok, true, JSON.stringify(dev));
+    assert.equal(dev.ticket.assignee_id, 'dev-1');
+    const toReview = await tickets.transitionTicket(db, id, { actorId: 'dev-1', actorRoles: ['engineer'], toStatus: 'pending_review', reason: 'done', handoff: 'built' });
+    assert.equal(toReview.ok, true, JSON.stringify(toReview));
+    const review = await tickets.transitionTicket(db, id, { actorId: 'rev-2', actorRoles: ['reviewer'], toStatus: 'in_review', reason: '' });
+    assert.equal(review.ok, true, JSON.stringify(review));
+    const toTest = await tickets.transitionTicket(db, id, { actorId: 'rev-2', actorRoles: ['reviewer'], toStatus: 'pending_test', reason: 'looks good' });
+    assert.equal(toTest.ok, true, JSON.stringify(toTest));
+    const test = await tickets.transitionTicket(db, id, { actorId: 'tester-1', actorRoles: ['tester'], toStatus: 'in_test', reason: '' });
+    assert.equal(test.ok, true, JSON.stringify(test));
+    const toDeploy = await tickets.transitionTicket(db, id, { actorId: 'tester-1', actorRoles: ['tester'], toStatus: 'pending_deploy', reason: 'all tests pass' });
+    assert.equal(toDeploy.ok, true, JSON.stringify(toDeploy));
+    const deploy = await tickets.transitionTicket(db, id, { actorId: 'deployer-1', actorRoles: ['deployer'], toStatus: 'deploying', reason: '' });
+    assert.equal(deploy.ok, true, JSON.stringify(deploy));
+  });
+
+  await ok('pickup via transitions (ticket 09495bf3): the block applies to the review, test and deploy pickups too', async () => {
+    const db = new FakeDb();
+    // Review pickup blocked by an unmet dependency.
+    const dep = db.seedTicket({ status: 'in_review' });
+    const waitingReview = db.seedTicket({ status: 'pending_review', depends_on: [dep.id] });
+    const refusedReview = await tickets.transitionTicket(db, waitingReview.id, {
+      actorId: 'rev-2', actorRoles: ['reviewer'], toStatus: 'in_review', reason: '',
+    });
+    assert.equal(refusedReview.ok, false);
+    assert.equal(refusedReview.status, 403);
+    assert.equal(refusedReview.error, 'dependency_unmet');
+    assert.deepEqual(refusedReview.blocking, [{ id: dep.id, status: 'in_review' }]);
+    assert.equal((await tickets.getTicket(db, waitingReview.id)).status, 'pending_review');
+    // Test pickup blocked by an unmet dependency.
+    const waitingTest = db.seedTicket({ status: 'pending_test', depends_on: [dep.id] });
+    const refusedTest = await tickets.transitionTicket(db, waitingTest.id, {
+      actorId: 'tester-1', actorRoles: ['tester'], toStatus: 'in_test', reason: '',
+    });
+    assert.equal(refusedTest.ok, false);
+    assert.equal(refusedTest.status, 403);
+    assert.equal(refusedTest.error, 'dependency_unmet');
+    assert.deepEqual(refusedTest.blocking, [{ id: dep.id, status: 'in_review' }]);
+    assert.equal((await tickets.getTicket(db, waitingTest.id)).status, 'pending_test');
+    // Deploy pickup blocked by a file conflict.
+    const busy = db.seedTicket({ status: 'in_dev', files: ['src/api.ts'] });
+    busy.assignee_id = 'dev-1';
+    const waitingDeploy = db.seedTicket({ status: 'pending_deploy', files: ['src/api.ts'] });
+    const refusedDeploy = await tickets.transitionTicket(db, waitingDeploy.id, {
+      actorId: 'deployer-1', actorRoles: ['deployer'], toStatus: 'deploying', reason: '',
+    });
+    assert.equal(refusedDeploy.ok, false);
+    assert.equal(refusedDeploy.status, 403);
+    assert.equal(refusedDeploy.error, 'file_conflict');
+    assert.deepEqual(refusedDeploy.blocking, [{ id: busy.id, status: 'in_dev', files: ['src/api.ts'] }]);
+    assert.equal((await tickets.getTicket(db, waitingDeploy.id)).status, 'pending_deploy');
+  });
+
+  await ok('pickup via transitions (ticket 09495bf3): non-pickup transitions on a blocked ticket still work — the check is pickup-only', async () => {
+    const db = new FakeDb();
+    const dep = db.seedTicket({ status: 'in_review' });
+    // A forward move out of decomposing is not a pickup.
+    const decomposing = db.seedTicket({ status: 'decomposing', depends_on: [dep.id] });
+    const forward = await tickets.transitionTicket(db, decomposing.id, {
+      actorId: 'leader-1', actorRoles: ['leader'], toStatus: 'pending_dev', reason: 'done', handoff: 'work list',
+    });
+    assert.equal(forward.ok, true, JSON.stringify(forward));
+    // A forward move out of in_dev is not a pickup either.
+    const doing = db.seedTicket({ status: 'in_dev', depends_on: [dep.id] });
+    doing.developer_id = 'dev-1';
+    const toReview = await tickets.transitionTicket(db, doing.id, {
+      actorId: 'dev-1', actorRoles: ['engineer'], toStatus: 'pending_review', reason: 'done', handoff: 'built',
+    });
+    assert.equal(toReview.ok, true, JSON.stringify(toReview));
+    // Cancelling a blocked ticket is not a pickup either.
+    const waiting = db.seedTicket({ status: 'pending_dev', depends_on: [dep.id] });
+    const cancelled = await tickets.transitionTicket(db, waiting.id, {
+      actorId: 'pm-1', actorRoles: ['pm'], toStatus: 'cancelled', reason: 'no longer needed',
+    });
+    assert.equal(cancelled.ok, true, JSON.stringify(cancelled));
+    assert.equal(cancelled.ticket.status, 'cancelled');
+  });
+
+  await ok('pickup via transitions (ticket 09495bf3): a rejected pickup is audited as a rejected transition row', async () => {
+    const db = new FakeDb();
+    const dep = db.seedTicket({ status: 'in_review' });
+    const waiting = db.seedTicket({ status: 'pending_dev', depends_on: [dep.id] });
+    const refused = await tickets.transitionTicket(db, waiting.id, {
+      actorId: 'dev-2', actorRoles: ['engineer'], toStatus: 'in_dev', reason: '',
+    });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.status, 403);
+    assert.ok(refused.transition, 'the rejection carries its audit row');
+    assert.equal(refused.transition.result, 'rejected');
+    assert.equal(refused.transition.actor_role, 'engineer');
+    assert.equal(refused.transition.from_status, 'pending_dev');
+    assert.equal(refused.transition.to_status, 'in_dev');
+    assert.ok(refused.transition.reason.includes(dep.id.slice(0, 8)), refused.transition.reason);
+    // The history shows the attempt and nothing applied.
+    const history = await tickets.listTransitions(db, waiting.id);
+    assert.equal(history.length, 1);
+    assert.equal(history[0].result, 'rejected');
+    assert.equal((await tickets.getTicket(db, waiting.id)).status, 'pending_dev');
+  });
+
+  await ok('transitions route (ticket 09495bf3): a pickup 403 forwards the blocking array, the same shape as the claim route', async () => {
+    const src = fs.readFileSync(path.join(__dirname, 'index.js'), 'utf8');
+    const transitionsRoute = src.indexOf("app.post('/api/tickets/:id/transitions'");
+    const claimRoute = src.indexOf("app.post('/api/tickets/:id/claim'");
+    assert.ok(transitionsRoute > -1, 'the transitions route must exist');
+    assert.ok(claimRoute > transitionsRoute, 'the claim route follows the transitions route');
+    const spread = "...(result.blocking ? { blocking: result.blocking } : {})";
+    const inTransitions = src.indexOf(spread, transitionsRoute);
+    assert.ok(inTransitions > -1 && inTransitions < claimRoute, 'the transitions route must forward blocking on a failed result');
+    const inClaim = src.indexOf(spread, claimRoute);
+    assert.ok(inClaim > -1, 'the claim route still forwards blocking');
   });
 
   await ok('claim (ticket c1ff08e3): an assigned account may not claim another project ticket', async () => {

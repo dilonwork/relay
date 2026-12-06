@@ -353,9 +353,15 @@ export function setToken(token: string | null) {
 
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  // The structured block (ticket 09495bf3): a 403 dependency_unmet /
+  // file_conflict carries which tickets and files stand in the way,
+  // so the UI can show the same blocked reason the claim path shows
+  // instead of only the message text. Undefined for other errors.
+  blocking?: ClaimBlocked['blocking'];
+  constructor(status: number, message: string, blocking?: ClaimBlocked['blocking']) {
     super(message);
     this.status = status;
+    this.blocking = blocking;
   }
 }
 
@@ -373,7 +379,8 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
   if (!res.ok) {
     throw new ApiError(
       res.status,
-      (data as { message?: string }).message || `Request failed: ${res.status}`
+      (data as { message?: string }).message || `Request failed: ${res.status}`,
+      (data as { blocking?: ClaimBlocked['blocking'] }).blocking
     );
   }
   return data as T;

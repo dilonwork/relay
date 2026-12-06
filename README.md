@@ -320,7 +320,7 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-687 tests in total: state machine 21, tickets 75, tasks 12, projects 32, onboarding 40, agent-readable operating rules 13, public base URL 5, auth 30,
+694 tests in total: state machine 21, tickets 82, tasks 12, projects 32, onboarding 40, agent-readable operating rules 13, public base URL 5, auth 30,
 admin 8, API keys 8, monitor 18, workflows 32, quick-create builder 12, documents 36, document tickets 16, document render 18, gantt helpers 27, admin nav 5, view hash 8, migrations 45, role lists 5, title bar 11, dashboard redesign 17, ticket detail redesign 20, projects redesign 22, tickets list redesign 18, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 4, admin users 3, theme tints 12, new ticket redesign 11, admin overview redesign 9, admin users redesign 11.
 
 ## Accounts & authentication
@@ -405,7 +405,12 @@ admin 8, API keys 8, monitor 18, workflows 32, quick-create builder 12, document
   dependency is unmet), and 403 `file_conflict` when the ticket's files
   overlap an in-progress ticket (`in_dev`, `in_review` or `in_test`).
   Both responses are human-readable and carry a `blocking` array naming
-  the blocking tickets and files. A second exception (ch. 18, ticket
+  the blocking tickets and files. The same checks also run on a pickup
+  made through `POST /api/tickets/:id/transitions` (ticket 09495bf3):
+  picking up a blocked ticket that way is refused with the same 403
+  `dependency_unmet` / `file_conflict` and `blocking` array, the attempt
+  is audited as a `rejected` transition, and the detail page shows the
+  blocked reason for a transitions pickup too. A second exception (ch. 18, ticket
   474f772a): a claim carries the onboarding version the agent last read
   (`onboarding_version` in the claim body), and an agent holding a stale
   copy cannot claim new work — 403 `onboarding_stale`, carrying the
