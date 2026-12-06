@@ -7,12 +7,16 @@
 // role definitions — never from a frozen snapshot — so a workflow
 // edit is reflected the next time either is generated (the
 // Regenerate action just calls again). Neither the document nor the
-// bundle ever contains a token: for external packages the token is
-// part of the handoff (the project-creation response carries each
-// new role agent's full key exactly once); for internal agents the
-// token is shown once at creation and never put in any document. The
-// chat room is a display label only — Relay has no chat system, so
-// nothing here creates or joins one.
+// bundle ever contains a token. In platform mode, for external
+// packages the token is part of the handoff (the project-creation
+// response carries each new role agent's full key exactly once); in
+// one-agent mode the project-creation response carries no key — the
+// role accounts are pre-provisioned without keys and the key is
+// issued at binding (the create-key endpoint) and handed over by
+// Dylan in the chatroom. For internal agents the token is shown once
+// at creation and never put in any document. The chat room is a
+// display label only — Relay has no chat system, so nothing here
+// creates or joins one.
 //
 // Takes a `db` object with the same interface as server/database.js
 // (db.query / db.withTransaction); tests inject an in-memory fake,
@@ -379,8 +383,10 @@ async function buildOnboardingDocument(db, { projectId, role }) {
 // live definitions — never a frozen snapshot — so a workflow edit or
 // a description change is reflected the next time it is generated.
 // The bundle never contains a token: not the full key, not even a
-// masked prefix. The key travels with the package handoff (shown
-// once at project creation); the bundle only says how to use it.
+// masked prefix. In platform mode the key travels with the package
+// handoff (shown once at project creation); in one-agent mode it
+// travels with the chatroom handoff at binding instead (Dylan
+// provides it in the chatroom) — the bundle only says how to use it.
 async function buildProjectPromptBundle(db, { projectId, baseUrl, origin }) {
   const { rows: projectRows } = await db.query('SELECT * FROM projects WHERE id = $1', [projectId]);
   const project = projectRows[0];
