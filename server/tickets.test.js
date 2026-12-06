@@ -268,9 +268,13 @@ class FakeDb {
     if (sql.startsWith('UPDATE tickets SET assignee_id')) {
       // Claim in place (ticket c1ff08e3): conditional on the ticket
       // still having no owner, so a concurrent claim loses.
+      // Developer recording (ticket b6fdf0c2): the claim UPDATE sets
+      // developer_id = $1 on development-state claims of the Default
+      // definition; other claims leave it alone.
       const t = this.tickets.find((x) => x.id === params[1] && !x.assignee_id);
       if (!t) return { rows: [] };
       t.assignee_id = params[0];
+      if (sql.includes('developer_id = $1')) t.developer_id = params[0];
       t.updated_at = new Date().toISOString();
       return { rows: [{ ...t }] };
     }
@@ -391,6 +395,32 @@ async function driveToDelivered(db, ticketId) {
     assert.equal(res.ok, true, `step to ${to} as ${actorRole} failed: ${res.message || ''}`);
   }
 }
+
+// A small custom flow with a return (ticket b6fdf0c2): requirement
+// -> doing -> checking -> delivered, with checking -> doing as a
+// return. Custom flows have no developer role, so returns hand off
+// unassigned and pickups never record a developer.
+const REVIEW_FLOW = {
+  name: 'Review flow',
+  states: [
+    { code: 'requirement', label: 'Requirement', sort_order: 0, is_start: true, is_terminal: false },
+    { code: 'doing', label: 'Doing', sort_order: 1, is_start: false, is_terminal: false },
+    { code: 'checking', label: 'Checking', sort_order: 2, is_start: false, is_terminal: false },
+    { code: 'delivered', label: 'Delivered', sort_order: 3, is_start: false, is_terminal: true },
+  ],
+  transitions: [
+    { from: 'requirement', to: 'doing', role: 'worker', requiresReason: false, requiresHandoff: false, kind: 'forward', selfCheck: false },
+    { from: 'doing', to: 'checking', role: 'worker', requiresReason: false, requiresHandoff: false, kind: 'forward', selfCheck: false },
+    { from: 'checking', to: 'doing', role: 'worker', requiresReason: true, requiresHandoff: false, kind: 'return', selfCheck: false },
+    { from: 'checking', to: 'delivered', role: 'worker', requiresReason: false, requiresHandoff: false, kind: 'pickup', selfCheck: false },
+  ],
+  roles: {
+    requirement: { role: 'planner', responsibilities: 'Describe the work.' },
+    doing: { role: 'worker', responsibilities: 'Do the work.' },
+    checking: { role: 'worker', responsibilities: 'Check the work.' },
+    delivered: { role: null, responsibilities: 'Terminal state.' },
+  },
+};
 
 async function main() {
   console.log('Relay ticket service tests:');
@@ -2546,6 +2576,176 @@ async function main() {
     assert.ok(res.message.includes('and 2 more'), res.message);
     assert.ok(!res.message.includes('Task 6'), res.message);
     assert.ok(!res.message.includes('Task 7'), res.message);
+  });
+
+  await ok('pickup (ticket b6fdf0c2): a stored-Default ticket records developer_id; a custom-workflow ticket does not', async () => {
+    const db = new FakeDb();
+    // A stored workflow whose definition matches the built-in one is
+    // the Default definition for ownership (D1): the pickup records
+    // the developer even though the ticket carries a workflow_id —
+    // before this fix every stored-Default ticket took the custom
+    // path and developer_id stayed null.
+    const wf = db.seedActiveWorkflow('proj-1');
+    const stored = db.seedTicket({ status: 'pending_dev', workflow_id: wf.id });
+    const picked = await tickets.transitionTicket(db, stored.id, { actorId: 'dev-1', actorRoles: ['engineer'], toStatus: 'in_dev' });
+    assert.equal(picked.ok, true, JSON.stringify(picked));
+    assert.equal(picked.ticket.assignee_id, 'dev-1');
+    assert.equal(picked.ticket.developer_id, 'dev-1');
+    // No workflow at all keeps the built-in ownership (the NULL case).
+    const plain = db.seedTicket({ status: 'pending_dev' });
+    const plainPicked = await tickets.transitionTicket(db, plain.id, { actorId: 'dev-2', actorRoles: ['engineer'], toStatus: 'in_dev' });
+    assert.equal(plainPicked.ok, true, JSON.stringify(plainPicked));
+    assert.equal(plainPicked.ticket.developer_id, 'dev-2');
+    // A genuinely custom flow never records a developer: the
+    // Prototype flow pickup assigns the actor and leaves
+    // developer_id null.
+    const prototypeFlow = {
+      name: 'Prototype flow',
+      states: [
+        { code: 'requirement', label: 'Requirement', sort_order: 0, is_start: true, is_terminal: false },
+        { code: 'prototype', label: 'Prototype', sort_order: 1, is_start: false, is_terminal: false },
+        { code: 'delivered', label: 'Delivered', sort_order: 2, is_start: false, is_terminal: true },
+      ],
+      transitions: [
+        { from: 'requirement', to: 'prototype', role: 'pm', requiresReason: false, requiresHandoff: false, kind: 'forward', selfCheck: false },
+        { from: 'prototype', to: 'delivered', role: 'ui_ux', requiresReason: false, requiresHandoff: false, kind: 'pickup', selfCheck: false },
+      ],
+      roles: {
+        requirement: { role: 'pm', responsibilities: 'Describe the requirement, then send it to prototyping.' },
+        prototype: { role: 'ui_ux', responsibilities: 'Build the prototype so the user can see the feature early.' },
+        delivered: { role: null, responsibilities: 'Terminal state. The work is delivered; no further action.' },
+      },
+    };
+    const pwf = db.seedCustomWorkflow(prototypeFlow, 'proj-1');
+    const created = await tickets.createTicket(db, {
+      actorId: 'pm-1', actorRoles: ['pm'], title: 'Search filters prototype',
+      description: 'Prototype first, spec later.', projectId: 'proj-1', workflowId: pwf.id,
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    const toPrototype = await tickets.transitionTicket(db, created.ticket.id, { actorId: 'pm-1', actorRoles: ['pm'], toStatus: 'prototype' });
+    assert.equal(toPrototype.ok, true, JSON.stringify(toPrototype));
+    const done = await tickets.transitionTicket(db, created.ticket.id, { actorId: 'ux-1', actorRoles: ['ui_ux'], toStatus: 'delivered' });
+    assert.equal(done.ok, true, JSON.stringify(done));
+    assert.equal(done.ticket.assignee_id, 'ux-1');
+    assert.equal(done.ticket.developer_id, null);
+  });
+
+  await ok('self-check (ticket b6fdf0c2): the developer cannot claim or move into review/test/deploy on a Default ticket', async () => {
+    const db = new FakeDb();
+    const created = await tickets.createTicket(db, {
+      actorId: 'pm-1', actorRoles: ['pm'],
+      title: 'Add ticket search', description: 'Goal, scope and acceptance criteria.',
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    const id = created.ticket.id;
+    // Drive to pending_review with dev-1 as the developer; the
+    // pickup records them (D1).
+    const steps = [
+      ['leader-1', 'leader', 'decomposing', '', ''],
+      ['leader-1', 'leader', 'pending_dev', '', 'Work list: 1) search index 2) filters'],
+      ['dev-1', 'engineer', 'in_dev', '', ''],
+      ['dev-1', 'engineer', 'pending_review', 'done', 'Changed: search index + filters; tests: unit 12 pass'],
+    ];
+    for (const [actorId, actorRole, to, reason, handoff] of steps) {
+      const res = await tickets.transitionTicket(db, id, { actorId, actorRoles: [actorRole], toStatus: to, reason, handoff });
+      assert.equal(res.ok, true, `step to ${to} failed: ${res.message || ''}`);
+    }
+    assert.equal((await tickets.getTicket(db, id)).developer_id, 'dev-1');
+    // The developer may not claim the review ...
+    const claimReview = await tickets.claimTicket(db, id, { actorId: 'dev-1', actorRoles: ['reviewer'] });
+    assert.equal(claimReview.ok, false);
+    assert.equal(claimReview.status, 403);
+    assert.equal(claimReview.error, 'self_work');
+    // ... nor transition into review.
+    const moveReview = await tickets.transitionTicket(db, id, { actorId: 'dev-1', actorRoles: ['reviewer'], toStatus: 'in_review' });
+    assert.equal(moveReview.ok, false);
+    assert.equal(moveReview.status, 403);
+    assert.equal(moveReview.error, 'self_work');
+    // Another reviewer may pick it up; the developer stays recorded.
+    const revPicked = await tickets.transitionTicket(db, id, { actorId: 'rev-2', actorRoles: ['reviewer'], toStatus: 'in_review' });
+    assert.equal(revPicked.ok, true, JSON.stringify(revPicked));
+    assert.equal(revPicked.ticket.developer_id, 'dev-1');
+    const toPendingTest = await tickets.transitionTicket(db, id, { actorId: 'rev-2', actorRoles: ['reviewer'], toStatus: 'pending_test', reason: 'looks good' });
+    assert.equal(toPendingTest.ok, true, JSON.stringify(toPendingTest));
+    const claimTest = await tickets.claimTicket(db, id, { actorId: 'dev-1', actorRoles: ['tester'] });
+    assert.equal(claimTest.ok, false);
+    assert.equal(claimTest.error, 'self_work');
+    const qaPicked = await tickets.transitionTicket(db, id, { actorId: 'qa-1', actorRoles: ['tester'], toStatus: 'in_test' });
+    assert.equal(qaPicked.ok, true, JSON.stringify(qaPicked));
+    const toPendingDeploy = await tickets.transitionTicket(db, id, { actorId: 'qa-1', actorRoles: ['tester'], toStatus: 'pending_deploy', reason: 'all tests pass' });
+    assert.equal(toPendingDeploy.ok, true, JSON.stringify(toPendingDeploy));
+    const claimDeploy = await tickets.claimTicket(db, id, { actorId: 'dev-1', actorRoles: ['deployer'] });
+    assert.equal(claimDeploy.ok, false);
+    assert.equal(claimDeploy.error, 'self_work');
+  });
+
+  await ok('return (ticket b6fdf0c2): a returned Default ticket goes back to its developer; a custom return is unassigned', async () => {
+    const db = new FakeDb();
+    const created = await tickets.createTicket(db, {
+      actorId: 'pm-1', actorRoles: ['pm'],
+      title: 'Add ticket search', description: 'Goal, scope and acceptance criteria.',
+    });
+    const id = created.ticket.id;
+    const steps = [
+      ['leader-1', 'leader', 'decomposing', '', ''],
+      ['leader-1', 'leader', 'pending_dev', '', 'Work list'],
+      ['dev-1', 'engineer', 'in_dev', '', ''],
+      ['dev-1', 'engineer', 'pending_review', 'done', 'Changed: search index; tests pass'],
+      ['rev-2', 'reviewer', 'in_review', '', ''],
+    ];
+    for (const [actorId, actorRole, to, reason, handoff] of steps) {
+      const res = await tickets.transitionTicket(db, id, { actorId, actorRoles: [actorRole], toStatus: to, reason, handoff });
+      assert.equal(res.ok, true, `step to ${to} failed: ${res.message || ''}`);
+    }
+    // Failed review sends the ticket back to its developer, not to
+    // the queue: the developer resumes directly, no re-claim needed.
+    const returned = await tickets.transitionTicket(db, id, { actorId: 'rev-2', actorRoles: ['reviewer'], toStatus: 'in_dev', reason: 'fix the null check' });
+    assert.equal(returned.ok, true, JSON.stringify(returned));
+    assert.equal(returned.ticket.status, 'in_dev');
+    assert.equal(returned.ticket.assignee_id, 'dev-1');
+    assert.equal(returned.ticket.developer_id, 'dev-1');
+    // A return in a custom flow hands off unassigned: there is no
+    // developer to return to.
+    const cwf = db.seedCustomWorkflow(REVIEW_FLOW, null);
+    const custom = db.seedTicket({ status: 'checking', workflow_id: cwf.id });
+    custom.assignee_id = 'worker-1';
+    const customReturned = await tickets.transitionTicket(db, custom.id, { actorId: 'worker-1', actorRoles: ['worker'], toStatus: 'doing', reason: 'needs rework' });
+    assert.equal(customReturned.ok, true, JSON.stringify(customReturned));
+    assert.equal(customReturned.ticket.status, 'doing');
+    assert.equal(customReturned.ticket.assignee_id, null);
+    assert.equal(customReturned.ticket.developer_id, null);
+  });
+
+  await ok('claim (ticket b6fdf0c2): an in-place claim on a Default development state records the developer; other states and custom flows do not', async () => {
+    const db = new FakeDb();
+    const wf = db.seedActiveWorkflow('proj-1');
+    // A pending-dev claim records the developer (D2).
+    const waiting = db.seedTicket({ status: 'pending_dev', workflow_id: wf.id });
+    const claimed = await tickets.claimTicket(db, waiting.id, { actorId: 'dev-1', actorRoles: ['engineer'] });
+    assert.equal(claimed.ok, true, JSON.stringify(claimed));
+    assert.equal(claimed.ticket.assignee_id, 'dev-1');
+    assert.equal(claimed.ticket.developer_id, 'dev-1');
+    // A review claim does not: the claimer is the reviewer.
+    const forReview = db.seedTicket({ status: 'pending_review', workflow_id: wf.id });
+    const reviewClaim = await tickets.claimTicket(db, forReview.id, { actorId: 'rev-2', actorRoles: ['reviewer'] });
+    assert.equal(reviewClaim.ok, true, JSON.stringify(reviewClaim));
+    assert.equal(reviewClaim.ticket.assignee_id, 'rev-2');
+    assert.equal(reviewClaim.ticket.developer_id, null);
+    // An in_dev reclaim overwrites a stale developer: the claimer is
+    // doing the rework now.
+    const rework = db.seedTicket({ status: 'in_dev', workflow_id: wf.id });
+    rework.developer_id = 'dev-old';
+    const reclaimed = await tickets.claimTicket(db, rework.id, { actorId: 'dev-2', actorRoles: ['engineer'] });
+    assert.equal(reclaimed.ok, true, JSON.stringify(reclaimed));
+    assert.equal(reclaimed.ticket.assignee_id, 'dev-2');
+    assert.equal(reclaimed.ticket.developer_id, 'dev-2');
+    // A custom-workflow claim never records a developer.
+    const cwf = db.seedCustomWorkflow(REVIEW_FLOW, null);
+    const custom = db.seedTicket({ status: 'doing', workflow_id: cwf.id });
+    const customClaim = await tickets.claimTicket(db, custom.id, { actorId: 'worker-1', actorRoles: ['worker'] });
+    assert.equal(customClaim.ok, true, JSON.stringify(customClaim));
+    assert.equal(customClaim.ticket.assignee_id, 'worker-1');
+    assert.equal(customClaim.ticket.developer_id, null);
   });
 
   await ok('closure guard (ticket 0ae37c3b): delivered is allowed once all Tasks are Completed', async () => {

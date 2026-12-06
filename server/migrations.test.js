@@ -773,6 +773,19 @@ async function main() {
     assert.ok(sql.includes('d9f355b4'), '026: header must name this ticket');
   });
 
+  await ok('migration 033 backfills developer_id for Default-workflow tickets from their latest development pickup (ticket b6fdf0c2)', async () => {
+    const sql = readMigration('033_backfill_tickets_developer_id.sql');
+    assert.ok(sql.includes('UPDATE tickets t SET developer_id = ('), '033: must set developer_id from the transition history');
+    assert.ok(sql.includes("tr.result = 'applied'"), '033: only applied pickups count');
+    assert.ok(sql.includes("tr.actor_role = 'engineer'"), '033: only the engineer pickup counts — review / test / deploy claims are not developers');
+    assert.ok(sql.includes("(tr.from_status = 'pending_dev' AND tr.to_status = 'in_dev')"), '033: must cover the transitions pickup');
+    assert.ok(sql.includes("(tr.from_status = 'pending_dev' AND tr.to_status = 'pending_dev')"), '033: must cover the in-place pending_dev claim');
+    assert.ok(sql.includes("(tr.from_status = 'in_dev' AND tr.to_status = 'in_dev')"), '033: must cover the in-place in_dev reclaim');
+    assert.ok(sql.includes('ORDER BY tr.created_at DESC LIMIT 1'), '033: the latest pickup wins');
+    assert.ok(sql.includes('WHERE t.developer_id IS NULL'), '033: only NULL rows are touched, so re-running is a no-op');
+    assert.ok(sql.includes("WHERE name = 'Default' AND project_id IS NULL"), '033: only tickets on the stored Default workflow — custom workflows untouched');
+  });
+
   await ok('migration 030 adds projects.onboarding_mode, platform by default, with a two-value CHECK', async () => {
     const sql = readMigration('030_add_projects_onboarding_mode.sql');
     // Idempotent: the server re-runs every migration on each startup,
