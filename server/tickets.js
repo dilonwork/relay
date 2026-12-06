@@ -4,9 +4,10 @@
 // Tests inject an in-memory fake with that interface, so no live database
 // is needed to test the service logic.
 //
-// Every transition (and every rejected attempt) is written together with
-// the ticket's status change inside one transaction, so the status can
-// never change without an audit row (design doc ch. 7).
+// Every successful transition is written together with the ticket's
+// status change inside one transaction, so the status can never change
+// without an audit row (design doc ch. 7). A rejected attempt writes
+// no row at all (ticket a0767724): the error carries the reason.
 //
 // A ticket follows one workflow (design doc ch. 15): its workflow_id
 // names the workflow whose states and transitions govern it; a ticket
@@ -320,11 +321,12 @@ async function getTicketWithHistory(db, id) {
   return { ...ticket, transitions };
 }
 
-// A rejected read is audited like a rejected transition (design doc
-// ch. 7): a 'rejected' row under the role the attempt was made as.
-// A read targets no new status, so from_status and to_status are both
-// the ticket's current status — that is what marks the row as a read
-// rejection rather than a transition rejection.
+// A rejected read is audited (design doc ch. 7): a 'rejected' row
+// under the role the attempt was made as. This is the only remaining
+// 'rejected' row writer — rejected transitions write no row
+// (ticket a0767724). A read targets no new status, so from_status and
+// to_status are both the ticket's current status — that is what marks
+// the row as a read rejection rather than a transition rejection.
 async function auditRejectedRead(db, ticket, actorId, scope) {
   const { rows } = await db.query(
     `INSERT INTO ticket_transitions (ticket_id, actor_id, actor_role, from_status, to_status, reason, handoff, artifacts, result)
@@ -558,7 +560,12 @@ function nextOwnership(ticket, rule, actorId) {
     return { assigneeId: actorId, developerId: ticket.developer_id || null };
   }
   // Forward handoff into a queue (pending_*, delivered): unassigned,
-  // waiting for the next role to pick it up.
+  // waiting for the next role to pick it up. A return to a working
+  // state other than in_dev lands here too (ticket a0767724:
+  // pending_dev -> decomposing goes back to the Leader's queue
+  // unassigned — decomposing is owned by whoever claims it, not by
+  // the engineer who held the ticket — while developer_id is carried
+  // over unchanged, null for a ticket no engineer has picked up yet).
   return { assigneeId: null, developerId: ticket.developer_id || null };
 }
 
@@ -624,17 +631,13 @@ async function transitionTicket(db, ticketId, { actorId, actorRoles, toStatus, r
     });
 
     if (!check.ok) {
-      // Rejected attempts are audited too (design doc ch. 7), under the
-      // role the attempt was made as. Missing-content failures (a required
-      // reason or handoff note) are validation errors, so they answer 400;
-      // authorization failures answer 403.
+      // Rejected attempts are refused outright and write no history row
+      // (ticket a0767724, design doc ch. 7): the reason travels in the
+      // error response, not in the audit log. Missing-content failures
+      // (a required reason or handoff note) are validation errors, so
+      // they answer 400; authorization failures answer 403.
       const status = (check.error === 'reason_required' || check.error === 'handoff_required') ? 400 : 403;
-      const { rows: rejectedRows } = await client.query(
-        `INSERT INTO ticket_transitions (ticket_id, actor_id, actor_role, from_status, to_status, reason, handoff, artifacts, result)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'rejected') RETURNING *`,
-        [ticket.id, String(actorId).trim(), check.attemptedRole, ticket.status, toStatus, check.message, cleanHandoff.trim(), JSON.stringify([])]
-      );
-      return { ok: false, status, error: check.error, message: check.message, transition: rejectedRows[0] };
+      return { ok: false, status, error: check.error, message: check.message };
     }
 
     // Closure guard (ticket 0ae37c3b, design doc ch. 38): a ticket
@@ -644,8 +647,8 @@ async function transitionTicket(db, ticketId, { actorId, actorRoles, toStatus, r
     // completed in the same instant cannot slip through. `cancelled`
     // stays allowed — abandoning work is a deliberate decision, not
     // a closure to guard — and non-terminal moves are unaffected.
-    // A blocked move is audited as a rejected transition, the same
-    // INSERT pattern as the validation failures above.
+    // A blocked move is refused outright and writes no history row
+    // (ticket a0767724); the open tasks travel in the 409 message.
     if (sm.isTerminalFor(resolved.definition, toStatus) && toStatus !== 'cancelled') {
       const { rows: openRows } = await client.query(
         `SELECT id, title FROM tasks
@@ -657,12 +660,7 @@ async function transitionTicket(db, ticketId, { actorId, actorRoles, toStatus, r
         const titles = openRows.slice(0, 5).map((t) => t.title);
         const more = openRows.length - titles.length;
         const message = `${openRows.length} task(s) still open: ${titles.join(', ')}${more > 0 ? `, and ${more} more` : ''}`;
-        const { rows: rejectedRows } = await client.query(
-          `INSERT INTO ticket_transitions (ticket_id, actor_id, actor_role, from_status, to_status, reason, handoff, artifacts, result)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'rejected') RETURNING *`,
-          [ticket.id, String(actorId).trim(), check.rule.role, ticket.status, toStatus, message, cleanHandoff.trim(), JSON.stringify([])]
-        );
-        return { ok: false, status: 409, error: 'tasks_incomplete', message, transition: rejectedRows[0] };
+        return { ok: false, status: 409, error: 'tasks_incomplete', message };
       }
     }
 
@@ -675,19 +673,14 @@ async function transitionTicket(db, ticketId, { actorId, actorRoles, toStatus, r
     // transaction, under the same FOR UPDATE row lock, so the check
     // and the pickup cannot race. It applies to every pickup kind
     // (dev / review / test / deploy, built-in or custom); non-pickup
-    // transitions are unaffected. A blocked pickup is audited as a
-    // rejected transition, the same INSERT pattern as the closure
-    // guard above, and answers 403 with the same error codes and
-    // blocking array shape as the claim endpoint.
+    // transitions are unaffected. A blocked pickup is refused
+    // outright and writes no history row (ticket a0767724): it
+    // answers 403 with the same error codes and blocking array shape
+    // as the claim endpoint.
     if (check.rule.kind === 'pickup') {
       const block = findClaimBlock(ticket, await loadClaimBlockInputs(client, [ticket]));
       if (block) {
-        const { rows: rejectedRows } = await client.query(
-          `INSERT INTO ticket_transitions (ticket_id, actor_id, actor_role, from_status, to_status, reason, handoff, artifacts, result)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'rejected') RETURNING *`,
-          [ticket.id, String(actorId).trim(), check.rule.role, ticket.status, toStatus, block.message, cleanHandoff.trim(), JSON.stringify([])]
-        );
-        return { ok: false, status: 403, error: block.error, message: block.message, blocking: block.blocking, transition: rejectedRows[0] };
+        return { ok: false, status: 403, error: block.error, message: block.message, blocking: block.blocking };
       }
     }
 
@@ -871,8 +864,10 @@ async function listClaimable(db, actorRoles, projectFilter, assignedProjectId) {
 // preferred pickup, then forward, then clarify, then return, then
 // backward; cancel never counts (it is implicit, not a step). The
 // effective role is the workflow's role map for the state (ch. 14
-// override), falling back to the transition row's own role — the same
-// authority listClaimable consults. A row with no transition the caller
+// override) for the transitions the state's owner performs, falling
+// back to the transition row's own role for a transition performed by
+// a different role (ticket a0767724) — the same authority
+// listClaimable consults. A row with no transition the caller
 // can take (a terminal ticket, or another role's state) gets
 // next_transition null and renders as —.
 const NEXT_STEP_KIND_ORDER = ['pickup', 'forward', 'clarify', 'return', 'backward'];
@@ -923,7 +918,11 @@ async function attachNextTransitions(db, rows, actorRoles) {
     let next = null;
     for (const rule of candidates) {
       const entry = roleMap ? roleMap[t.status] : null;
-      const effectiveRole = (entry && entry.role) || rule.role;
+      // The map's role applies to the transitions the state's owner
+      // performs; a transition performed by a different role keeps its
+      // own role (ticket a0767724: the Leader's return from pending_dev
+      // is not rewritten to the map's engineer).
+      const effectiveRole = sm.effectiveTransitionRole(rule, entry && entry.role);
       if (!effectiveRole || !roles.includes(effectiveRole)) continue;
       next = {
         to: rule.to,

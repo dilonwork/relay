@@ -233,7 +233,7 @@ export default function OnboardingPanel({ users, projects }: OnboardingPanelProp
       <p className="muted">
         The complete package to hand out to an external role agent: a live onboarding
         document, the project prompt bundle (the whole project context — purpose, workflow, roles,
-        rules, and how to connect — in one shareable document), and the recommendation to open the
+        rules, how agents communicate, and how to connect — in one shareable document), and the recommendation to open the
         role&apos;s chat room. The document and the bundle carry no key material at all —
         API key handling lives on the agent&apos;s dedicated key page (ticket db778d3b),
         linked below.
@@ -320,9 +320,9 @@ export default function OnboardingPanel({ users, projects }: OnboardingPanelProp
                   Open the <b>{pkg.chat_room}</b> chat room for {pkg.project.name} and introduce the agent.
                 </p>
                 <p className="muted">
-                  Follow the work mode in the document: 5-minute ticket checks, one ticket at a time,
-                  clarify instead of guessing. First check runs 5 minutes after onboarding; the agent
-                  reports only new tickets.
+                  Follow the work mode in the document: the PM checks the queues hourly and notifies
+                  the role chat when a ticket needs that role, one ticket at a time, clarify instead
+                  of guessing. The agent reports only new tickets.
                 </p>
               </div>
             </>

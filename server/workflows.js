@@ -29,11 +29,13 @@
 // A transition's role is derived from its from-state's role in the
 // roles map (ch. 15): the editor edits roles per state, and the server
 // re-derives each transition's role from the roles map on save, so the
-// two can never drift apart. A backward transition (kind 'backward'
-// or 'return') must require a reason. 'cancelled' is the universal
-// cancel target: it is terminal in every workflow even when it is not
-// listed among the workflow's states, and a listed 'cancelled' state
-// must be terminal.
+// two can never drift apart — except a backward transition (kind
+// 'return' or 'backward'), whose role is set by the workflow designer
+// and kept as passed in (ticket a0767724). A backward transition
+// (kind 'backward' or 'return') must require a reason. 'cancelled' is
+// the universal cancel target: it is terminal in every workflow even
+// when it is not listed among the workflow's states, and a listed
+// 'cancelled' state must be terminal.
 const sm = require('./stateMachine');
 const examples = require('./workflowExamples');
 
@@ -284,7 +286,9 @@ function validateWorkflowDefinition({ states, transitions, roles }) {
     // force the transition table to change — that is the whole point
     // of the roles map. On save the server re-derives the stored
     // transition roles from the roles map, so the stored rows stay in
-    // step (see normalizeDefinition).
+    // step (see normalizeDefinition) — except a backward transition
+    // (kind 'return' or 'backward'), whose role is set by the workflow
+    // designer and kept as passed in (ticket a0767724).
     const key = `${t.from}->${t.to}`;
     if (seen.has(key)) return fail(`Duplicate transition: ${key}.`);
     seen.add(key);
@@ -327,7 +331,15 @@ function validateWorkflowDefinition({ states, transitions, roles }) {
 // Normalize a definition for storage: states in array order get
 // sequential sort_order values (the editor orders states by position),
 // and every transition's role is re-derived from its from-state's
-// role in the roles map, so the two can never drift apart.
+// role in the roles map, so the two can never drift apart — except a
+// backward transition (kind 'return' or 'backward'), whose role is set
+// by the workflow designer and kept as passed in. A backward transition
+// is performed by the role that sends the work back, which need not be
+// the from-state's owner (ticket a0767724: pending_dev is picked up by
+// an engineer but sent back to decomposing by the Leader); re-deriving
+// it from the roles map would silently change who may send work back on
+// every save. Tradeoff: reassigning a state's owner no longer changes
+// who may return work from that state.
 function normalizeDefinition({ states, transitions, roles }) {
   const cleanStates = states.map((s, i) => ({
     code: s.code,
@@ -339,7 +351,7 @@ function normalizeDefinition({ states, transitions, roles }) {
   const cleanTransitions = transitions.map((t) => ({
     from: t.from,
     to: t.to,
-    role: roles[t.from].role,
+    role: (t.kind === 'return' || t.kind === 'backward') ? t.role : roles[t.from].role,
     requiresReason: !!t.requiresReason,
     requiresHandoff: !!t.requiresHandoff,
     kind: t.kind,

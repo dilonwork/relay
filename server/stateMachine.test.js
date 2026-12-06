@@ -1,6 +1,6 @@
 // Relay state machine unit tests (no database needed).
 // Run: node server/stateMachine.test.js
-// Covers: all 20 legal transitions, illegal transitions, wrong roles,
+// Covers: all 21 legal transitions, illegal transitions, wrong roles,
 // the no-self-work rule, reason-required transitions, terminal states,
 // and the allowed-transitions helper used by the UI.
 const assert = require('node:assert/strict');
@@ -19,13 +19,14 @@ function ticket(status, developerId) {
   return { status, developer_id: developerId || null };
 }
 
-// The 20 legal transitions from design doc ch. 6 (19 explicit + cancel).
+// The 21 legal transitions from design doc ch. 6 (20 explicit + cancel).
 const LEGAL = [
   { from: 'needs_clarification', to: 'decomposing', role: 'pm', reason: 'clarified the metric' },
   { from: 'requirement', to: 'decomposing', role: 'leader' },
   { from: 'decomposing', to: 'needs_clarification', role: 'leader', reason: 'what does this mean?' },
   { from: 'decomposing', to: 'pending_dev', role: 'leader', handoff: 'work list: 1) build 2) test' },
   { from: 'pending_dev', to: 'in_dev', role: 'engineer' },
+  { from: 'pending_dev', to: 'decomposing', role: 'leader', reason: 'plan needs a correction' },
   { from: 'in_dev', to: 'pending_review', role: 'engineer', handoff: 'changed the search index; tests pass' },
   { from: 'in_dev', to: 'needs_clarification', role: 'engineer', reason: 'spec is unclear' },
   { from: 'pending_review', to: 'in_review', role: 'reviewer' },
@@ -57,7 +58,7 @@ async function main() {
     }
   });
 
-  await ok('all 19 explicit legal transitions validate for the right role', async () => {
+  await ok('all 20 explicit legal transitions validate for the right role', async () => {
     for (const t of LEGAL.filter((x) => x.to !== 'cancelled')) {
       const res = sm.validateTransition({
         ticket: ticket(t.from, 'dev-1'),
@@ -249,7 +250,7 @@ async function main() {
     assert.equal(missing.error, 'wrong_role');
   });
 
-  await ok('rejected attempts carry the role to audit', async () => {
+  await ok('rejected attempts carry the attempted role', async () => {
     const illegal = sm.validateTransition({
       ticket: ticket('requirement', 'dev-1'), actorId: 'x', actorRoles: ['engineer', 'reviewer'], toStatus: 'in_dev', reason: '',
     });
@@ -308,6 +309,17 @@ async function main() {
       ['cancelled', 'decomposing']
     );
     assert.deepEqual(sm.allowedTransitions(ticket('delivered', null), 'pm'), []);
+    // Ticket a0767724: pending_dev is picked up by an engineer but
+    // sent back to decomposing by the Leader — each role sees only
+    // its own move.
+    assert.deepEqual(
+      sm.allowedTransitions(ticket('pending_dev', null), 'leader').map((x) => x.to),
+      ['decomposing']
+    );
+    assert.deepEqual(
+      sm.allowedTransitions(ticket('pending_dev', null), 'engineer').map((x) => x.to),
+      ['in_dev']
+    );
   });
 
   await ok('roleOverrides (workflow): the active workflow reassigns the required role, cancel stays PM-only', async () => {
@@ -352,6 +364,43 @@ async function main() {
     assert.equal(cancel.error, 'wrong_role');
   });
 
+  await ok('roleOverrides do not rewrite a transition performed by a different role (ticket a0767724)', async () => {
+    // pending_dev is picked up by an engineer but sent back to
+    // decomposing by the Leader. An override reassigning pending_dev
+    // to tester moves the pickup, not the return: the Leader keeps
+    // sending the ticket back, and the tester may not.
+    const overrides = { pending_dev: { role: 'tester', responsibilities: 'Test first.' } };
+    const byLeader = sm.validateTransition({
+      ticket: ticket('pending_dev', 'dev-1'), actorId: 'lead-1', actorRoles: ['leader'],
+      toStatus: 'decomposing', reason: 'plan needs a correction', roleOverrides: overrides,
+    });
+    assert.equal(byLeader.ok, true);
+    assert.equal(byLeader.rule.role, 'leader');
+    const byTester = sm.validateTransition({
+      ticket: ticket('pending_dev', 'dev-1'), actorId: 'qa-1', actorRoles: ['tester'],
+      toStatus: 'decomposing', reason: 'plan needs a correction', roleOverrides: overrides,
+    });
+    assert.equal(byTester.ok, false);
+    assert.equal(byTester.error, 'wrong_role');
+    assert.equal(byTester.attemptedRole, 'leader');
+    // Without overrides the return is Leader-only too, and an
+    // engineer may not take it.
+    const byEngineer = sm.validateTransition({
+      ticket: ticket('pending_dev', 'dev-1'), actorId: 'dev-1', actorRoles: ['engineer'],
+      toStatus: 'decomposing', reason: 'plan needs a correction',
+    });
+    assert.equal(byEngineer.ok, false);
+    assert.equal(byEngineer.error, 'wrong_role');
+    // The reason is required: a return without one is a validation
+    // failure, not a role failure.
+    const noReason = sm.validateTransition({
+      ticket: ticket('pending_dev', 'dev-1'), actorId: 'lead-1', actorRoles: ['leader'],
+      toStatus: 'decomposing', reason: '',
+    });
+    assert.equal(noReason.ok, false);
+    assert.equal(noReason.error, 'reason_required');
+  });
+
   await ok('allowedTransitions honours roleOverrides', async () => {
     const overrides = { pending_dev: { role: 'tester', responsibilities: 'Test first.' } };
     assert.deepEqual(
@@ -365,10 +414,11 @@ async function main() {
     );
   });
 
-  await ok('legalTransitions exposes the full 20-transition table', async () => {
+  await ok('legalTransitions exposes the full 21-transition table', async () => {
     const table = sm.legalTransitions();
-    assert.equal(table.length, 20);
+    assert.equal(table.length, 21);
     assert.ok(table.some((t) => t.kind === 'cancel' && t.to === 'cancelled'));
+    assert.ok(table.some((t) => t.from === 'pending_dev' && t.to === 'decomposing' && t.role === 'leader' && t.kind === 'return'));
   });
 
   await ok('validateTransitionFor: flow A walks, sends back, and cancels under its own definition', async () => {

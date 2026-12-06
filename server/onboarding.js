@@ -25,7 +25,7 @@
 // /api/admin); the service itself checks the project and the role.
 const crypto = require('node:crypto');
 const auth = require('./auth');
-const { WORK_MODE_RULES, STANDING_RULES } = require('./operatingRules');
+const { WORK_MODE_RULES, STANDING_RULES, COMMUNICATION_RULES } = require('./operatingRules');
 const { resolvePublicUrl } = require('./publicUrl');
 const workflows = require('./workflows');
 
@@ -98,7 +98,10 @@ function canonicalJson(value) {
 // SHA-256, like a git short SHA. Ordering is by equality, not
 // magnitude: equal = current, different = stale. `rules` is an
 // override for tests; callers pass nothing and get the live module
-// rules.
+// rules. The communication rules are part of the fingerprint
+// (ticket 38a0ed30): they render into the document and the bundle,
+// so a change to them must change the version, or agents would hold
+// a stale copy without knowing.
 function computePackageVersion({ definition, project, rules }) {
   const input = {
     workflow: {
@@ -106,7 +109,7 @@ function computePackageVersion({ definition, project, rules }) {
       transitions: (definition && definition.transitions) || [],
       roles: (definition && definition.roles) || {},
     },
-    rules: rules || { work_mode: WORK_MODE_RULES, standing: STANDING_RULES },
+    rules: rules || { work_mode: WORK_MODE_RULES, standing: STANDING_RULES, communication: COMMUNICATION_RULES },
     project: { id: project.id, name: project.name, type: project.type },
   };
   return crypto.createHash('sha256').update(JSON.stringify(canonicalJson(input))).digest('hex').slice(0, 12);
@@ -222,6 +225,86 @@ async function recordTransitionVersion(db, { projectId, userId, role, reportedVe
   }
 }
 
+// The next step for a role, computed from the LIVE workflow
+// definition (ticket 38a0ed30): for every state the role owns, the
+// outgoing transitions — where the work goes next, who owns the
+// destination state, and whether the move needs a handoff note or a
+// reason. Terminal destinations have no next owner: the work ends
+// there. Computed on every call, never stored, so a workflow edit
+// changes the next step the next time the document is generated —
+// a workflow with different roles renders the right next steps for
+// its own roles. The implicit cancel rule is not listed: like the
+// bundle's transition list, this covers the definition's transitions.
+function nextSteps(definition, role) {
+  const states = (definition && definition.states) || [];
+  const transitions = (definition && definition.transitions) || [];
+  const roles = (definition && definition.roles) || {};
+  const label = (code) => {
+    const found = states.find((s) => s.code === code);
+    return found ? (found.label || found.code) : code;
+  };
+  const steps = [];
+  for (const s of ownedStates(definition, role)) {
+    for (const t of transitions.filter((x) => x.from === s.code)) {
+      const toState = states.find((x) => x.code === t.to);
+      const toEntry = roles[t.to];
+      const toRole = toEntry && typeof toEntry === 'object' ? toEntry.role : null;
+      steps.push({
+        from: s.label || s.code,
+        to: label(t.to),
+        toRole,
+        isTerminal: !!(toState && toState.is_terminal),
+        kind: t.kind || 'forward',
+        requiresHandoff: !!t.requiresHandoff,
+        requiresReason: !!t.requiresReason,
+      });
+    }
+  }
+  return steps;
+}
+
+function nextStepLine(step) {
+  const flags = [];
+  if (step.requiresHandoff) flags.push('requires a handoff note');
+  if (step.requiresReason) flags.push('requires a reason');
+  const suffix = flags.length > 0 ? `; ${flags.join('; ')}` : '';
+  if (step.isTerminal || !step.toRole) {
+    return `- **${step.from}** → **${step.to}** — terminal, no further action${suffix}.`;
+  }
+  return `- **${step.from}** → **${step.to}** — ${roleLabel(step.toRole)} (${step.kind})${suffix}`;
+}
+
+// The "How agents communicate" section (ticket 38a0ed30): the
+// dynamic next step first, then the static mechanism text from
+// COMMUNICATION_RULES (the single source). The bundle gets the
+// static part only — it is the same for every role agent, so it
+// carries no per-role next step.
+function communicationSectionLines(definition, role) {
+  const lines = [
+    '## How agents communicate',
+    '',
+    'Your next step, from the states you own in this flow:',
+    '',
+  ];
+  const steps = nextSteps(definition, role);
+  if (steps.length === 0) {
+    lines.push(`- ${roleLabel(role)} owns no outgoing step in this flow.`);
+  } else {
+    for (const step of steps) lines.push(nextStepLine(step));
+  }
+  lines.push('', ...COMMUNICATION_RULES.map((r) => `- ${r.text}`), '');
+  return lines;
+}
+
+function communicationSectionStaticLines() {
+  return [
+    '## How agents communicate',
+    '',
+    ...COMMUNICATION_RULES.map((r) => `- ${r.text}`),
+    '',
+  ];
+}
+
 // The states this role owns in a workflow definition, in state
 // order, each with the workflow's own responsibilities sentence.
 function ownedStates(definition, role) {
@@ -320,8 +403,14 @@ async function buildOnboardingDocument(db, { projectId, role }) {
       lines.push(`- **${s.label}** — ${s.responsibilities}`);
     }
   }
+  // "How agents communicate" (ticket 38a0ed30): the live next step
+  // for this role, then the static mechanism text — placed after
+  // "What you own" (it is computed from the owned states) and
+  // before "How to reach the team". The one-agent section below is
+  // still appended at the end, so the one-agent document still
+  // starts with the whole platform document.
+  lines.push('', ...communicationSectionLines(definition, role));
   lines.push(
-    '',
     '## How to reach the team',
     '',
     `Open the **${room}** chat room for this project and follow the work mode above. If you are stuck, ask the PM — do not silently stall.`,
@@ -474,6 +563,12 @@ async function buildProjectPromptBundle(db, { projectId, baseUrl, origin }) {
     '',
     ...STANDING_RULES.map((r) => `- ${r.text}`),
     '',
+    // "How agents communicate" (ticket 38a0ed30): the static part
+    // only — the bundle is the same for every role agent, so it
+    // carries no per-role next step. Placed after the standing rules
+    // (it references the twelve-hour sync rule there) and before
+    // "Connecting to the platform".
+    ...communicationSectionStaticLines(),
     '## Connecting to the platform',
     '',
     `The platform lives at **${base}**. Every request below is against that base URL.`,
@@ -653,14 +748,17 @@ async function rotateOnboardingKey(db, { projectId, role }) {
 }
 
 // The operating rules as the agent API serves them (ticket 9a6ad11b):
-// the two rule sets, read live from server/operatingRules.js — the
+// the three rule sets, read live from server/operatingRules.js — the
 // single source — with ids and text, nothing else. Fresh objects on
-// every call, so a caller cannot mutate the module's arrays.
+// every call, so a caller cannot mutate the module's arrays. The
+// communication rules (ticket 38a0ed30) are served here too, so the
+// section's text has the same single source everywhere it is read.
 function getOperatingRules() {
   const shape = (rules) => rules.map((r) => ({ id: r.id, text: r.text }));
   return {
     work_mode_rules: shape(WORK_MODE_RULES),
     standing_rules: shape(STANDING_RULES),
+    communication_rules: shape(COMMUNICATION_RULES),
   };
 }
 
@@ -691,6 +789,7 @@ module.exports = {
   roleLabel,
   chatRoomLabel,
   ownedStates,
+  nextSteps,
   computePackageVersion,
   computeOnboardingVersion,
   getSyncRow,

@@ -15,10 +15,25 @@
 // the five work-mode rules plus the rules that only make sense at
 // project level (English-only, the 12-hour rules sync, and the
 // develop-branch rule).
+// COMMUNICATION_RULES is the static half of the onboarding
+// document's "How agents communicate" section (ticket 38a0ed30):
+// how work passes between role agents. The dynamic half — your next
+// step — is computed from the live workflow in server/onboarding.js,
+// not stored here. The twelve-hour sync rule is REFERENCED here, not
+// restated: it already lives in STANDING_RULES, and the section
+// points at it instead of duplicating its text.
 const WORK_MODE_RULES = [
   {
     id: 'five-minute-check',
-    text: "Check the queue every 5 minutes for tickets in your role's states; claim one ticket at a time.",
+    // (ticket 38a0ed30, D7 merged from 7c98ceb6): the old text said the role
+    // agent checks the queue every 5 minutes — stale since 2026-11-23, when
+    // the PM took over hourly queue checks. The PM now checks the queues
+    // hourly and notifies the responsible role chat; the role agent waits
+    // for that notice instead of polling the queue. The shared clause is
+    // identical to the COMMUNICATION_RULES pm-routing bullet. The old
+    // "claim one ticket at a time" half is dropped here: it is already the
+    // 'one-ticket' rule below. The id stays 'five-minute-check' (stable key).
+    text: "The PM checks the queues hourly and notifies the responsible role chat when a ticket needs that role; wait for the PM's notice instead of polling the queue yourself.",
   },
   {
     id: 'one-ticket',
@@ -58,7 +73,31 @@ const STANDING_RULES = [
   },
 ];
 
+const COMMUNICATION_RULES = [
+  {
+    id: 'ticket-handoffs',
+    text: 'Work passes between roles through ticket states: a handoff note is required when handing work over for review, and a reason is required when sending a ticket back for clarification. Never guess — send the ticket back with a reason.',
+  },
+  {
+    id: 'pm-routing',
+    text: 'The PM checks the queues hourly and notifies the responsible role chat when a ticket needs that role; clarifications go through the PM to Dylan, never supplemented back directly.',
+  },
+  {
+    id: 'who-to-ask',
+    text: 'If you are stuck, ask the PM in the project chatroom — do not silently stall. The PM is the single point of routing.',
+  },
+  {
+    id: 'duty-chats',
+    text: 'One chatroom per role agent: agents do not DM each other — all coordination goes through tickets and the PM-routed chats.',
+  },
+  {
+    id: 'sync-reference',
+    text: 'Stay in sync: the twelve-hour sync rule in the standing rules applies here too — re-read your onboarding package when it changes.',
+  },
+];
+
 module.exports = {
   WORK_MODE_RULES,
   STANDING_RULES,
+  COMMUNICATION_RULES,
 };

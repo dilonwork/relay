@@ -350,7 +350,8 @@ async function main() {
     assert.ok(doc.document.markdown.includes('# Onboarding — Engineer · Acme Support'));
     assert.ok(doc.document.markdown.includes('**Flow:** Default'));
     assert.ok(doc.document.markdown.includes(`**Generated:** ${doc.document.generated_at}`));
-    assert.ok(doc.document.markdown.includes('Check the queue every 5 minutes'));
+    assert.ok(doc.document.markdown.includes('The PM checks the queues hourly and notifies the responsible role chat when a ticket needs that role'));
+    assert.ok(!doc.document.markdown.includes('every 5 minutes'), 'the document carries no stale five-minute wording');
     assert.ok(doc.document.markdown.includes('**Pending dev** — Pick up the ticket and start development.'));
     assert.ok(doc.document.markdown.includes('**In dev** — Implement the plan, then hand it over for review with a handoff note.'));
     assert.ok(doc.document.markdown.includes('Open the **Acme Support Engineer** chat room'));
@@ -478,7 +479,8 @@ async function main() {
       assert.ok(md.includes('**In dev** → **Pending review**'));
       assert.ok(md.includes('requires a handoff note'), 'bundle flags handoff-required transitions');
       assert.ok(md.includes('Terminal states: Delivered, Cancelled'), 'bundle names the terminal states');
-      assert.ok(md.includes('Check the queue every 5 minutes'), 'bundle carries the standing rules');
+      assert.ok(md.includes('The PM checks the queues hourly and notifies the responsible role chat when a ticket needs that role'), 'bundle carries the standing rules');
+      assert.ok(!md.includes('every 5 minutes'), 'the bundle carries no stale five-minute wording');
       assert.ok(md.includes('Relay is English-only'), 'bundle carries the English-only rule');
       assert.ok(md.includes('every 12 hours'), 'bundle carries the 12-hour rules sync');
       assert.ok(md.includes('develop branch'), 'bundle carries the develop-branch rule');
@@ -1319,7 +1321,8 @@ async function main() {
       assert.ok(oneAgentBundleMd.includes(header), `one-agent bundle keeps ${header}`);
     }
     assert.ok(oneAgentBundleMd.includes('**Pending dev** — Pick up the ticket and start development.'));
-    assert.ok(oneAgentBundleMd.includes('Check the queue every 5 minutes'), 'one-agent bundle keeps the standing rules');
+    assert.ok(oneAgentBundleMd.includes('The PM checks the queues hourly and notifies the responsible role chat when a ticket needs that role'), 'one-agent bundle keeps the standing rules');
+    assert.ok(!oneAgentBundleMd.includes('every 5 minutes'), 'the one-agent bundle carries no stale five-minute wording');
     // The ONLY substitutions are the key-source sentences.
     assert.ok(!oneAgentBundleMd.includes('Your API key was handed to you with this package'));
     assert.ok(!oneAgentBundleMd.includes('it was shown once when the project was created'));
@@ -1355,6 +1358,201 @@ async function main() {
     const served = await onboarding.buildOnboardingDocument(db, { projectId: project.id, role: 'ui_ux' });
     assert.equal(served.ok, true, JSON.stringify(served));
     assert.ok(served.document.markdown.includes('## One-agent mode (split chatrooms)'));
+  });
+
+  // "How agents communicate" (ticket 38a0ed30): the document gains
+  // a section whose first half is the role's next step, computed
+  // from the LIVE workflow, and whose second half is the static
+  // mechanism text from COMMUNICATION_RULES. The bundle gains the
+  // static half only. The twelve-hour sync rule is referenced by
+  // name, not restated.
+  const TWELVE_HOUR_TEXT = 'Re-read your onboarding package every 12 hours: the rules and the workflow can change, and the live document is always current.';
+  const sectionOf = (md) => {
+    const start = md.indexOf('## How agents communicate');
+    assert.ok(start !== -1, 'the communication section must exist');
+    const next = md.indexOf('\n## ', start + 1);
+    return next === -1 ? md.slice(start) : md.slice(start, next);
+  };
+
+  await ok('the document carries a How agents communicate section with the live next step (ticket 38a0ed30)', async () => {
+    const db = new FakeDb();
+    const project = db.seedProject('Acme Support', 'external');
+    const flow = db.seedGlobalWorkflow();
+    project.workflow_id = flow.id;
+    const doc = await onboarding.buildOnboardingDocument(db, { projectId: project.id, role: 'engineer' });
+    assert.equal(doc.ok, true, JSON.stringify(doc));
+    const md = doc.document.markdown;
+    // Order: after "What you own", before "How to reach the team".
+    const comm = md.indexOf('## How agents communicate');
+    assert.ok(comm > md.indexOf('## What you own in this flow'), 'the section follows What you own');
+    assert.ok(comm < md.indexOf('## How to reach the team'), 'the section precedes How to reach the team');
+    // The dynamic next step, computed from the live workflow: the
+    // engineer's three moves, with the handoff / reason flags.
+    assert.ok(md.includes('- **Pending dev** → **In dev** — Engineer (pickup)'), 'pickup step');
+    assert.ok(md.includes('- **In dev** → **Pending review** — Reviewer (forward); requires a handoff note'), 'forward step with handoff');
+    assert.ok(md.includes('- **In dev** → **Needs clarification** — PM (clarify); requires a reason'), 'clarify step with reason');
+    assert.ok(md.includes('Your next step, from the states you own in this flow:'), 'the next-step intro');
+    // The static half, in order: handoffs, PM routing, who to ask,
+    // duty chats, sync reference.
+    const section = sectionOf(md);
+    const handoffs = section.indexOf('Work passes between roles through ticket states');
+    const routing = section.indexOf('The PM checks the queues hourly');
+    const ask = section.indexOf('If you are stuck, ask the PM in the project chatroom');
+    const chats = section.indexOf('One chatroom per role agent');
+    const sync = section.indexOf('the twelve-hour sync rule in the standing rules');
+    assert.ok(handoffs !== -1 && routing !== -1 && ask !== -1 && chats !== -1 && sync !== -1, 'all five static bullets present');
+    assert.ok(handoffs < routing && routing < ask && ask < chats && chats < sync, 'static bullets in order');
+    assert.ok(section.indexOf('Your next step') < handoffs, 'the next step comes before the static bullets');
+    // The twelve-hour sync rule is referenced, not duplicated: the
+    // document carries no standing rules, so the full sentence must
+    // not appear anywhere in it.
+    assert.ok(md.includes('twelve-hour sync rule'), 'the rule is named');
+    assert.ok(!md.includes(TWELVE_HOUR_TEXT), 'the full rule text is not duplicated in the document');
+  });
+
+  await ok('the next step differs by role and follows a custom workflow (ticket 38a0ed30)', async () => {
+    const db = new FakeDb();
+    const project = db.seedProject('Acme Support', 'external');
+    const flow = db.seedGlobalWorkflow();
+    project.workflow_id = flow.id;
+    // The PM owns the two clarification states, not the requirement
+    // (the Leader takes requirement → decomposing): its next steps
+    // are the two clarifications back to the flow.
+    const pm = await onboarding.buildOnboardingDocument(db, { projectId: project.id, role: 'pm' });
+    assert.equal(pm.ok, true, JSON.stringify(pm));
+    assert.ok(pm.document.markdown.includes('- **Needs clarification** → **Decomposing** — Leader (clarify); requires a reason'));
+    assert.ok(pm.document.markdown.includes('- **Needs acceptance clarification** → **In test** — Tester (clarify); requires a reason'));
+    assert.ok(!pm.document.markdown.includes('**Pending review** →'), 'the PM doc has no reviewer step');
+    // The deployer ends at a terminal state: the step says so.
+    const deployer = await onboarding.buildOnboardingDocument(db, { projectId: project.id, role: 'deployer' });
+    assert.equal(deployer.ok, true, JSON.stringify(deployer));
+    assert.ok(deployer.document.markdown.includes('- **Deploying** → **Delivered** — terminal, no further action.'));
+    assert.ok(deployer.document.markdown.includes('- **Deploying** → **In test** — Tester (return); requires a reason'));
+    // A custom workflow with different roles renders its own next
+    // steps: a planner hands a draft to a worker, the worker
+    // finishes it (terminal).
+    const custom = db.seedWorkflow({
+      id: 'test-workflow-trio',
+      name: 'Trio',
+      roles: {
+        draft: { role: 'planner', responsibilities: 'Draft it.' },
+        review: { role: 'worker', responsibilities: 'Work it.' },
+        done: { role: null, responsibilities: 'Done.' },
+      },
+      states: [
+        { code: 'draft', label: 'Draft', is_start: true, is_terminal: false },
+        { code: 'review', label: 'Review', is_start: false, is_terminal: false },
+        { code: 'done', label: 'Done', is_start: false, is_terminal: true },
+      ],
+      transitions: [
+        { from: 'draft', to: 'review', role: 'planner', kind: 'forward', requiresHandoff: true, requiresReason: false },
+        { from: 'review', to: 'done', role: 'worker', kind: 'forward', requiresHandoff: false, requiresReason: false },
+      ],
+    });
+    project.workflow_id = custom.id;
+    const planner = await onboarding.buildOnboardingDocument(db, { projectId: project.id, role: 'planner' });
+    assert.equal(planner.ok, true, JSON.stringify(planner));
+    assert.ok(planner.document.markdown.includes('- **Draft** → **Review** — Worker (forward); requires a handoff note'));
+    assert.ok(!planner.document.markdown.includes('Reviewer'), 'no built-in role leaks into the custom doc');
+    const worker = await onboarding.buildOnboardingDocument(db, { projectId: project.id, role: 'worker' });
+    assert.equal(worker.ok, true, JSON.stringify(worker));
+    assert.ok(worker.document.markdown.includes('- **Review** → **Done** — terminal, no further action.'));
+  });
+
+  await ok('a workflow edit changes the next step on regenerate (ticket 38a0ed30)', async () => {
+    const db = new FakeDb();
+    const project = db.seedProject('Acme Support', 'external');
+    const created = await workflows.createWorkflow(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], name: 'Acme flow', projectId: project.id,
+      roles: workflows.BUILTIN_WORKFLOW_ROLES,
+      states: sm.BUILTIN_STATES,
+      transitions: sm.BUILTIN_DEFINITION.transitions,
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    const setActive = await workflows.setActiveWorkflow(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: project.id, workflowId: created.workflow.id,
+    });
+    assert.equal(setActive.ok, true, JSON.stringify(setActive));
+    const before = await onboarding.buildOnboardingDocument(db, { projectId: project.id, role: 'engineer' });
+    assert.equal(before.ok, true, JSON.stringify(before));
+    assert.ok(before.document.markdown.includes('- **In dev** → **Pending review** — Reviewer (forward); requires a handoff note'));
+    // Reassign In dev to the reviewer: the engineer's next step
+    // loses the handover, the reviewer's gains it.
+    const editedRoles = JSON.parse(JSON.stringify(workflows.BUILTIN_WORKFLOW_ROLES));
+    editedRoles.in_dev.role = 'reviewer';
+    const updated = await workflows.updateWorkflow(db, created.workflow.id, {
+      actorId: 'admin-1', actorRoles: ['admin'], roles: editedRoles,
+    });
+    assert.equal(updated.ok, true, JSON.stringify(updated));
+    const engineerAfter = await onboarding.buildOnboardingDocument(db, { projectId: project.id, role: 'engineer' });
+    assert.equal(engineerAfter.ok, true, JSON.stringify(engineerAfter));
+    // The pickup step is still there, but the destination owner
+    // changed: the ticket now lands in a reviewer-owned state.
+    assert.ok(engineerAfter.document.markdown.includes('- **Pending dev** → **In dev** — Reviewer (pickup)'));
+    assert.ok(!engineerAfter.document.markdown.includes('- **In dev** → **Pending review**'), 'the engineer no longer hands In dev over');
+    const reviewerAfter = await onboarding.buildOnboardingDocument(db, { projectId: project.id, role: 'reviewer' });
+    assert.equal(reviewerAfter.ok, true, JSON.stringify(reviewerAfter));
+    assert.ok(reviewerAfter.document.markdown.includes('- **In dev** → **Pending review** — Reviewer (forward); requires a handoff note'));
+  });
+
+  await ok('the bundle carries the static communication section, without a per-role next step (ticket 38a0ed30)', async () => {
+    const db = new FakeDb();
+    const project = db.seedProject('Acme Support', 'external');
+    const flow = db.seedGlobalWorkflow();
+    project.workflow_id = flow.id;
+    const bundle = await onboarding.buildProjectPromptBundle(db, { projectId: project.id, baseUrl: 'http://localhost:3000' });
+    assert.equal(bundle.ok, true, JSON.stringify(bundle));
+    const md = bundle.bundle.markdown;
+    const section = sectionOf(md);
+    assert.ok(section.includes('Work passes between roles through ticket states'), 'handoffs bullet');
+    assert.ok(section.includes('The PM checks the queues hourly'), 'PM routing bullet');
+    assert.ok(section.includes('If you are stuck, ask the PM in the project chatroom'), 'who-to-ask bullet');
+    assert.ok(section.includes('One chatroom per role agent'), 'duty-chat bullet');
+    assert.ok(section.includes('the twelve-hour sync rule in the standing rules'), 'sync reference bullet');
+    assert.ok(!md.includes('Your next step'), 'the bundle carries no per-role next step');
+    // The twelve-hour sync rule is referenced, not duplicated, in
+    // the section itself — the bundle also carries the full rule in
+    // its standing-rules list, so the check is scoped to the section.
+    assert.ok(!section.includes(TWELVE_HOUR_TEXT), 'the section does not restate the full rule');
+    // The section is identical in both modes: the bundle is the same
+    // for every role agent.
+    project.onboarding_mode = 'one-agent';
+    const oneAgent = await onboarding.buildProjectPromptBundle(db, { projectId: project.id, baseUrl: 'http://localhost:3000' });
+    assert.equal(sectionOf(oneAgent.bundle.markdown), section, 'the communication section is mode-identical');
+    project.onboarding_mode = 'platform';
+    const doc = await onboarding.buildOnboardingDocument(db, { projectId: project.id, role: 'engineer' });
+    project.onboarding_mode = 'one-agent';
+    const oneAgentDoc = await onboarding.buildOnboardingDocument(db, { projectId: project.id, role: 'engineer' });
+    assert.equal(sectionOf(oneAgentDoc.document.markdown), sectionOf(doc.document.markdown), 'the document section is mode-identical');
+  });
+
+  await ok('the version follows a communication-rules change (ticket 38a0ed30)', async () => {
+    const definition = {
+      states: sm.BUILTIN_STATES,
+      transitions: sm.BUILTIN_DEFINITION.transitions,
+      roles: workflows.BUILTIN_WORKFLOW_ROLES,
+    };
+    const project = { id: 'proj-1', name: 'Acme Support', type: 'external' };
+    const v1 = onboarding.computePackageVersion({ definition, project });
+    assert.match(v1, /^[0-9a-f]{12}$/, 'version is 12 hex chars');
+    // The default fingerprint includes the communication rules: an
+    // override without them hashes differently.
+    const { WORK_MODE_RULES, STANDING_RULES } = require('./operatingRules.js');
+    assert.notEqual(
+      onboarding.computePackageVersion({ definition, project, rules: { work_mode: WORK_MODE_RULES, standing: STANDING_RULES } }),
+      v1,
+      'rules without the communication set hash differently'
+    );
+    assert.notEqual(
+      onboarding.computePackageVersion({ definition, project, rules: { work_mode: WORK_MODE_RULES, standing: STANDING_RULES, communication: [] } }),
+      v1,
+      'an emptied communication set changes the version'
+    );
+    assert.equal(
+      onboarding.computePackageVersion({ definition, project, rules: { work_mode: WORK_MODE_RULES, standing: STANDING_RULES, communication: require('./operatingRules.js').COMMUNICATION_RULES } }),
+      v1,
+      'the same communication rules hash identically'
+    );
   });
 
   console.log(`\n${passed} onboarding package tests passed.`);

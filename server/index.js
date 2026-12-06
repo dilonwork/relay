@@ -208,7 +208,8 @@ app.post('/api/tickets/:id/transitions', async (req, res) => {
       // recorded when it matches the current fingerprint, never blocks.
       onboardingVersion: req.body ? req.body.onboarding_version : undefined,
       // An account assigned to one project may not transition tickets
-      // of any other project (403 out_of_scope, audited).
+      // of any other project (403 out_of_scope, no history row is
+      // written for the refusal).
       assignedProjectId: req.user.project_id,
     });
     // A pickup blocked by sequencing or files (ticket 09495bf3)
