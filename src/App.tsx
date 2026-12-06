@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, getToken, onUnauthorized, setToken } from './api';
+import { ApiError, api, getToken, onUnauthorized, setToken } from './api';
 import type { LegalTransition, Project, PublicUser, QueueEntry, RoleAgent, Ticket, TicketWithHistory, Transition, User, Workflow } from './api';
 import { ROLE_LABELS, composeTicketDescription, countProjectAttention, countTicketsByProject, isClarificationState, isTerminalFor, roleForState, stateLabelFor, statusLabel, targetsForUser, validateNewTicket } from './helpers';
 import NewTicketForm, { type CreatedTicketSummary } from './NewTicketForm';
@@ -790,7 +790,16 @@ export default function App() {
       await loadTickets();
     } catch (err) {
       // Rejections (wrong role, illegal transition, self-work, missing
-      // reason) come back as errors and are shown here verbatim.
+      // reason) come back as errors and are shown here verbatim. A
+      // pickup blocked by sequencing or files (ticket 09495bf3)
+      // carries the structured block: reload the detail so the
+      // TicketDetail claim-blocked notice re-renders — the same
+      // display the claim path shows — instead of only the message.
+      // The reload runs first so its own failure note cannot clobber
+      // the rejection message set below it.
+      if (err instanceof ApiError && err.blocking) {
+        await loadDetail(detail.id).catch(() => {});
+      }
       setError(err instanceof Error ? err.message : 'Transition failed.');
     } finally {
       setBusy(false);

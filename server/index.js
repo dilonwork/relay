@@ -211,7 +211,17 @@ app.post('/api/tickets/:id/transitions', async (req, res) => {
       // of any other project (403 out_of_scope, audited).
       assignedProjectId: req.user.project_id,
     });
-    if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
+    // A pickup blocked by sequencing or files (ticket 09495bf3)
+    // carries the structured block, the same spread the claim route
+    // has — so an API caller (and the UI) can see which tickets and
+    // files stand in the way without parsing the message.
+    if (!result.ok) {
+      return res.status(result.status).json({
+        error: result.error,
+        message: result.message,
+        ...(result.blocking ? { blocking: result.blocking } : {}),
+      });
+    }
     res.json({ ticket: result.ticket, transition: result.transition });
   } catch (err) {
     res.status(500).json({ error: err.message });
