@@ -25,7 +25,15 @@
 const WORK_MODE_RULES = [
   {
     id: 'five-minute-check',
-    text: "Check the queue every 5 minutes for tickets in your role's states; claim one ticket at a time.",
+    // (ticket 38a0ed30, D7 merged from 7c98ceb6): the old text said the role
+    // agent checks the queue every 5 minutes — stale since 2026-11-23, when
+    // the PM took over hourly queue checks. The PM now checks the queues
+    // hourly and notifies the responsible role chat; the role agent waits
+    // for that notice instead of polling the queue. The shared clause is
+    // identical to the COMMUNICATION_RULES pm-routing bullet. The old
+    // "claim one ticket at a time" half is dropped here: it is already the
+    // 'one-ticket' rule below. The id stays 'five-minute-check' (stable key).
+    text: "The PM checks the queues hourly and notifies the responsible role chat when a ticket needs that role; wait for the PM's notice instead of polling the queue yourself.",
   },
   {
     id: 'one-ticket',

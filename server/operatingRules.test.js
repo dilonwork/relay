@@ -331,7 +331,9 @@ async function main() {
       assert.equal(body.project.id, acme.id);
       assert.equal(body.agent.username, 'acme-support-engineer');
       assert.ok(body.document.markdown.includes('# Onboarding — Engineer · Acme Support'));
-      assert.ok(body.document.markdown.includes('Check the queue every 5 minutes'));
+      assert.ok(body.document.markdown.includes('The PM checks the queues hourly and notifies the responsible role chat when a ticket needs that role'));
+      assert.ok(!body.document.markdown.includes('every 5 minutes'), 'the document carries no stale five-minute wording');
+      assert.ok(!body.prompt_bundle.markdown.includes('every 5 minutes'), 'the bundle carries no stale five-minute wording');
       assert.ok(body.prompt_bundle.markdown.includes('# Project prompt — Acme Support'));
       // No key data of any kind: no key field, no full key, no
       // prefix, no 'rl_' substring anywhere in the response.

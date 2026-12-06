@@ -350,7 +350,8 @@ async function main() {
     assert.ok(doc.document.markdown.includes('# Onboarding — Engineer · Acme Support'));
     assert.ok(doc.document.markdown.includes('**Flow:** Default'));
     assert.ok(doc.document.markdown.includes(`**Generated:** ${doc.document.generated_at}`));
-    assert.ok(doc.document.markdown.includes('Check the queue every 5 minutes'));
+    assert.ok(doc.document.markdown.includes('The PM checks the queues hourly and notifies the responsible role chat when a ticket needs that role'));
+    assert.ok(!doc.document.markdown.includes('every 5 minutes'), 'the document carries no stale five-minute wording');
     assert.ok(doc.document.markdown.includes('**Pending dev** — Pick up the ticket and start development.'));
     assert.ok(doc.document.markdown.includes('**In dev** — Implement the plan, then hand it over for review with a handoff note.'));
     assert.ok(doc.document.markdown.includes('Open the **Acme Support Engineer** chat room'));
@@ -478,7 +479,8 @@ async function main() {
       assert.ok(md.includes('**In dev** → **Pending review**'));
       assert.ok(md.includes('requires a handoff note'), 'bundle flags handoff-required transitions');
       assert.ok(md.includes('Terminal states: Delivered, Cancelled'), 'bundle names the terminal states');
-      assert.ok(md.includes('Check the queue every 5 minutes'), 'bundle carries the standing rules');
+      assert.ok(md.includes('The PM checks the queues hourly and notifies the responsible role chat when a ticket needs that role'), 'bundle carries the standing rules');
+      assert.ok(!md.includes('every 5 minutes'), 'the bundle carries no stale five-minute wording');
       assert.ok(md.includes('Relay is English-only'), 'bundle carries the English-only rule');
       assert.ok(md.includes('every 12 hours'), 'bundle carries the 12-hour rules sync');
       assert.ok(md.includes('develop branch'), 'bundle carries the develop-branch rule');
@@ -1319,7 +1321,8 @@ async function main() {
       assert.ok(oneAgentBundleMd.includes(header), `one-agent bundle keeps ${header}`);
     }
     assert.ok(oneAgentBundleMd.includes('**Pending dev** — Pick up the ticket and start development.'));
-    assert.ok(oneAgentBundleMd.includes('Check the queue every 5 minutes'), 'one-agent bundle keeps the standing rules');
+    assert.ok(oneAgentBundleMd.includes('The PM checks the queues hourly and notifies the responsible role chat when a ticket needs that role'), 'one-agent bundle keeps the standing rules');
+    assert.ok(!oneAgentBundleMd.includes('every 5 minutes'), 'the one-agent bundle carries no stale five-minute wording');
     // The ONLY substitutions are the key-source sentences.
     assert.ok(!oneAgentBundleMd.includes('Your API key was handed to you with this package'));
     assert.ok(!oneAgentBundleMd.includes('it was shown once when the project was created'));

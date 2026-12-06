@@ -205,8 +205,8 @@ export function chatRoomFor(projectName: string | null | undefined, role: string
 // "Next step for you"). For a single-role engineer the ticket set is the
 // Pending dev tab plus unassigned In dev tickets; the value is the role
 // filter, the merge, and the
-// next-step column. The /api/queue endpoint must stay: the leader and
-// engineer on-call checks poll it every 5 minutes.
+// next-step column. The /api/queue endpoint must stay: the PM's hourly
+// check and the UI's Claimable tab use it.
 export const QUEUE_TABS: { key: string; label: string; status: string | null }[] = [
   { key: 'all', label: 'All', status: null },
   { key: 'claimable', label: 'Claimable', status: '__claimable__' },

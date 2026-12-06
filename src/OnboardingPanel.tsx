@@ -320,9 +320,9 @@ export default function OnboardingPanel({ users, projects }: OnboardingPanelProp
                   Open the <b>{pkg.chat_room}</b> chat room for {pkg.project.name} and introduce the agent.
                 </p>
                 <p className="muted">
-                  Follow the work mode in the document: 5-minute ticket checks, one ticket at a time,
-                  clarify instead of guessing. First check runs 5 minutes after onboarding; the agent
-                  reports only new tickets.
+                  Follow the work mode in the document: the PM checks the queues hourly and notifies
+                  the role chat when a ticket needs that role, one ticket at a time, clarify instead
+                  of guessing. The agent reports only new tickets.
                 </p>
               </div>
             </>
