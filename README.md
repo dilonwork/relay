@@ -212,18 +212,29 @@ account or password anywhere in the code.
   `DB_HOST`, `DB_ACCOUNT`, `DB_PASSWORD` and `DB_NAME` from `.env`
   (`.env` is git-ignored and never committed).
 - **Automatic restart after a backend crash:** the live service runs
-  `npm run dev` under systemd (`relay.service`, `Restart=always`,
-  `RestartSec=5`). If the backend crashes, nodemon exits instead of
-  waiting for a file change (`--exitcrash`) and concurrently kills the
-  Vite process and exits (`--kill-others-on-fail`), so the `npm` process
-  ends and systemd restarts the service within seconds; `/api/health`
-  returns 200 again. The crash output, nodemon's crash line and
-  systemd's exit/restart lines all land in the journal
+  `node server/index.js` directly under systemd (`relay.service`,
+  `Restart=always`, `RestartSec=5`; ticket b5149295, production build
+  2026-12-08). If the backend crashes, the node process exits and
+  systemd restarts the service within 5 seconds; `/api/health`
+  returns 200 again. (The `npm run dev` setup — nodemon `--exitcrash`
+  and concurrently `--kill-others-on-fail` — still exists for local
+  development only; the live service no longer runs it.) The crash
+  output and systemd's exit/restart lines all land in the journal
   (`journalctl -u relay.service`). See the design doc, ch. 41.
 - **Timezone:** the server defaults to `America/Phoenix` (`TZ` in `.env`).
-- **Public access:** the public Vite dev server sits behind an nginx path
-  allowlist — only public files are served, everything else is denied
-  (ticket d2282133; see the design doc, ch. 35).
+- **Public access:** nginx serves the production build's static files
+  from `dist/` and proxies `/api/` directly to the backend on `:8890`
+  (ticket b5149295; see the design doc, ch. 35). No Vite dev server
+  runs and `:3000` no longer listens. The `/@fs/` and `/@id/` blocks
+  and the dotfile block stay as defense in depth, returning 404.
+- **VM-level settings (dylannet-2, not in the repo):** `/home/opc` is
+  `711` and `/home/opc/relay` is `2711` (setgid + 711 — traverse only,
+  no listing); `.env` stays `600`; `dist/` is `2755` with the SELinux
+  context `httpd_sys_content_t` (persisted with `semanage fcontext`,
+  so a rebuild's new files inherit the context — verified by the
+  2026-12-08 rebuild and a file-creation check, ticket b5149295). The
+  firewall has `:3000` closed (permanent); `:80`, SSH, `3001`, `3002`,
+  `3003`, `5050` and `8080` are unchanged.
 
 ## Layout
 
@@ -324,8 +335,8 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-716 tests in total: state machine 22, tickets 90, tasks 12, projects 33, onboarding 46, agent-readable operating rules 13, public base URL 5, auth 31,
-admin 8, API keys 9, monitor 18, workflows 33, quick-create builder 12, documents 36, document tickets 16, document render 18, gantt helpers 27, admin nav 5, view hash 8, migrations 48, role lists 5, title bar 11, dashboard redesign 17, ticket detail redesign 20, projects redesign 22, tickets list redesign 18, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 4, admin users 3, theme tints 12, new ticket redesign 11, admin overview redesign 9, admin users redesign 11.
+719 tests in total: state machine 22, tickets 90, tasks 12, projects 33, onboarding 46, agent-readable operating rules 13, public base URL 5, auth 31,
+admin 8, API keys 9, monitor 18, workflows 33, quick-create builder 12, documents 36, document tickets 16, document render 18, gantt helpers 27, admin nav 5, view hash 8, migrations 48, role lists 5, title bar 11, dashboard redesign 17, ticket detail redesign 20, projects redesign 22, tickets list redesign 18, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 7, admin users 3, theme tints 12, new ticket redesign 11, admin overview redesign 9, admin users redesign 11.
 
 ## Accounts & authentication
 
