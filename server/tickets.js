@@ -689,6 +689,23 @@ async function transitionTicket(db, ticketId, { actorId, actorRoles, toStatus, r
     // answers 403 with the same error codes and blocking array shape
     // as the claim endpoint.
     if (check.rule.kind === 'pickup') {
+      // Already-assigned guard (ticket c6c5a61f): a pickup via the
+      // transitions endpoint must not overwrite another agent's
+      // claim — the claim endpoint refuses an owned ticket with 409
+      // already_assigned (ticket c1ff08e3), and a pickup that skipped
+      // that check could steal it in the window between claim and
+      // pickup (ticket b5149295). The guard runs with the claim-block
+      // guard, after validation passes and before the status UPDATE,
+      // inside the same transaction, under the same FOR UPDATE row
+      // lock, so the check and the pickup cannot race. It refuses
+      // only when the ticket is assigned to a DIFFERENT agent: an
+      // unassigned ticket may be picked up by any eligible actor,
+      // and the same actor may pick up their own claimed ticket
+      // (claim in place, then the transitions pickup). A refused
+      // pickup writes no history row (ticket a0767724).
+      if (ticket.assignee_id && ticket.assignee_id !== String(actorId).trim()) {
+        return { ok: false, status: 409, error: 'already_assigned', message: 'This ticket already has an owner.' };
+      }
       const block = findClaimBlock(ticket, await loadClaimBlockInputs(client, [ticket]));
       if (block) {
         return { ok: false, status: 403, error: block.error, message: block.message, blocking: block.blocking };

@@ -1552,6 +1552,124 @@ async function main() {
     assert.equal((await tickets.getTicket(db, waiting.id)).status, 'pending_dev');
   });
 
+  await ok('pickup (ticket c6c5a61f): a pickup on a ticket assigned to a different agent is refused 409 already_assigned, and nothing changes', async () => {
+    const db = new FakeDb();
+    const owned = db.seedTicket({ status: 'pending_dev' });
+    owned.assignee_id = 'dev-1';
+    const refused = await tickets.transitionTicket(db, owned.id, {
+      actorId: 'dev-2', actorRoles: ['engineer'], toStatus: 'in_dev', reason: '',
+    });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.status, 409);
+    assert.equal(refused.error, 'already_assigned');
+    assert.equal(refused.message, 'This ticket already has an owner.');
+    // The refusal carries no transition field and writes no history
+    // row (ticket a0767724): the reason travels in the response.
+    assert.equal(refused.transition, undefined);
+    const history = await tickets.listTransitions(db, owned.id);
+    assert.equal(history.length, 0);
+    const stored = await tickets.getTicket(db, owned.id);
+    assert.equal(stored.status, 'pending_dev');
+    assert.equal(stored.assignee_id, 'dev-1');
+  });
+
+  await ok('pickup (ticket c6c5a61f): a pickup on an unassigned ticket is still allowed', async () => {
+    const db = new FakeDb();
+    const free = db.seedTicket({ status: 'pending_dev' });
+    const picked = await tickets.transitionTicket(db, free.id, {
+      actorId: 'dev-2', actorRoles: ['engineer'], toStatus: 'in_dev', reason: '',
+    });
+    assert.equal(picked.ok, true, JSON.stringify(picked));
+    assert.equal(picked.ticket.status, 'in_dev');
+    assert.equal(picked.ticket.assignee_id, 'dev-2');
+  });
+
+  await ok('pickup (ticket c6c5a61f): the same actor may pick up their own claimed ticket', async () => {
+    const db = new FakeDb();
+    const ticket = db.seedTicket({ status: 'pending_dev' });
+    // Claim in place first, the normal flow (ticket c1ff08e3).
+    const claimed = await tickets.claimTicket(db, ticket.id, { actorId: 'dev-1', actorRoles: ['engineer'] });
+    assert.equal(claimed.ok, true, JSON.stringify(claimed));
+    assert.equal(claimed.ticket.assignee_id, 'dev-1');
+    const picked = await tickets.transitionTicket(db, ticket.id, {
+      actorId: 'dev-1', actorRoles: ['engineer'], toStatus: 'in_dev', reason: '',
+    });
+    assert.equal(picked.ok, true, JSON.stringify(picked));
+    assert.equal(picked.ticket.status, 'in_dev');
+    assert.equal(picked.ticket.assignee_id, 'dev-1');
+  });
+
+  await ok('pickup (ticket c6c5a61f): the check applies to the review, test and deploy pickups, and to custom workflows', async () => {
+    const db = new FakeDb();
+    // Review pickup on a ticket assigned to another reviewer.
+    const waitingReview = db.seedTicket({ status: 'pending_review' });
+    waitingReview.assignee_id = 'rev-1';
+    const refusedReview = await tickets.transitionTicket(db, waitingReview.id, {
+      actorId: 'rev-2', actorRoles: ['reviewer'], toStatus: 'in_review', reason: '',
+    });
+    assert.equal(refusedReview.ok, false);
+    assert.equal(refusedReview.status, 409);
+    assert.equal(refusedReview.error, 'already_assigned');
+    assert.equal((await tickets.getTicket(db, waitingReview.id)).status, 'pending_review');
+    assert.equal((await tickets.getTicket(db, waitingReview.id)).assignee_id, 'rev-1');
+    // Test pickup on a ticket assigned to another tester.
+    const waitingTest = db.seedTicket({ status: 'pending_test' });
+    waitingTest.assignee_id = 'tester-1';
+    const refusedTest = await tickets.transitionTicket(db, waitingTest.id, {
+      actorId: 'tester-2', actorRoles: ['tester'], toStatus: 'in_test', reason: '',
+    });
+    assert.equal(refusedTest.ok, false);
+    assert.equal(refusedTest.status, 409);
+    assert.equal(refusedTest.error, 'already_assigned');
+    // Deploy pickup on a ticket assigned to another deployer.
+    const waitingDeploy = db.seedTicket({ status: 'pending_deploy' });
+    waitingDeploy.assignee_id = 'deployer-1';
+    const refusedDeploy = await tickets.transitionTicket(db, waitingDeploy.id, {
+      actorId: 'deployer-2', actorRoles: ['deployer'], toStatus: 'deploying', reason: '',
+    });
+    assert.equal(refusedDeploy.ok, false);
+    assert.equal(refusedDeploy.status, 409);
+    assert.equal(refusedDeploy.error, 'already_assigned');
+    // Custom workflow: the Review flow pickup (checking -> delivered,
+    // kind pickup) on a ticket assigned to another worker.
+    const cwf = db.seedCustomWorkflow(REVIEW_FLOW, null);
+    const custom = db.seedTicket({ status: 'checking', workflow_id: cwf.id });
+    custom.assignee_id = 'worker-1';
+    const refusedCustom = await tickets.transitionTicket(db, custom.id, {
+      actorId: 'worker-2', actorRoles: ['worker'], toStatus: 'delivered', reason: '',
+    });
+    assert.equal(refusedCustom.ok, false);
+    assert.equal(refusedCustom.status, 409);
+    assert.equal(refusedCustom.error, 'already_assigned');
+    assert.equal((await tickets.getTicket(db, custom.id)).status, 'checking');
+    // ... and the same worker may pick up their own custom ticket.
+    const ownCustom = await tickets.transitionTicket(db, custom.id, {
+      actorId: 'worker-1', actorRoles: ['worker'], toStatus: 'delivered', reason: '',
+    });
+    assert.equal(ownCustom.ok, true, JSON.stringify(ownCustom));
+    assert.equal(ownCustom.ticket.status, 'delivered');
+    assert.equal(ownCustom.ticket.assignee_id, 'worker-1');
+  });
+
+  await ok('pickup (ticket c6c5a61f): a blocked pickup does not change the assignee even when the request carries a handoff', async () => {
+    const db = new FakeDb();
+    const owned = db.seedTicket({ status: 'pending_dev' });
+    owned.assignee_id = 'dev-1';
+    const refused = await tickets.transitionTicket(db, owned.id, {
+      actorId: 'dev-2', actorRoles: ['engineer'], toStatus: 'in_dev', reason: '', handoff: 'built it',
+    });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.status, 409);
+    assert.equal(refused.error, 'already_assigned');
+    assert.equal(refused.transition, undefined);
+    // The handoff is not stored: no history row is written at all.
+    const history = await tickets.listTransitions(db, owned.id);
+    assert.equal(history.length, 0);
+    const stored = await tickets.getTicket(db, owned.id);
+    assert.equal(stored.status, 'pending_dev');
+    assert.equal(stored.assignee_id, 'dev-1');
+  });
+
   await ok('transitions route (ticket 09495bf3): a pickup 403 forwards the blocking array, the same shape as the claim route', async () => {
     const src = fs.readFileSync(path.join(__dirname, 'index.js'), 'utf8');
     const transitionsRoute = src.indexOf("app.post('/api/tickets/:id/transitions'");

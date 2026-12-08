@@ -335,7 +335,7 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-719 tests in total: state machine 22, tickets 90, tasks 12, projects 33, onboarding 46, agent-readable operating rules 13, public base URL 5, auth 31,
+724 tests in total: state machine 22, tickets 95, tasks 12, projects 33, onboarding 46, agent-readable operating rules 13, public base URL 5, auth 31,
 admin 8, API keys 9, monitor 18, workflows 33, quick-create builder 12, documents 36, document tickets 16, document render 18, gantt helpers 27, admin nav 5, view hash 8, migrations 48, role lists 5, title bar 11, dashboard redesign 17, ticket detail redesign 20, projects redesign 22, tickets list redesign 18, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 7, admin users 3, theme tints 12, new ticket redesign 11, admin overview redesign 9, admin users redesign 11.
 
 ## Accounts & authentication
@@ -421,7 +421,18 @@ admin 8, API keys 9, monitor 18, workflows 33, quick-create builder 12, document
   deploys their own work — now fires for Default-workflow tickets
   because the developer is recorded. The Leader's return of a
   `pending_dev` ticket to `decomposing` is the exception: it goes back
-  to the Leader's queue unassigned. Clarification and
+  to the Leader's queue unassigned. A pickup through
+  `POST /api/tickets/:id/transitions` on a ticket assigned to someone
+  else is refused 409 `already_assigned`, the same as the claim
+  endpoint (ticket c6c5a61f): when a ticket is assigned, only its
+  assignee may pick it up; an unassigned ticket may be picked up by
+  any eligible actor, and the same actor may pick up their own claimed
+  ticket. Two callers sharing one account are indistinguishable to the
+  platform (the chat-side Engineer and the Engineer service share the
+  engineer account), so a same-account pickup is not blocked — the
+  guard there is process: never chain claim and transition in one
+  command without checking the claim result; a 409 means stop.
+  Clarification and
   terminal tickets are never claimable. One exception (ch. 40, ticket
   d9f355b4): a ticket whose dependencies are unmet or whose files
   overlap with an in-progress ticket still appears in the queue, but
