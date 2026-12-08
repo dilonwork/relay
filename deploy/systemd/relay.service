@@ -1,0 +1,23 @@
+# Relay systemd unit (ticket b5149295, production build 2026-12-08).
+# Live path: /etc/systemd/system/relay.service on dylannet-2.
+# The service runs only the backend: node server/index.js (no Vite,
+# no nodemon, no concurrently). Restart=always + RestartSec=5 (ticket
+# df187520): if the backend crashes, the node process exits and systemd
+# restarts it within 5 seconds.
+# Apply: sudo cp deploy/systemd/relay.service /etc/systemd/system/relay.service \
+#        && sudo systemctl daemon-reload && sudo systemctl restart relay
+[Unit]
+Description=Relay
+After=network.target docker.service
+Wants=docker.service
+
+[Service]
+Type=simple
+User=opc
+WorkingDirectory=/home/opc/relay
+ExecStart=/usr/bin/node server/index.js
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
