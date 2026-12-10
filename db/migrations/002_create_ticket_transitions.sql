@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS ticket_transitions (
   ticket_id UUID NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
   actor_id TEXT NOT NULL,
   actor_role TEXT NOT NULL
-    CHECK (actor_role IN ('pm', 'leader', 'engineer', 'reviewer', 'tester', 'deployer', 'ui_ux', 'planner', 'worker', 'reporter')),
+    CHECK (actor_role IN ('pm', 'leader', 'engineer', 'reviewer', 'tester', 'deployer', 'ui_ux', 'video_producer', 'planner', 'worker', 'reporter')),
   from_status TEXT,
   to_status TEXT NOT NULL,
   reason TEXT NOT NULL DEFAULT '',

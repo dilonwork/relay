@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS users (
   password_hash TEXT,
   display_name TEXT NOT NULL DEFAULT '',
   roles TEXT[] NOT NULL DEFAULT '{}'
-    CHECK (roles <@ ARRAY['pm', 'leader', 'engineer', 'reviewer', 'tester', 'deployer', 'ui_ux', 'planner', 'worker', 'reporter', 'guest', 'admin']::text[]),
+    CHECK (roles <@ ARRAY['pm', 'leader', 'engineer', 'reviewer', 'tester', 'deployer', 'ui_ux', 'video_producer', 'planner', 'worker', 'reporter', 'guest', 'admin']::text[]),
   kind TEXT NOT NULL DEFAULT 'human'
     CHECK (kind IN ('human', 'agent')),
   is_active BOOLEAN NOT NULL DEFAULT TRUE,

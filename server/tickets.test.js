@@ -2462,6 +2462,74 @@ async function main() {
     assert.equal(done.ticket.assignee_id, 'ux-1');
   });
 
+  await ok('video_producer role: a video state in a custom workflow is claimable and movable only by video_producer (ticket de601e61)', async () => {
+    const db = new FakeDb();
+    // Script -> video_production (video_producer) -> review. The
+    // video_production state's outgoing transition is a pickup, so a
+    // ticket sitting in video_production is claimable from the
+    // video_producer queue and no other.
+    const videoFlow = {
+      name: 'Video flow',
+      states: [
+        { code: 'script', label: 'Script', sort_order: 0, is_start: true, is_terminal: false },
+        { code: 'video_production', label: 'Video production', sort_order: 1, is_start: false, is_terminal: false },
+        { code: 'review', label: 'Review', sort_order: 2, is_start: false, is_terminal: false },
+      ],
+      transitions: [
+        { from: 'script', to: 'video_production', role: 'scriptwriter', requiresReason: false, requiresHandoff: false, kind: 'forward', selfCheck: false },
+        { from: 'video_production', to: 'review', role: 'video_producer', requiresReason: false, requiresHandoff: false, kind: 'pickup', selfCheck: false },
+      ],
+      roles: {
+        script: { role: 'scriptwriter', responsibilities: 'Write the script.' },
+        video_production: { role: 'video_producer', responsibilities: 'Find matching images online, assemble them into a video, and add subtitles.' },
+        review: { role: 'reviewer', responsibilities: 'Review the video.' },
+      },
+    };
+    const wf = db.seedCustomWorkflow(videoFlow, 'proj-1');
+    const created = await tickets.createTicket(db, {
+      actorId: 'pm-1', actorRoles: ['pm'], title: 'Assemble the intro video',
+      description: 'Images, assembly, subtitles.', projectId: 'proj-1', workflowId: wf.id,
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    assert.equal(created.ticket.status, 'script');
+    const id = created.ticket.id;
+    const sw = { actorId: 'sw-1', actorRoles: ['scriptwriter'] };
+    // The scriptwriter sends the script to video production.
+    const toVideo = await tickets.transitionTicket(db, id, { ...sw, toStatus: 'video_production' });
+    assert.equal(toVideo.ok, true, JSON.stringify(toVideo));
+    assert.equal(toVideo.ticket.status, 'video_production');
+    // The video ticket waits for the video producer: it is in the
+    // video_producer claimable queue and in no other role's queue.
+    const vpQueue = await tickets.listClaimable(db, ['video_producer']);
+    assert.equal(vpQueue.length, 1);
+    assert.equal(vpQueue[0].id, id);
+    assert.deepEqual(vpQueue[0].next_transition, {
+      to: 'review', role: 'video_producer', kind: 'pickup',
+      requires_reason: false, requires_handoff: false,
+    });
+    assert.deepEqual(await tickets.listClaimable(db, ['engineer']), []);
+    assert.deepEqual(await tickets.listClaimable(db, ['scriptwriter']), []);
+    // An engineer may not move the video ticket; the video producer
+    // may, and the pickup assigns them.
+    const refused = await tickets.transitionTicket(db, id, {
+      actorId: 'dev-1', actorRoles: ['engineer'], toStatus: 'review',
+    });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.error, 'wrong_role');
+    assert.equal((await tickets.getTicket(db, id)).status, 'video_production');
+    // A video_producer claims it in place, then takes the pickup to
+    // review; the pickup assigns them.
+    const claimed = await tickets.claimTicket(db, id, { actorId: 'vp-1', actorRoles: ['video_producer'] });
+    assert.equal(claimed.ok, true, JSON.stringify(claimed));
+    assert.equal(claimed.ticket.assignee_id, 'vp-1');
+    const done = await tickets.transitionTicket(db, id, {
+      actorId: 'vp-1', actorRoles: ['video_producer'], toStatus: 'review',
+    });
+    assert.equal(done.ok, true, JSON.stringify(done));
+    assert.equal(done.ticket.status, 'review');
+    assert.equal(done.ticket.assignee_id, 'vp-1');
+  });
+
   await ok('next step: the caller sees their pickup and forward steps on the built-in flow', async () => {
     const db = new FakeDb();
     const pm = { actorId: 'pm-1', actorRoles: ['pm'] };

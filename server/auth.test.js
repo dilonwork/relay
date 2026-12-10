@@ -382,6 +382,16 @@ async function main() {
     assert.equal(await auth.countUsers(db), 1);
   });
 
+  await ok('video_producer is a valid account role', async () => {
+    const db = new FakeDb();
+    const created = await auth.createUser(db, {
+      username: 'vp', password: 'correct horse battery staple', displayName: 'Vp', roles: ['video_producer'],
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    assert.deepEqual(created.user.roles, ['video_producer']);
+    assert.equal(await auth.countUsers(db), 1);
+  });
+
   await ok('guest is a valid account role', async () => {
     const db = new FakeDb();
     const created = await auth.createUser(db, {

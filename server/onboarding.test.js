@@ -306,6 +306,7 @@ async function main() {
   await ok('chatRoomLabel names the role room; unassigned agents say so', async () => {
     assert.equal(onboarding.chatRoomLabel('Acme Support', 'engineer'), 'Acme Support Engineer');
     assert.equal(onboarding.chatRoomLabel('Relay', 'ui_ux'), 'Relay UI&UX');
+    assert.equal(onboarding.chatRoomLabel('Relay', 'video_producer'), 'Relay Video Producer');
     assert.equal(onboarding.chatRoomLabel('RedTeam', 'planner'), 'RedTeam Planner');
     assert.equal(onboarding.chatRoomLabel('RedTeam', 'worker'), 'RedTeam Worker');
     assert.equal(onboarding.chatRoomLabel('RedTeam', 'reporter'), 'RedTeam Reporter');
@@ -660,6 +661,39 @@ async function main() {
     assert.equal(badRole.ok, false);
     assert.equal(badRole.status, 400);
     assert.equal(badRole.error, 'bad_request');
+  });
+
+  await ok('a video_producer agent on a project with a video state gets its onboarding package (ticket de601e61)', async () => {
+    const db = new FakeDb();
+    const project = db.seedProject('Acme Video', 'external');
+    // A narrow workflow: only pm, scriptwriter and video_producer
+    // own states — the video_producer owns video_production.
+    const flow = db.seedWorkflow({
+      id: 'test-workflow-video',
+      name: 'Video Production',
+      roles: {
+        topic_selection: { role: 'producer', responsibilities: 'Pick the topic.' },
+        script: { role: 'scriptwriter', responsibilities: 'Write the script.' },
+        video_production: { role: 'video_producer', responsibilities: 'Find matching images online, assemble them into a video, and add subtitles.' },
+      },
+      states: [
+        { code: 'topic_selection', label: 'Topic selection' },
+        { code: 'script', label: 'Script' },
+        { code: 'video_production', label: 'Video production' },
+      ],
+    });
+    project.workflow_id = flow.id;
+    const agent = await auth.createAgent(db, {
+      username: 'acme-video-video-producer', displayName: 'Acme Video Video Producer', role: 'video_producer', projectId: project.id,
+    });
+    assert.equal(agent.ok, true, JSON.stringify(agent));
+    const pkg = await onboarding.getOnboardingPackage(db, { projectId: project.id, role: 'video_producer' });
+    assert.equal(pkg.ok, true, JSON.stringify(pkg));
+    assert.equal(pkg.role, 'video_producer');
+    assert.equal(pkg.role_label, 'Video Producer');
+    const doc = await onboarding.buildOnboardingDocument(db, { projectId: project.id, role: 'video_producer' });
+    assert.equal(doc.ok, true, JSON.stringify(doc));
+    assert.ok(doc.document.markdown.includes('Video Producer'), 'the document names the role');
   });
 
   await ok('a project with no chosen workflow serves the built-in roles but not roles outside them', async () => {

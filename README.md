@@ -66,7 +66,7 @@ Recapturing them in both themes is deferred; see
   travels in the error response.
 - **Accounts & authentication (locked 2026-11-11):** every caller logs in
   as an account that holds one or more roles (`pm`, `leader`, `engineer`,
-  `reviewer`, `tester`, `deployer`, `ui_ux`, `planner`, `worker`, `reporter`, `guest`, `admin`). Passwords are hashed with
+  `reviewer`, `tester`, `deployer`, `ui_ux`, `video_producer`, `planner`, `worker`, `reporter`, `guest`, `admin`). Passwords are hashed with
   scrypt and a per-user salt; sessions are opaque bearer tokens valid for
   7 days. There is no pre-seeded account: the first admin is created
   through first-run setup, which closes permanently once any account
@@ -334,16 +334,16 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-724 tests in total: state machine 22, tickets 95, tasks 12, projects 33, onboarding 46, agent-readable operating rules 13, public base URL 5, auth 31,
-admin 8, API keys 9, monitor 18, workflows 33, quick-create builder 12, documents 36, document tickets 16, document render 18, gantt helpers 27, admin nav 5, view hash 8, migrations 48, role lists 5, title bar 11, dashboard redesign 17, ticket detail redesign 20, projects redesign 22, tickets list redesign 18, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 7, admin users 3, theme tints 12, new ticket redesign 11, admin overview redesign 9, admin users redesign 11.
+733 tests in total: state machine 22, tickets 96, tasks 12, projects 33, onboarding 47, agent-readable operating rules 13, public base URL 5, auth 32,
+admin 8, API keys 10, monitor 18, workflows 33, quick-create builder 12, documents 36, document tickets 16, document render 18, gantt helpers 27, admin nav 5, view hash 8, migrations 52, role lists 6, title bar 11, dashboard redesign 17, ticket detail redesign 20, projects redesign 22, tickets list redesign 18, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 7, admin users 3, theme tints 12, new ticket redesign 11, admin overview redesign 9, admin users redesign 11.
 
 ## Accounts & authentication
 
 - **Accounts:** one account, one username (case-insensitive, unique), a
   display name, and one or more roles. Roles are `pm`, `leader`,
-  `engineer`, `reviewer`, `tester`, `deployer`, `ui_ux`, `planner`, `worker`, `reporter`, plus `guest`
+  `engineer`, `reviewer`, `tester`, `deployer`, `ui_ux`, `video_producer`, `planner`, `worker`, `reporter`, plus `guest`
   (read-only, with the PM's visibility) and `admin` for account
-  management. An account may hold several roles at once — for example
+  management. The `video_producer` role finds matching images online, assembles them into a video, and adds subtitles; it owns the editing step (YouTube Video Production project, ticket de601e61). An account may hold several roles at once — for example
   `engineer` + `reviewer`, matching the design doc's rule that one person
   may wear several hats but never review, test or deploy their own work.
   Deactivated accounts cannot log in, and their sessions stop working

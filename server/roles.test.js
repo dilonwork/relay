@@ -33,6 +33,15 @@ function ok(name, fn) {
     assert.equal(helpers.ROLE_LABELS.ui_ux, 'UI&UX');
   });
 
+  await ok('video_producer is a workflow role everywhere, labelled Video Producer', () => {
+    for (const list of [auth.WORKFLOW_ROLES, sm.ROLES, workflows.WORKFLOW_ROLES, helpers.WORKFLOW_ROLES]) {
+      assert.ok(list.includes('video_producer'), JSON.stringify(list));
+    }
+    assert.ok(auth.ALL_ROLES.includes('video_producer'));
+    assert.ok(helpers.ALL_ROLES.includes('video_producer'));
+    assert.equal(helpers.ROLE_LABELS.video_producer, 'Video Producer');
+  });
+
   await ok('planner, worker and reporter are workflow roles everywhere, labelled', () => {
     for (const role of ['planner', 'worker', 'reporter']) {
       for (const list of [auth.WORKFLOW_ROLES, sm.ROLES, workflows.WORKFLOW_ROLES, helpers.WORKFLOW_ROLES]) {
@@ -75,8 +84,8 @@ function ok(name, fn) {
     assert.deepEqual([...auth.ALL_ROLES], [...auth.WORKFLOW_ROLES, 'guest', 'admin']);
   });
 
-  await ok('the built-in 14-state flow is unchanged: no ui_ux, planner, worker or reporter anywhere', () => {
-    for (const role of ['ui_ux', 'planner', 'worker', 'reporter']) {
+  await ok('the built-in 14-state flow is unchanged: no ui_ux, video_producer, planner, worker or reporter anywhere', () => {
+    for (const role of ['ui_ux', 'video_producer', 'planner', 'worker', 'reporter']) {
       for (const entry of Object.values(workflows.BUILTIN_WORKFLOW_ROLES)) {
         assert.notEqual(entry.role, role);
       }
