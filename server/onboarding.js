@@ -37,6 +37,7 @@ const ROLE_LABELS = {
   tester: 'Tester',
   deployer: 'Deployer',
   ui_ux: 'UI&UX',
+  video_producer: 'Video Producer',
   planner: 'Planner',
   worker: 'Worker',
   reporter: 'Reporter',

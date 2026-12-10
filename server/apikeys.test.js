@@ -196,6 +196,18 @@ async function main() {
     assert.equal(listed.keys[0].name, 'decomposer');
   });
 
+  await ok('a key can be issued for a video_producer account (ticket de601e61)', async () => {
+    const db = new FakeDb();
+    const user = await auth.createUser(db, {
+      username: 'vp-1', displayName: 'Video Producer One', roles: ['video_producer'], kind: 'agent',
+    });
+    assert.equal(user.ok, true, JSON.stringify(user));
+    const created = await auth.createApiKey(db, { userId: user.user.id, name: 'producer' });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    assert.equal(created.status, 201);
+    assert.ok(created.key.key.startsWith('rl_'), 'key has the rl_ prefix');
+  });
+
   // Ticket 46af7899: the issuing admin is recorded on each key, and
   // the list endpoint resolves the admin's name for the key page.
   await ok('createApiKey records the issuing admin; the list shows the issuer name, unknown when none', async () => {

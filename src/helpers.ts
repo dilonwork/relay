@@ -165,6 +165,7 @@ export const ROLE_LABELS: Record<string, string> = {
   tester: 'Tester',
   deployer: 'Deployer',
   ui_ux: 'UI&UX',
+  video_producer: 'Video Producer',
   planner: 'Planner',
   worker: 'Worker',
   reporter: 'Reporter',
@@ -172,13 +173,13 @@ export const ROLE_LABELS: Record<string, string> = {
   admin: 'Admin',
 };
 
-export const ALL_ROLES = ['pm', 'leader', 'engineer', 'reviewer', 'tester', 'deployer', 'ui_ux', 'planner', 'worker', 'reporter', 'guest', 'admin'];
+export const ALL_ROLES = ['pm', 'leader', 'engineer', 'reviewer', 'tester', 'deployer', 'ui_ux', 'video_producer', 'planner', 'worker', 'reporter', 'guest', 'admin'];
 
-// The ten workflow roles a workflow may assign to a ticket state
+// The eleven workflow roles a workflow may assign to a ticket state
 // (design doc ch. 14). 'admin' and 'guest' are account roles, never
 // workflow roles, so neither is listed here: admin manages accounts,
 // guest reads with PM's visibility but takes no transition.
-export const WORKFLOW_ROLES = ['pm', 'leader', 'engineer', 'reviewer', 'tester', 'deployer', 'ui_ux', 'planner', 'worker', 'reporter'];
+export const WORKFLOW_ROLES = ['pm', 'leader', 'engineer', 'reviewer', 'tester', 'deployer', 'ui_ux', 'video_producer', 'planner', 'worker', 'reporter'];
 
 // The chat room for a role agent: "<Project> <Role>", e.g. "Acme
 // Support Engineer" (ticket 0f26169c). A display label only — Relay
