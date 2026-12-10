@@ -63,6 +63,7 @@ Tickets carry project development work through a pipeline: the PM creates a requ
 41. Backend Restart after a Crash: Crash Propagation to systemd
 42. Leader Return from Pending Dev, and No History Row for Rejected Transitions
 43. Developer ID on the Stored Default Workflow: Pickup, Self-Check, Return, and Backfill
+44. YouTube Video Production Project: Dedicated Workflow
 - Appendix A State Code Reference
 - Appendix B Ticket Lifecycle Example
 
@@ -2028,3 +2029,195 @@ Observed on live (2026-12-06): five tickets had `developer_id` NULL even though 
 - Migration verified on a VM scratch database: a fresh database applied 001→032, the seed covered all nine cases (claim + pickup, reclaim only, reviewer claim ignored + pickup, reviewer claim only, two pickups with latest winning, already-set untouched, custom workflow, no pickup, rejected-only) — 033 set exactly the expected `developer_id` for each, left the rest NULL, and a second run changed nothing. The scratch database was deleted; the live database was untouched.
 - Live scope (read-only check, 2026-12-06): the five known tickets all still have `developer_id` NULL and each resolves to the engineer account (`02a03e0c`) under the backfill query; across live, 97 Default-workflow tickets have NULL `developer_id`, of which 91 have a development pickup in history (033 will set them) and 6 have none (stay NULL). The backfill runs automatically when the deployment restarts the server.
 - Not verified: live browser click-through of a returned ticket landing on its developer, and of the self-check refusing the developer in the UI (no browser here; the Tester verifies live).
+
+
+## 44. YouTube Video Production Project: Dedicated Workflow
+
+Dylan's decision (2026-12-10, ticket c6bf9e9a): a new Relay project, "YouTube Video Production", with a dedicated 7-state workflow. The videos are the project's tickets; all video material comes from images found online, assembled by the video_producer — there is no live filming step at all. An earlier ticket (255293a4) wrongly included a filming state and was cancelled; the "filming by Dylan" note is void.
+
+### The project
+
+- **Name:** "YouTube Video Production". **Type:** external, so the six roles are auto-provisioned as agents with API keys (ch. 18 pattern: `createAgentTx` + onboarding document + prompt bundle, one transaction). Internal would create zero agents — do not use internal.
+- **The six roles:** the project works with six YouTube roles, but only two of them (`video_producer`, `reviewer`) are platform roles. The other four are mapped to existing platform roles (Leader's decision, 2026-12-10, option (a)): topic planning, script writing, thumbnail design and publishing are existing capabilities — pm plans, engineer produces the written artifact, ui_ux does visual design, deployer delivers — so no platform ticket was opened to add them. `video_producer` needed a new role (ticket de601e61) because video production is a genuinely new capability no existing role does. The workflow JSON below uses platform roles only; `validateWorkflowDefinition` rejects any other role with `invalid_roles` (`server/workflows.js:203-204`, `:278-279`).
+
+| YouTube role | Platform role | Agent |
+| --- | --- | --- |
+| producer | pm | the platform pm agent plans the topic |
+| scriptwriter | engineer | the platform engineer agent writes the script |
+| video_producer | video_producer | new role (ticket de601e61) |
+| reviewer | reviewer | the platform reviewer agent reviews the video |
+| designer | ui_ux | the platform ui_ux agent designs the thumbnail |
+| publisher | deployer | the platform deployer agent uploads the video |
+
+The external project's auto-provisioning creates one agent per platform role (pm, engineer, video_producer, reviewer, ui_ux, deployer) — 6 agents, with the platform role names in their display names.
+
+### Creation (admin only)
+
+Dylan (admin) creates the project and the workflow via the Admin UI. The Engineer cannot create either: project creation is PM or Admin, workflow creation is Admin only (`createWorkflow`, `server/workflows.js:410`, 403 `wrong_role` otherwise). The workflow depends on de601e61 being delivered first — the `video_producer` role must exist before the workflow can reference it, and the video_producer agent cannot be created before the role exists. The six API keys are shown ONCE at creation and must be captured then; never paste a key into chat; keys go into the agents' key files (0600, helper scripts only), the same handling as the local-agent project keys.
+
+### The workflow
+
+Seven states, a linear chain, `published` terminal:
+
+`topic_selection -> script -> video_production -> review -> thumbnail_title -> upload -> published`
+
+Plus one return (D2): `review -> video_production`, kind `return`, reason required. The review reviews the VIDEO (the video_production output); if it fails, the video is reworked in video_production by the video_producer. This mirrors the Default workflow's `in_review -> in_dev` return. No other return is added: review does not return to script — the script was already passed; a bad script is caught by reworking the video. Cancel is implicit for every workflow (PM, any non-terminal state, reason required) and is not listed.
+
+There is no filming state. All material comes from images found online.
+
+**Avatar intro (content format, Dylan's decision 2026-12-10):** every video opens with an AI avatar intro — the avatar "Dylan" (built from Dylan's photo; HeyGen free version; Taiwanese Mandarin male voice Chihming; a 6-second test clip was generated 2026-12-10) speaks the opening, then the main content follows. The video_producer produces the avatar intro as part of assembling the video; it is part of the video_producer's output, not a separate role or step. The first video ("Muse 常用功能介紹" / Muse common features intro) follows this format. This is a content-format requirement for the video_production step only — it does not change the workflow structure (7 states, 6 roles) and does not change ticket de601e61.
+
+### The definition
+
+The canonical copy is `doc/youtube-video-production-workflow.json` — the JSON passed to `createWorkflow` (`server/workflows.js:410`), with `projectId` set to the new project's id at creation. The block below is the same definition, pretty-printed. `server/workflows.test.js` loads the file and runs `validateWorkflowDefinition` on it, so the definition stays valid.
+
+```json
+{
+  "name": "YouTube Video Production",
+  "roles": {
+    "published": {
+      "responsibilities": "The video is published on the channel; the ticket is done, no further work.",
+      "role": null
+    },
+    "review": {
+      "responsibilities": "Review the finished video: check the content, the images, the subtitles, and the avatar intro against the script and the topic. Return it to video_production for rework when it fails, with a reason.",
+      "role": "reviewer"
+    },
+    "script": {
+      "responsibilities": "Write the video script: the full narration and on-screen text, in the order the video presents them.",
+      "role": "engineer"
+    },
+    "thumbnail_title": {
+      "responsibilities": "Design the thumbnail and write the video title: the thumbnail image and the title that appear on the channel.",
+      "role": "ui_ux"
+    },
+    "topic_selection": {
+      "responsibilities": "Plan the video topic: pick the subject, the angle, and the target audience, and define what the video must cover.",
+      "role": "pm"
+    },
+    "upload": {
+      "responsibilities": "Upload the video to Dylan's YouTube channel (@Dylan-p8m) with its thumbnail, title, and description, and confirm it is published.",
+      "role": "deployer"
+    },
+    "video_production": {
+      "responsibilities": "Find matching images online, assemble them into the video, and add subtitles. Every video opens with an AI avatar intro: the avatar \"Dylan\" (built from Dylan's photo; HeyGen free version; Taiwanese Mandarin male voice Chihming) speaks the opening, then the main content follows. The avatar intro is produced as part of assembling the video, not as a separate step.",
+      "role": "video_producer"
+    }
+  },
+  "states": [
+    {
+      "code": "topic_selection",
+      "is_start": true,
+      "is_terminal": false,
+      "label": "Topic selection"
+    },
+    {
+      "code": "script",
+      "is_start": false,
+      "is_terminal": false,
+      "label": "Script"
+    },
+    {
+      "code": "video_production",
+      "is_start": false,
+      "is_terminal": false,
+      "label": "Video production"
+    },
+    {
+      "code": "review",
+      "is_start": false,
+      "is_terminal": false,
+      "label": "Review"
+    },
+    {
+      "code": "thumbnail_title",
+      "is_start": false,
+      "is_terminal": false,
+      "label": "Thumbnail & title"
+    },
+    {
+      "code": "upload",
+      "is_start": false,
+      "is_terminal": false,
+      "label": "Upload"
+    },
+    {
+      "code": "published",
+      "is_start": false,
+      "is_terminal": true,
+      "label": "Published"
+    }
+  ],
+  "transitions": [
+    {
+      "from": "topic_selection",
+      "kind": "forward",
+      "requiresHandoff": false,
+      "requiresReason": false,
+      "role": "pm",
+      "selfCheck": false,
+      "to": "script"
+    },
+    {
+      "from": "script",
+      "kind": "forward",
+      "requiresHandoff": false,
+      "requiresReason": false,
+      "role": "engineer",
+      "selfCheck": false,
+      "to": "video_production"
+    },
+    {
+      "from": "video_production",
+      "kind": "forward",
+      "requiresHandoff": false,
+      "requiresReason": false,
+      "role": "video_producer",
+      "selfCheck": false,
+      "to": "review"
+    },
+    {
+      "from": "review",
+      "kind": "forward",
+      "requiresHandoff": false,
+      "requiresReason": false,
+      "role": "reviewer",
+      "selfCheck": false,
+      "to": "thumbnail_title"
+    },
+    {
+      "from": "thumbnail_title",
+      "kind": "forward",
+      "requiresHandoff": false,
+      "requiresReason": false,
+      "role": "ui_ux",
+      "selfCheck": false,
+      "to": "upload"
+    },
+    {
+      "from": "upload",
+      "kind": "forward",
+      "requiresHandoff": false,
+      "requiresReason": false,
+      "role": "deployer",
+      "selfCheck": false,
+      "to": "published"
+    },
+    {
+      "from": "review",
+      "kind": "return",
+      "requiresHandoff": false,
+      "requiresReason": true,
+      "role": "reviewer",
+      "selfCheck": false,
+      "to": "video_production"
+    }
+  ]
+}
+```
+
+### Tests
+
+- `server/workflows.test.js` (+1 test, now 34): loads `doc/youtube-video-production-workflow.json`, runs `validateWorkflowDefinition` on it (must return ok), and asserts the structure: 7 states in chain order, `topic_selection` the only start, `published` the only terminal (role null), 7 transitions (the 6-step linear chain, all `forward`, plus the `review -> video_production` return with `requiresReason` true and role `reviewer`), platform roles only (no `producer` / `scriptwriter` / `designer` / `publisher` as role values), no filming state, and the avatar intro in `video_production`'s responsibilities.
+- Full suite 734 tests pass (733 baseline + 1 new); `vite build` passes.
+- Not verified: the Admin UI creation of the project and workflow, and the six agents' onboarding (admin-only; Dylan creates them).

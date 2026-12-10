@@ -4,6 +4,8 @@
 // the { query, withTransaction } interface, understanding exactly the
 // SQL the workflow service issues.
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const workflows = require('./workflows.js');
 const sm = require('./stateMachine.js');
 const examples = require('./workflowExamples.js');
@@ -709,6 +711,46 @@ async function main() {
       },
     });
     assert.equal(check.ok, true, check.message || '');
+  });
+
+  await ok('validateWorkflowDefinition: the YouTube Video Production workflow JSON validates (ticket c6bf9e9a)', async () => {
+    const def = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'doc', 'youtube-video-production-workflow.json'), 'utf8'));
+    const check = workflows.validateWorkflowDefinition({
+      states: def.states, transitions: def.transitions, roles: def.roles,
+    });
+    assert.equal(check.ok, true, check.message || '');
+    // 7 states, linear chain, published is the only terminal state.
+    assert.deepEqual(def.states.map((s) => s.code), [
+      'topic_selection', 'script', 'video_production', 'review',
+      'thumbnail_title', 'upload', 'published',
+    ]);
+    assert.equal(def.states.filter((s) => s.is_start).length, 1);
+    assert.equal(def.states.find((s) => s.is_start).code, 'topic_selection');
+    assert.deepEqual(def.states.filter((s) => s.is_terminal).map((s) => s.code), ['published']);
+    assert.equal(def.roles.published.role, null);
+    // The linear chain plus the single review -> video_production return.
+    assert.equal(def.transitions.length, 7);
+    const chain = ['topic_selection', 'script', 'video_production', 'review', 'thumbnail_title', 'upload', 'published'];
+    for (let i = 0; i < chain.length - 1; i++) {
+      const t = def.transitions.find((x) => x.from === chain[i] && x.to === chain[i + 1]);
+      assert.ok(t, `${chain[i]} -> ${chain[i + 1]} missing`);
+      assert.equal(t.kind, 'forward');
+    }
+    const ret = def.transitions.find((t) => t.from === 'review' && t.to === 'video_production');
+    assert.ok(ret, 'review -> video_production return missing');
+    assert.equal(ret.kind, 'return');
+    assert.equal(ret.requiresReason, true);
+    assert.equal(ret.role, 'reviewer');
+    // Platform roles only: the YouTube role names are a docs mapping,
+    // never role values (validateWorkflowDefinition would reject them).
+    const youtubeNames = ['producer', 'scriptwriter', 'designer', 'publisher'];
+    for (const t of def.transitions) assert.ok(!youtubeNames.includes(t.role), `transition role ${t.role}`);
+    for (const entry of Object.values(def.roles)) assert.ok(!entry.role || !youtubeNames.includes(entry.role));
+    assert.deepEqual([...new Set(def.transitions.map((t) => t.role))].sort(), ['deployer', 'engineer', 'pm', 'reviewer', 'ui_ux', 'video_producer']);
+    // No filming state, and the avatar intro is part of video_production.
+    assert.ok(!def.states.some((s) => s.code.includes('film')));
+    assert.match(def.roles.video_production.responsibilities, /avatar intro/i);
+    assert.match(def.roles.video_production.responsibilities, /Dylan/);
   });
 
   await ok('validateWorkflowDefinition: structural failures are rejected with invalid_workflow', async () => {

@@ -334,8 +334,8 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-733 tests in total: state machine 22, tickets 96, tasks 12, projects 33, onboarding 47, agent-readable operating rules 13, public base URL 5, auth 32,
-admin 8, API keys 10, monitor 18, workflows 33, quick-create builder 12, documents 36, document tickets 16, document render 18, gantt helpers 27, admin nav 5, view hash 8, migrations 52, role lists 6, title bar 11, dashboard redesign 17, ticket detail redesign 20, projects redesign 22, tickets list redesign 18, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 7, admin users 3, theme tints 12, new ticket redesign 11, admin overview redesign 9, admin users redesign 11.
+734 tests in total: state machine 22, tickets 96, tasks 12, projects 33, onboarding 47, agent-readable operating rules 13, public base URL 5, auth 32,
+admin 8, API keys 10, monitor 18, workflows 34, quick-create builder 12, documents 36, document tickets 16, document render 18, gantt helpers 27, admin nav 5, view hash 8, migrations 52, role lists 6, title bar 11, dashboard redesign 17, ticket detail redesign 20, projects redesign 22, tickets list redesign 18, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 7, admin users 3, theme tints 12, new ticket redesign 11, admin overview redesign 9, admin users redesign 11.
 
 ## Accounts & authentication
 
@@ -678,6 +678,7 @@ each sub-page owns its own form state and handlers.
   flip provisions a fresh agent with a new one-time key for that role
   (the old agent stays deactivated; the flip never reactivates it).
   See the design doc, ch. 18.
+- **YouTube Video Production project:** a new external project (ticket c6bf9e9a) with a dedicated 7-state workflow (see the Workflows section). Six role agents are auto-provisioned — pm, engineer, video_producer, reviewer, ui_ux, deployer — where the YouTube producer / scriptwriter / designer / publisher map to pm / engineer / ui_ux / deployer. Dylan (admin) creates the project via the Admin UI; the six API keys are shown once at creation. See the design doc, ch. 44.
 - **Single-project view:** the ticket list has a project filter (all
   projects / uncategorized / one project). Picking a project shows only
   its tickets, with a one-line chip in the toolbar — the project name
@@ -774,6 +775,7 @@ each sub-page owns its own form state and handlers.
   An assigned
   account sees only its own project's workflows plus the global
   workflows; cross-project reads answer 403 `out_of_scope`.
+- **YouTube Video Production workflow:** a dedicated workflow for the YouTube Video Production project (ticket c6bf9e9a): 7 states in a linear chain — topic_selection -> script -> video_production -> review -> thumbnail_title -> upload -> published (published terminal) — plus one return, review -> video_production (reason required: the reviewer returns the video for rework). The roles map uses platform roles only (topic_selection pm, script engineer, video_production video_producer, review reviewer, thumbnail_title ui_ux, upload deployer); the YouTube role names producer / scriptwriter / designer / publisher are a docs mapping, not role values. There is no filming state — all material comes from images found online — and every video opens with an AI avatar intro produced by the video_producer as part of assembling the video. The definition is `doc/youtube-video-production-workflow.json` (validated by `server/workflows.test.js`); see the design doc, ch. 44.
 
 ## Documents
 
