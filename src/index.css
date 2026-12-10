@@ -612,7 +612,7 @@ h3.section { margin: 14px 0 6px; font-size: 13px; color: var(--text); }
 /* Short id under the title: the id people quote in chat, visible
    without opening the ticket. */
 .ticket-id { font-size: 12px; }
-/* Stalled marker (ticket 7da410a5): the same 36h rule as the Gantt
+/* Stalled marker (ticket 7da410a5): the same 6h rule as the Gantt
    marker, an amber dot on the Updated cell with a tooltip.
    Ticket 403b68e2: the deeper amber this waited for is
    var(--tint-amber-text) — light #92400e (7.09:1 on white,

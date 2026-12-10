@@ -325,7 +325,7 @@ ticket inherits the document's project — and document rendering
 is covered (type detection from title extension and content, Markdown
 rendering with raw HTML escaped, the sandbox flag). Gantt helpers are
 covered as pure functions: search filtering, status-chip counts,
-grouping, the zoom window, and the 36-hour stalled rule. The users
+grouping, the zoom window, and the 6-hour stalled rule. The users
 split is tested too: the migration backfill, agent password-login
 rejection, human key creation and authentication rejection, external
 project creation (one agent per flow role, with keys and onboarding
@@ -334,8 +334,8 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-734 tests in total: state machine 22, tickets 96, tasks 12, projects 33, onboarding 47, agent-readable operating rules 13, public base URL 5, auth 32,
-admin 8, API keys 10, monitor 18, workflows 34, quick-create builder 12, documents 36, document tickets 16, document render 18, gantt helpers 27, admin nav 5, view hash 8, migrations 52, role lists 6, title bar 11, dashboard redesign 17, ticket detail redesign 20, projects redesign 22, tickets list redesign 18, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 7, admin users 3, theme tints 12, new ticket redesign 11, admin overview redesign 9, admin users redesign 11.
+742 tests in total: state machine 22, tickets 96, tasks 12, projects 33, onboarding 47, agent-readable operating rules 13, public base URL 5, auth 32,
+admin 8, API keys 10, monitor 18, workflows 34, quick-create builder 12, documents 36, document tickets 16, document render 18, gantt helpers 35, admin nav 5, view hash 8, migrations 52, role lists 6, title bar 11, dashboard redesign 17, ticket detail redesign 20, projects redesign 22, tickets list redesign 18, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 7, admin users 3, theme tints 12, new ticket redesign 11, admin overview redesign 9, admin users redesign 11.
 
 ## Accounts & authentication
 
@@ -652,7 +652,7 @@ each sub-page owns its own form state and handlers.
 
 ## Projects
 
-- **Project list:** projects are cards, not a table — name + Internal/External badge, one-line description + workflow, and labelled ticket/agent counts with an amber waiting/stalled signal when either is above zero. A search box filters by name with an "N of M projects" count. Clicking a card filters the ticket list to that project. The create form is hidden behind a "+ New project" button in the title bar and opens as a panel on the same page; Cancel closes it without creating anything. The waiting/stalled signals are computed client-side from the unfiltered ticket load (the same source as the Dashboard counts): waiting is the pending bucket, stalled is the 36-hour working-state rule. See the design doc, ch. 24.
+- **Project list:** projects are cards, not a table — name + Internal/External badge, one-line description + workflow, and labelled ticket/agent counts with an amber waiting/stalled signal when either is above zero. A search box filters by name with an "N of M projects" count. Clicking a card filters the ticket list to that project. The create form is hidden behind a "+ New project" button in the title bar and opens as a panel on the same page; Cancel closes it without creating anything. The waiting/stalled signals are computed client-side from the unfiltered ticket load (the same source as the Dashboard counts): waiting is the pending bucket, stalled is the 6-hour working-state rule. See the design doc, ch. 24.
 - **Project types:** a project is `internal` (ours, the default) or
   `external` (a client project). Creating an external project
   auto-creates one role agent per role in the configured flow —
@@ -934,7 +934,7 @@ each sub-page owns its own form state and handlers.
   what people quote in chat); assignees show as display names from the
   public user directory (short id until the directory arrives, or when
   the id is unresolvable). The Updated cell carries a stalled amber dot
-  with a tooltip when a ticket has not changed for 36h+ in a working
+  with a tooltip when a ticket has not changed for 6h+ in a working
   state (the same rule as the Gantt marker). On mobile the rows are
   collapsed — 2-line Comfortable rows and 1-line Compact rows; tap
   expands a row in place to the full card, and tapping the expanded card
@@ -955,25 +955,31 @@ each sub-page owns its own form state and handlers.
   in the bar). Hovering a bar shows the journey with the date each
   status was entered. Clicking a bar opens the ticket detail.
 - **Toolbar and summary:** two rows — search + status chips on the
-  first, view controls (Group by, zoom, Today line, Stalled only,
-  Density) plus the "Showing N of M" count inline on the second. A
-  summary line above the chart shows the stalled count and the oldest
-  stalled ticket with its status and age in that status. The project
-  header is a one-line chip in the toolbar (`Relay · 9 tickets ✕`, ✕
-  to show all projects). The axis shows day-boundary ticks ("Nov 8"
-  style), re-computed when zoom changes and thinned to at most eight
-  on a wide window.
+  first, view controls (Group by, window selector, zoom, Jump to
+  today, Today line, Stalled only, Density) plus the "Showing N of M"
+  count inline on the second. A summary line above the chart shows
+  the stalled count and the oldest stalled ticket with its status and
+  age in that status. The project header is a one-line chip in the
+  toolbar (`Relay · 9 tickets ✕`, ✕ to show all projects). The axis
+  adapts to the window span: hour ticks every 6h ("06:00", the
+  midnight tick also carries the date, "Dec 9 · 00:00") in a window
+  of 2 days or less, day ticks ("Nov 8" style) up to 2 weeks, week
+  ticks beyond that — re-computed when the window or zoom changes
+  and thinned to at most eight. The window selector offers Last 48h
+  (the default), Last 2 weeks and All history.
 - **Find quickly:** search-as-you-type over title and ticket id (full
   UUID or 8-character prefix), status chips (All plus each status,
   with counts), group by Project or Status, collapsible groups
-  (counts stay visible), timeline zoom 1×–8× (axis ticks follow the
-  visible window).
+  (counts stay visible), timeline zoom 1×–8× anchored to now so the
+  window always ends at the current time (axis ticks follow the
+  visible window). Jump to today shows the last 24h at hour scale.
 - **See weight:** a dashed Today line (toggleable), stalled tickets
-  get an amber bar border and a Stalled badge (working state, 36 hours
+  get an amber bar border and a Stalled badge (working state, 6 hours
   or more without a transition; "Stalled only" shows just those),
-  density Comfortable or Compact (tighter rows). Defaults are unchanged:
-  no filter, project grouping, 1× zoom render exactly what the view
-  showed before.
+  density Comfortable or Compact (tighter rows). Defaults: no filter,
+  project grouping, 1× zoom, Last 48h window — the default window
+  changed from the full history (ticket 8f481f82): a median 2h ticket
+  is ~4% of the track at 1× instead of a 1.5% sliver.
 - No new endpoint or schema change: the view reuses `GET /api/tickets`
   and `GET /api/tickets/:id` (which returns the transition history).
   Inter-ticket dependencies are out of scope — they would need a new

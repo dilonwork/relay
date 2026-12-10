@@ -4,9 +4,9 @@ import {
   ALL_STATUSES,
   barPositionInWindow,
   countGanttByStatus,
-  dayTicks,
   filterGanttTickets,
   formatDayLabel,
+  formatHourLabel,
   formatStalledAge,
   formatTime,
   ganttRange,
@@ -18,7 +18,9 @@ import {
   segmentsFromTransitions,
   stateLabelFor,
   statusColor,
+  timeTicks,
   zoomWindow,
+  type GanttWindowMode,
 } from './helpers';
 
 interface TicketGanttProps {
@@ -45,10 +47,12 @@ interface TicketGanttProps {
 // chips, group-by, collapsible groups, zoom, Today line, stalled
 // highlighting, density. The redesign (ticket 2b62f706) builds on
 // them: a two-row toolbar, a summary line, segmented journey bars and
-// a real date axis. The controls are local state — they shape this
-// view only and do not go into the URL hash. Defaults (no filter,
-// project grouping, 1×) render exactly what the view showed before:
-// same rows, same range, same bars.
+// a real date axis. The adaptive time scale (ticket 8f481f82) adds a
+// window selector and now-anchored zoom: the default window is the
+// last 48h at hour scale, not the full history. The controls are
+// local state — they shape this view only and do not go into the URL
+// hash. Defaults (no filter, project grouping, 1×, Last 48h) render
+// the same rows as before, in the new default window.
 export default function TicketGantt(props: TicketGanttProps) {
   const {
     projectFilter,
@@ -67,6 +71,9 @@ export default function TicketGantt(props: TicketGanttProps) {
   const [groupBy, setGroupBy] = useState<'project' | 'status'>('project');
   const [collapsed, setCollapsed] = useState<string[]>([]);
   const [zoom, setZoom] = useState(1);
+  // Window selector (ticket 8f481f82): which span the Gantt shows.
+  // Default Last 48h — the full history hid sub-day agent work.
+  const [windowMode, setWindowMode] = useState<GanttWindowMode>('48h');
   const [showToday, setShowToday] = useState(true);
   const [stalledOnly, setStalledOnly] = useState(false);
   const [density, setDensity] = useState<'comfortable' | 'compact'>('comfortable');
@@ -80,7 +87,7 @@ export default function TicketGantt(props: TicketGanttProps) {
       !stalledOnly ||
       isStalledTicket(t, t.workflow_id ? workflowById.get(t.workflow_id) : undefined)
   );
-  const range = ganttRange(visible, workflowById);
+  const range = ganttRange(visible, workflowById, windowMode);
   const window = zoomWindow(range, zoom);
   const groups =
     groupBy === 'project'
@@ -180,6 +187,14 @@ export default function TicketGantt(props: TicketGanttProps) {
                     <option value="status">Status</option>
                   </select>
                 </label>
+                <label>
+                  Window{' '}
+                  <select value={windowMode} onChange={(e) => setWindowMode(e.target.value as GanttWindowMode)}>
+                    <option value="48h">Last 48h</option>
+                    <option value="14d">Last 2 weeks</option>
+                    <option value="all">All history</option>
+                  </select>
+                </label>
                 <span className="gantt-zoom" role="group" aria-label="Timeline zoom">
                   {[1, 2, 4, 8].map((z) => (
                     <button
@@ -193,6 +208,20 @@ export default function TicketGantt(props: TicketGanttProps) {
                     </button>
                   ))}
                 </span>
+                {/* Jump to today: the last 24h at hour scale — the 48h
+                    window at 2×, ending at now like every zoom level.
+                    The zoom chips above show the 2× this lands on. */}
+                <button
+                  type="button"
+                  className="chip"
+                  onClick={() => {
+                    setWindowMode('48h');
+                    setZoom(2);
+                  }}
+                  title="Show the last 24 hours at hour scale"
+                >
+                  Jump to today
+                </button>
                 <label>
                   <input
                     type="checkbox"
@@ -295,7 +324,11 @@ function GanttChart(props: {
     density,
   } = props;
   const span = window.max - window.min;
-  const ticks = dayTicks(window);
+  // Adaptive ticks (ticket 8f481f82): the unit follows the window
+  // span — hour ticks every 6h in a ≤2-day window ("06:00", the
+  // midnight tick also carries the date), day ticks up to 2 weeks,
+  // week ticks beyond that; at most eight in each case.
+  const { kind: tickKind, ticks } = timeTicks(window);
   const now = Date.now();
   const todayInWindow = now >= window.min && now <= window.max;
   const todayPct = todayInWindow ? (now - window.min) / span : 0;
@@ -313,7 +346,7 @@ function GanttChart(props: {
                 i === 0 ? 'none' : i === ticks.length - 1 ? 'translateX(-100%)' : 'translateX(-50%)',
             }}
           >
-            {formatDayLabel(t)}
+            {tickKind === 'hour' ? formatHourLabel(t) : formatDayLabel(t)}
           </span>
         ))}
       </div>
