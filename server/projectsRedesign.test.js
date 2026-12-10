@@ -70,7 +70,7 @@ async function main() {
     const rows = [
       ticket({ status: 'pending_dev', project_id: 'p1' }),
       ticket({ status: 'needs_clarification', project_id: 'p1' }),
-      ticket({ status: 'in_dev', project_id: 'p1', updated_at: hoursAgo(10) }),
+      ticket({ status: 'in_dev', project_id: 'p1', updated_at: hoursAgo(5) }),
       ticket({ status: 'pending_dev', project_id: 'p2' }),
     ];
     const out = countProjectAttention(rows, undefined, NOW);
@@ -79,10 +79,10 @@ async function main() {
     assert.equal(out.p2.waiting, 1);
   });
 
-  await ok('stalled counts 36h+ tickets in working states, not waiting ones', () => {
+  await ok('stalled counts 6h+ tickets in working states, not waiting ones', () => {
     const rows = [
       ticket({ status: 'in_dev', updated_at: hoursAgo(40), project_id: 'p1' }),
-      ticket({ status: 'in_dev', updated_at: hoursAgo(10), project_id: 'p1' }),
+      ticket({ status: 'in_dev', updated_at: hoursAgo(5), project_id: 'p1' }),
       ticket({ status: 'in_review', updated_at: hoursAgo(50), project_id: 'p1' }),
       // Waiting (pickup) states never stall, however old.
       ticket({ status: 'pending_dev', updated_at: hoursAgo(100), project_id: 'p1' }),
@@ -95,10 +95,10 @@ async function main() {
     assert.equal(out.p1.stalled, 2);
   });
 
-  await ok('stall boundary is exactly 36 hours', () => {
+  await ok('stall boundary is exactly 6 hours', () => {
     const rows = [
-      ticket({ status: 'in_test', updated_at: hoursAgo(36), project_id: 'p1' }),
-      ticket({ status: 'in_test', updated_at: new Date(NOW - 36 * 3600 * 1000 + 1000).toISOString(), project_id: 'p1' }),
+      ticket({ status: 'in_test', updated_at: hoursAgo(6), project_id: 'p1' }),
+      ticket({ status: 'in_test', updated_at: new Date(NOW - 6 * 3600 * 1000 + 1000).toISOString(), project_id: 'p1' }),
     ];
     const out = countProjectAttention(rows, undefined, NOW);
     assert.equal(out.p1.stalled, 1);
@@ -127,7 +127,7 @@ async function main() {
     const byId = new Map([['w1', workflow]]);
     const rows = [
       // spec_generation is not in_* and not terminal: waiting bucket,
-      // and stalled after 36h (no pickup out).
+      // and stalled after 6h (no pickup out).
       ticket({ status: 'spec_generation', updated_at: hoursAgo(40), workflow_id: 'w1' }),
       // pending_spec waits on a pickup: waiting, never stalled.
       ticket({ status: 'pending_spec', updated_at: hoursAgo(40), workflow_id: 'w1' }),

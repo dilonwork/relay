@@ -155,7 +155,7 @@ export default function TicketList(props: TicketListProps) {
     return (
       <span
         className="stalled-dot"
-        title={`Stalled — no change for 36h+ in ${labelFor(t, t.status)}`}
+        title={`Stalled — no change for 6h+ in ${labelFor(t, t.status)}`}
       >
         ●
       </span>

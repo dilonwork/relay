@@ -290,14 +290,27 @@ export function statusColor(code: string): string {
   return palette[hash % palette.length];
 }
 
-// Time window covering every bar. A zero-length window (all tickets at
-// one instant, or no tickets) is widened to one hour either side so
-// bars stay visible. workflowById resolves each ticket's own workflow
-// for the terminal check; without it the built-in set is used.
-export function ganttRange(tickets: Ticket[], workflowById?: Map<string, Workflow>): { min: number; max: number } {
+// Time window covering every bar. The window mode (ticket 8f481f82)
+// picks which span the Gantt shows: '48h' is the last 48 hours
+// (the default — a median 2h ticket is ~4% of the track at 1×,
+// instead of a 1.5% sliver over the full history), '14d' the last
+// two weeks, 'all' the full history from the oldest ticket's
+// created_at to now. A zero-length 'all' window (all tickets at one
+// instant, or no tickets) is widened to one hour either side so bars
+// stay visible. workflowById resolves each ticket's own workflow for
+// the terminal check; without it the built-in set is used.
+export type GanttWindowMode = '48h' | '14d' | 'all';
+
+export function ganttRange(
+  tickets: Ticket[],
+  workflowById?: Map<string, Workflow>,
+  mode: GanttWindowMode = '48h',
+  now: number = Date.now()
+): { min: number; max: number } {
+  if (mode === '48h') return { min: now - 48 * 60 * 60 * 1000, max: now };
+  if (mode === '14d') return { min: now - 14 * 24 * 60 * 60 * 1000, max: now };
   let min = Infinity;
   let max = -Infinity;
-  const now = Date.now();
   for (const t of tickets) {
     const start = new Date(t.created_at).getTime();
     const workflow = workflowById && t.workflow_id ? workflowById.get(t.workflow_id) : undefined;
@@ -381,15 +394,22 @@ export function groupGanttTicketsByStatus(
     });
 }
 
-// Stalled on the Gantt (display rule, ticket 78462e97): a ticket in a
-// working state with no transition for 36 hours or more. The working
-// set is the PM monitor's STALLED_STATES (server/monitor.js) minus
-// needs_clarification: the monitor reminds the PM about a clarification
-// it owes, but on the Gantt a ticket waiting on the PM is waiting, not
-// stuck in someone's hands — so pending_dev and needs_clarification do
-// not count here. The threshold is 36 hours, not the monitor's
-// 30 minutes: the monitor is a nudge, the Gantt flag is a visual
-// "this has been sitting with someone for a day and a half".
+// Stalled on the Gantt (display rule, ticket 78462e97; threshold
+// retuned by 8f481f82): a ticket in a working state with no transition
+// for 6 hours or more. The working set is the PM monitor's
+// STALLED_STATES (server/monitor.js) minus needs_clarification: the
+// monitor reminds the PM about a clarification it owes, but on the
+// Gantt a ticket waiting on the PM is waiting, not stuck in someone's
+// hands — so pending_dev and needs_clarification do not count here.
+// The threshold is 6 hours, not the monitor's 30 minutes: the monitor
+// is a nudge, the Gantt flag is a visual "this has been sitting with
+// someone for a while". The 6h value is 3× the median ticket lifetime
+// (2h, measured 2026-12-09): a ticket sitting well beyond a normal
+// work session gets flagged, while ordinary work does not. It replaces
+// the 36h ("a day and a half") threshold 78462e97 chose deliberately
+// when agent work was assumed to run at day scale — the measured
+// lifetimes show it runs at hour scale (only 3 of 182 tickets ever
+// lived past 36h), so the 36h flag almost never fired.
 // For a custom workflow the same rule as the monitor's generic rule
 // applies (design doc ch. 15): a non-terminal state with no outgoing
 // pickup transition — a ticket waiting to be claimed is waiting, not
@@ -399,7 +419,7 @@ export function groupGanttTicketsByStatus(
 // timestamps. A project move also bumps updated_at, so it resets the
 // display clock the same way it does not reset the monitor's
 // applied-transition clock — a display approximation, documented here.
-export const GANTT_STALLED_AFTER_MS = 36 * 60 * 60 * 1000;
+export const GANTT_STALLED_AFTER_MS = 6 * 60 * 60 * 1000;
 
 export const GANTT_STALLED_STATES = new Set([
   'decomposing',
@@ -426,17 +446,19 @@ export function isStalledTicket(
   return now - new Date(ticket.updated_at).getTime() >= GANTT_STALLED_AFTER_MS;
 }
 
-// Timeline zoom (ticket 78462e97): 1× shows the full range; z× shows
-// 1/z of it, centred on the range midpoint. The axis ticks and the
+// Timeline zoom (ticket 78462e97; anchor retuned by 8f481f82): 1×
+// shows the full range; z× shows 1/z of it, anchored to now — the
+// window's max is always the range max, so zooming in magnifies
+// today's work instead of the range midpoint (the old midpoint
+// formula put today's tickets outside the window at every zoom
+// level, with no pan control to reach them). The axis ticks and the
 // Today line are computed from the returned window, so they always
 // follow what is visible. Zoom is clamped to 1×–8×.
 export function zoomWindow(range: { min: number; max: number }, zoom: number): { min: number; max: number } {
   const z = Math.min(8, Math.max(1, zoom || 1));
   if (z === 1) return { min: range.min, max: range.max };
   const span = range.max - range.min;
-  const mid = range.min + span / 2;
-  const half = span / z / 2;
-  return { min: mid - half, max: mid + half };
+  return { min: range.max - span / z, max: range.max };
 }
 
 // Bar position against the visible window, in percent of the track
@@ -519,42 +541,80 @@ export function segmentsFromTransitions(
   return nonEmpty.length > 0 ? nonEmpty : segments;
 }
 
-// Day-boundary axis ticks: ticks at local-midnight boundaries inside
-// the visible window, labelled "Nov 8" style, thinned to at most
-// maxTicks by stepping whole days so a months-wide window stays
-// readable. A window inside a single day holds no midnight boundary:
-// the tick is the window start, labelled with its date. DST-safe —
-// boundaries advance with setDate, not fixed 24h steps.
-export function dayTicks(
+// Adaptive axis ticks (ticket 8f481f82): the tick unit follows the
+// visible window's span, so the axis always has something to say
+// about the scale the tickets live at. Window ≤ 2 days → hour ticks
+// every 6h (the midnight tick also carries the date); ≤ 2 weeks →
+// day ticks at local-midnight boundaries, as before;
+// longer → week ticks every 7 days from the first boundary. All
+// three units thin to at most maxTicks by stepping whole units, so
+// a months-wide window stays readable. A window inside a single
+// hour holds no 6h boundary: the tick is the window start, labelled
+// with its time. DST-safe — boundaries advance with setHours /
+// setDate, not fixed 24h steps. (This replaces the old day-only tick
+// function: one tick function for every unit, not two doing the
+// same job.)
+export type GanttTickKind = 'hour' | 'day' | 'week';
+
+export function timeTicks(
   window: { min: number; max: number },
   maxTicks: number = 8
-): number[] {
-  if (window.max <= window.min) return [window.min];
-  const first = new Date(window.min);
-  first.setHours(0, 0, 0, 0);
-  let cur = first.getTime();
-  if (cur < window.min) {
-    const d = new Date(cur);
-    d.setDate(d.getDate() + 1);
-    cur = d.getTime();
-  }
+): { kind: GanttTickKind; ticks: number[] } {
+  if (window.max <= window.min) return { kind: 'hour', ticks: [window.min] };
+  const span = window.max - window.min;
+  const kind: GanttTickKind =
+    span <= 2 * 24 * 60 * 60 * 1000 ? 'hour' : span <= 14 * 24 * 60 * 60 * 1000 ? 'day' : 'week';
   const out: number[] = [];
-  while (cur <= window.max) {
-    out.push(cur);
-    const d = new Date(cur);
-    d.setDate(d.getDate() + 1);
-    cur = d.getTime();
+  if (kind === 'hour') {
+    const first = new Date(window.min);
+    first.setMinutes(0, 0, 0);
+    first.setHours(Math.floor(first.getHours() / 6) * 6);
+    let cur = first.getTime();
+    if (cur < window.min) cur += 6 * 60 * 60 * 1000;
+    while (cur <= window.max) {
+      out.push(cur);
+      cur += 6 * 60 * 60 * 1000;
+    }
+  } else {
+    const stepDays = kind === 'day' ? 1 : 7;
+    const first = new Date(window.min);
+    first.setHours(0, 0, 0, 0);
+    let cur = first.getTime();
+    // The first tick is the first midnight boundary inside the
+    // window; later ticks step by the unit (1 day, or 7 for weeks).
+    if (cur < window.min) {
+      const d = new Date(cur);
+      d.setDate(d.getDate() + 1);
+      cur = d.getTime();
+    }
+    while (cur <= window.max) {
+      out.push(cur);
+      const d = new Date(cur);
+      d.setDate(d.getDate() + stepDays);
+      cur = d.getTime();
+    }
   }
-  if (out.length === 0) return [window.min];
-  if (out.length <= maxTicks) return out;
+  if (out.length === 0) return { kind, ticks: [window.min] };
+  if (out.length <= maxTicks) return { kind, ticks: out };
   const step = Math.ceil(out.length / maxTicks);
-  return out.filter((_, i) => i % step === 0);
+  return { kind, ticks: out.filter((_, i) => i % step === 0) };
 }
 
 // Day label for the axis: "Nov 8" style (month short + day, no year,
 // no time — the axis is about which day, not which hour).
 export function formatDayLabel(ms: number): string {
   return new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+
+// Hour label for the axis: "06:00" style (24-hour clock, zero
+// padded). The midnight tick also carries the date — "Dec 9 · 00:00"
+// — so a multi-day hour-scale window still shows which day each
+// night belongs to.
+export function formatHourLabel(ms: number): string {
+  const d = new Date(ms);
+  const time = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  if (d.getHours() === 0 && d.getMinutes() === 0) return `${formatDayLabel(ms)} · ${time}`;
+  return time;
 }
 
 // Summary line: how many of the shown tickets are stalled, and the
@@ -1138,7 +1198,7 @@ export interface ProjectAttention {
 
 // Per-project attention rollup, keyed by project id: waiting is the
 // pending bucket (requirement, pending_*, needs_* — tickets waiting on
-// someone), stalled is the Gantt stall rule (isStalledTicket, 36h in a
+// someone), stalled is the Gantt stall rule (isStalledTicket, 6h in a
 // working state). Computed client-side from GET /api/tickets, the same
 // unfiltered load the Dashboard uses — no new endpoint. Tickets with
 // no project have no card, so they are skipped.
