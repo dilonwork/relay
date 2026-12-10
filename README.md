@@ -17,11 +17,10 @@ audit rules and the data model.
 
 ## Screenshots
 
-The screenshots below are light-theme captures from 2026-11-15, before the
-Dark Theme launch (see [Theme](#theme)) — the pages have since changed
-and the live build now matches main. Recapturing them in both themes is
-deferred; see [screenshots/README.md](screenshots/README.md) for the
-capture list.
+The screenshots below are light-theme captures from 2026-12-10, taken
+from the live app (production build) — the pages match main.
+Recapturing them in both themes is deferred; see
+[screenshots/README.md](screenshots/README.md) for the capture list.
 
 ![Dashboard — project overview](screenshots/dashboard.png)
 
