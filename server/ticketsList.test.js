@@ -87,8 +87,9 @@ const queue = [
     assert.equal(searched.done, 0);
   });
 
-  // ALL-tab redesign (ticket 506116ea): the four status groups cover
-  // all 14 statuses exactly once, in workflow order.
+  // ALL-tab redesign (ticket 506116ea): the four fixed groups cover
+  // all 14 statuses exactly once, in workflow order, and the 'Other'
+  // catch-all (ticket 9a0c1efe) holds every status outside them.
   const allStatuses = [
     { id: 'a1', title: 'Req', status: 'requirement' },
     { id: 'a2', title: 'Decomp', status: 'decomposing' },
@@ -106,11 +107,11 @@ const queue = [
     { id: 'a14', title: 'Gone', status: 'cancelled' },
   ];
 
-  await ok('STATUS_GROUPS has four groups in workflow order covering all 14 statuses once', () => {
+  await ok('STATUS_GROUPS has five groups: four fixed covering all 14 statuses once, plus the Other catch-all', () => {
     assert.deepEqual(STATUS_GROUPS.map((g) => g.key),
-      ['working', 'waiting', 'needs_attention', 'done']);
+      ['working', 'waiting', 'needs_attention', 'done', 'other']);
     assert.deepEqual(STATUS_GROUPS.map((g) => g.label),
-      ['Working', 'Waiting', 'Needs attention', 'Done']);
+      ['Working', 'Waiting', 'Needs attention', 'Done', 'Other']);
     const covered = STATUS_GROUPS.flatMap((g) => g.statuses);
     assert.equal(covered.length, 14);
     assert.equal(new Set(covered).size, 14);
@@ -122,6 +123,18 @@ const queue = [
     assert.deepEqual(STATUS_GROUPS[2].statuses,
       ['needs_clarification', 'needs_acceptance_clarification']);
     assert.deepEqual(STATUS_GROUPS[3].statuses, ['delivered', 'cancelled']);
+    // The 'Other' entry has no fixed statuses and is the catch-all
+    // (ticket 9a0c1efe); the four fixed groups still cover the 14
+    // built-in statuses exactly once.
+    const other = STATUS_GROUPS[4];
+    assert.equal(other.key, 'other');
+    assert.equal(other.label, 'Other');
+    assert.deepEqual(other.statuses, []);
+    assert.equal(other.catchAll, true);
+    assert.equal(STATUS_GROUPS.filter((g) => g.catchAll).length, 1);
+    const fixedCovered = STATUS_GROUPS.filter((g) => !g.catchAll).flatMap((g) => g.statuses);
+    assert.equal(fixedCovered.length, 14);
+    assert.equal(new Set(fixedCovered).size, 14);
   });
 
   await ok('SHORT_STATUS_LABELS shortens only the two long labels', () => {
@@ -158,6 +171,7 @@ const queue = [
     assert.equal(counts.waiting, 5);
     assert.equal(counts.needs_attention, 2);
     assert.equal(counts.done, 2);
+    assert.equal(counts.other, 0);
     // Counts follow the search: 'pend' leaves one Waiting row per
     // pending status (dev, review, test, deploy) and nothing else.
     const searched = countTicketsByStatusGroup(filterTicketsByTitle(allStatuses, 'pend'));
@@ -168,15 +182,91 @@ const queue = [
     assert.equal(searched.done, 0);
   });
 
-  await ok('groupTicketsByStatus partitions rows into the four groups in order', () => {
+  await ok('groupTicketsByStatus partitions rows into the five groups in order', () => {
     const grouped = groupTicketsByStatus(allStatuses);
     assert.deepEqual(grouped.map((g) => g.group.key),
-      ['working', 'waiting', 'needs_attention', 'done']);
+      ['working', 'waiting', 'needs_attention', 'done', 'other']);
     assert.deepEqual(grouped[0].rows.map((t) => t.id), ['a2', 'a5', 'a7', 'a9', 'a12']);
     assert.deepEqual(grouped[3].rows.map((t) => t.id), ['a13', 'a14']);
+    assert.deepEqual(grouped[4].rows.map((t) => t.id), []);
     const empty = groupTicketsByStatus([]);
-    assert.equal(empty.length, 4);
+    assert.equal(empty.length, 5);
     assert.ok(empty.every((g) => g.rows.length === 0));
+  });
+
+  // 'Other' catch-all (ticket 9a0c1efe): every status no fixed group
+  // lists — the Prototype flow states and every custom workflow
+  // state (the seven YouTube states, the Taobao product-design
+  // states) — must land in 'Other', never vanish.
+  const unlistedStatuses = [
+    { id: 'u1', title: 'Proto req', status: 'user_requirement' },
+    { id: 'u2', title: 'Proto plan', status: 'feature_planning' },
+    { id: 'u3', title: 'Proto spec', status: 'spec_generation' },
+    { id: 'u4', title: 'Proto pad', status: 'padding_review' },
+    { id: 'u5', title: 'Proto clarify', status: 'require_clarify' },
+    { id: 'u6', title: 'YT topic', status: 'topic_selection' },
+    { id: 'u7', title: 'YT script', status: 'script' },
+    { id: 'u8', title: 'YT video', status: 'video_production' },
+    { id: 'u9', title: 'YT review', status: 'review' },
+    { id: 'u10', title: 'YT thumb', status: 'thumbnail_title' },
+    { id: 'u11', title: 'YT upload', status: 'upload' },
+    { id: 'u12', title: 'YT published', status: 'published' },
+    { id: 'u13', title: 'Taobao content', status: 'generate_product_content' },
+    { id: 'u14', title: 'Taobao video', status: 'produce_product_video' },
+    { id: 'u15', title: 'Taobao done', status: 'done' },
+  ];
+
+  await ok("Other catch-all (ticket 9a0c1efe): unlisted states land in Other, every ticket in exactly one group", () => {
+    const mixed = [...allStatuses, ...unlistedStatuses];
+    const grouped = groupTicketsByStatus(mixed);
+    assert.deepEqual(grouped.map((g) => g.group.key),
+      ['working', 'waiting', 'needs_attention', 'done', 'other']);
+    const other = grouped.find((g) => g.group.key === 'other');
+    assert.deepEqual(other.rows.map((t) => t.id), unlistedStatuses.map((t) => t.id));
+    // Partition: every ticket in exactly one group, none dropped.
+    const seen = grouped.flatMap((g) => g.rows.map((t) => t.id));
+    assert.equal(seen.length, mixed.length);
+    assert.equal(new Set(seen).size, mixed.length);
+    assert.deepEqual([...seen].sort(), mixed.map((t) => t.id).sort());
+  });
+
+  await ok("Other catch-all (ticket 9a0c1efe): group counts sum to all, including in a searched set", () => {
+    const mixed = [...allStatuses, ...unlistedStatuses];
+    const counts = countTicketsByStatusGroup(mixed);
+    assert.equal(counts.all, 29);
+    assert.equal(counts.working, 5);
+    assert.equal(counts.waiting, 5);
+    assert.equal(counts.needs_attention, 2);
+    assert.equal(counts.done, 2);
+    assert.equal(counts.other, 15);
+    assert.equal(counts.working + counts.waiting + counts.needs_attention + counts.done + counts.other, counts.all);
+    // Counts follow the search: 'YT' leaves the seven YouTube rows,
+    // all of them in Other.
+    const searched = countTicketsByStatusGroup(filterTicketsByTitle(mixed, 'YT'));
+    assert.equal(searched.all, 7);
+    assert.equal(searched.other, 7);
+    assert.equal(searched.working, 0);
+    assert.equal(searched.waiting, 0);
+    assert.equal(searched.needs_attention, 0);
+    assert.equal(searched.done, 0);
+    assert.equal(searched.working + searched.waiting + searched.needs_attention + searched.done + searched.other, searched.all);
+  });
+
+  await ok("Other catch-all (ticket 9a0c1efe): filter by Other returns exactly the unlisted tickets", () => {
+    const mixed = [...allStatuses, ...unlistedStatuses];
+    assert.deepEqual(filterTicketsByStatusGroup(mixed, 'other').map((t) => t.id),
+      unlistedStatuses.map((t) => t.id));
+    assert.deepEqual(filterTicketsByStatusGroup(mixed, 'all').map((t) => t.id),
+      mixed.map((t) => t.id));
+    assert.deepEqual(filterTicketsByStatusGroup(mixed, 'nope').map((t) => t.id),
+      mixed.map((t) => t.id));
+    // The fixed groups are unchanged on the mixed set.
+    assert.deepEqual(filterTicketsByStatusGroup(mixed, 'working').map((t) => t.id),
+      ['a2', 'a5', 'a7', 'a9', 'a12']);
+    assert.deepEqual(filterTicketsByStatusGroup(mixed, 'done').map((t) => t.id),
+      ['a13', 'a14']);
+    // With no unlisted ticket, the Other filter is empty.
+    assert.deepEqual(filterTicketsByStatusGroup(allStatuses, 'other'), []);
   });
 
   await ok('the component renders the redesign: toolbar, counts, next step everywhere, stalled dot', () => {
