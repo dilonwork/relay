@@ -322,8 +322,9 @@ const queue = [
   await ok('group-by-project (ticket 76c05e65): TicketList switches between status and project grouping', () => {
     const src = fs.readFileSync(path.join(__dirname, '../src/TicketList.tsx'), 'utf8');
     // The mode selector sits next to the toggle, labelled "Group by",
-    // options Status / Project; the toggle keeps its meaning.
-    assert.ok(src.includes('Group by status'), 'the on/off toggle stays');
+    // options Status / Project; the toggle is labelled "Group" and keeps its meaning.
+    assert.ok(!src.includes('Group by status'), 'the old checkbox label is gone');
+    assert.ok(/\/>\s*Group\s*<\/label>/.test(src), 'the checkbox is labelled Group');
     assert.ok(src.includes('aria-label="Group by"'), 'the mode selector is labelled Group by');
     assert.ok(src.includes('<option value="status">Status</option>'));
     assert.ok(src.includes('<option value="project">Project</option>'));
@@ -422,7 +423,8 @@ const queue = [
     // per-group collapse, headers in workflow order on both views.
     assert.ok(src.includes("useState(true)"), 'group-by must default on');
     assert.ok(src.includes('tickets-group-toggle'));
-    assert.ok(src.includes('Group by status'));
+    assert.ok(!src.includes('Group by status'), 'the old checkbox label is gone');
+    assert.ok(/\/>\s*Group\s*<\/label>/.test(src), 'the checkbox is labelled Group');
     assert.ok(src.includes('tickets-result-count'));
     assert.ok(src.includes('groupTicketsByStatus(visibleTickets)'));
     assert.ok(src.includes('ticket-group-head'));
