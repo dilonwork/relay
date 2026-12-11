@@ -412,7 +412,7 @@ export default function TicketList(props: TicketListProps) {
                   checked={groupBy}
                   onChange={(e) => setGroupBy(e.target.checked)}
                 />
-                Group by status
+                Group
               </label>
               <label className="tickets-group-mode">
                 Group by
