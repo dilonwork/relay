@@ -177,6 +177,44 @@ export function groupTicketsByStatus<T extends { status: string }>(
   });
 }
 
+// Group-by-project (ticket 76c05e65): one group per project, headed
+// by the project name, in alphabetical order with 'Uncategorized'
+// last. Tickets with no project go in the 'Uncategorized' group —
+// do NOT resolve the label through projectName(null), which returns
+// '—' (src/App.tsx). Every ticket lands in exactly one group by
+// construction (each ticket has exactly one project_id, or null), so
+// no ticket is dropped — the 9a0c1efe lesson. The return shape
+// matches groupTicketsByStatus so the grouped render in TicketList
+// can use the same code path; the statuses field is unused in the
+// group header. Only groups with at least one row are returned —
+// the projects are dynamic, there is no fixed list to return.
+export function groupTicketsByProject<T extends { project_id: string | null }>(
+  tickets: T[],
+  projectName: (id: string) => string
+): { group: { key: string; label: string; statuses: string[] }; rows: T[] }[] {
+  const byProject = new Map<string, T[]>();
+  for (const t of tickets) {
+    const key = t.project_id ?? 'uncategorized';
+    const rows = byProject.get(key);
+    if (rows) rows.push(t);
+    else byProject.set(key, [t]);
+  }
+  const groups = [...byProject.entries()].map(([key, rows]) => ({
+    group: {
+      key,
+      label: key === 'uncategorized' ? 'Uncategorized' : projectName(key),
+      statuses: [] as string[],
+    },
+    rows,
+  }));
+  groups.sort((a, b) => {
+    if (a.group.key === 'uncategorized') return 1;
+    if (b.group.key === 'uncategorized') return -1;
+    return a.group.label.localeCompare(b.group.label);
+  });
+  return groups;
+}
+
 export const ROLE_LABELS: Record<string, string> = {
   pm: 'PM',
   leader: 'Leader',

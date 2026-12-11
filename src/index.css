@@ -663,6 +663,11 @@ h3.section { margin: 14px 0 6px; font-size: 13px; color: var(--text); }
 .tickets-group-row { display: flex; flex: 1 1 100%; align-items: center; gap: 8px; }
 .tickets-group-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; color: var(--text); cursor: pointer; }
 .tickets-group-toggle input { width: auto; margin: 0; }
+/* Group-by-project (ticket 76c05e65): the mode selector sits next to
+   the group-by toggle, same type size and weight; the select keeps
+   its auto width like the other toolbar selects. */
+.tickets-group-mode { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; color: var(--text); }
+.tickets-group-mode select { width: auto; }
 .tickets-result-count { margin-left: auto; font-size: 12px; color: var(--text-muted-strong); font-weight: 600; }
 /* Group headers (ticket 506116ea): collapsible "Working — 5" headers
    on the ALL tab when grouping is on, in workflow order. The count

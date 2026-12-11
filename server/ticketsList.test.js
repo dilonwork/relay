@@ -14,6 +14,7 @@ const {
   countTicketsByTab,
   filterTicketsByStatusGroup,
   filterTicketsByTitle,
+  groupTicketsByProject,
   groupTicketsByStatus,
   isClarificationState,
   roleForState,
@@ -267,6 +268,81 @@ const queue = [
       ['a13', 'a14']);
     // With no unlisted ticket, the Other filter is empty.
     assert.deepEqual(filterTicketsByStatusGroup(allStatuses, 'other'), []);
+  });
+
+  // Group-by-project (ticket 76c05e65): one group per project,
+  // headed by the project name. The project ids are deliberately
+  // out of alphabetical order relative to their names, so the test
+  // proves the order is by name, not by id or insertion.
+  const projectNames = { 'p-a': 'Atlas', 'p-r': 'Relay', 'p-z': 'Zebra' };
+  const projectName = (id) => {
+    assert.ok(id, 'projectName must never be called with a null id');
+    return projectNames[id];
+  };
+  const byProject = [
+    { id: 'b1', title: 'Relay work', status: 'in_dev', project_id: 'p-r' },
+    { id: 'b2', title: 'Atlas work', status: 'pending_dev', project_id: 'p-a' },
+    { id: 'b3', title: 'Zebra work', status: 'delivered', project_id: 'p-z' },
+    { id: 'b4', title: 'More Relay', status: 'in_review', project_id: 'p-r' },
+    { id: 'b5', title: 'No project', status: 'requirement', project_id: null },
+    { id: 'b6', title: 'Also none', status: 'cancelled', project_id: null },
+  ];
+
+  await ok('groupTicketsByProject (ticket 76c05e65): one group per project, alphabetical, Uncategorized last, no drops', () => {
+    const grouped = groupTicketsByProject(byProject, projectName);
+    assert.deepEqual(grouped.map((g) => g.group.key), ['p-a', 'p-r', 'p-z', 'uncategorized']);
+    assert.deepEqual(grouped.map((g) => g.group.label), ['Atlas', 'Relay', 'Zebra', 'Uncategorized']);
+    assert.deepEqual(grouped[0].rows.map((t) => t.id), ['b2']);
+    assert.deepEqual(grouped[1].rows.map((t) => t.id), ['b1', 'b4']);
+    assert.deepEqual(grouped[2].rows.map((t) => t.id), ['b3']);
+    assert.deepEqual(grouped[3].rows.map((t) => t.id), ['b5', 'b6']);
+    // The group shape matches groupTicketsByStatus so the grouped
+    // render can use the same code path.
+    assert.deepEqual(grouped[0].group.statuses, []);
+    // Partition: every ticket in exactly one group, none dropped —
+    // the 9a0c1efe lesson.
+    const seen = grouped.flatMap((g) => g.rows.map((t) => t.id));
+    assert.equal(seen.length, byProject.length);
+    assert.equal(new Set(seen).size, byProject.length);
+    assert.deepEqual([...seen].sort(), byProject.map((t) => t.id).sort());
+  });
+
+  await ok('groupTicketsByProject (ticket 76c05e65): empty input returns no groups; it groups a searched/filtered set', () => {
+    assert.deepEqual(groupTicketsByProject([], projectName), []);
+    // The search and the status-group filter compose before the
+    // grouping: the helper takes the already-filtered tickets.
+    const searched = groupTicketsByProject(filterTicketsByTitle(byProject, 'relay'), projectName);
+    assert.deepEqual(searched.map((g) => g.group.key), ['p-r']);
+    assert.deepEqual(searched[0].rows.map((t) => t.id), ['b1', 'b4']);
+    const waiting = groupTicketsByProject(filterTicketsByStatusGroup(byProject, 'waiting'), projectName);
+    assert.deepEqual(waiting.map((g) => g.group.key), ['p-a', 'uncategorized']);
+    assert.deepEqual(waiting.flatMap((g) => g.rows.map((t) => t.id)), ['b2', 'b5']);
+  });
+
+  await ok('group-by-project (ticket 76c05e65): TicketList switches between status and project grouping', () => {
+    const src = fs.readFileSync(path.join(__dirname, '../src/TicketList.tsx'), 'utf8');
+    // The mode selector sits next to the toggle, labelled "Group by",
+    // options Status / Project; the toggle keeps its meaning.
+    assert.ok(src.includes('Group by status'), 'the on/off toggle stays');
+    assert.ok(src.includes('aria-label="Group by"'), 'the mode selector is labelled Group by');
+    assert.ok(src.includes('<option value="status">Status</option>'));
+    assert.ok(src.includes('<option value="project">Project</option>'));
+    // The grouped computation is mode-dependent: project mode groups
+    // the visible (searched/filtered) tickets by project, status mode
+    // keeps the current behavior.
+    assert.ok(src.includes("groupTicketsByProject(visibleTickets, projectName)"));
+    assert.ok(src.includes("groupMode === 'project'"));
+    assert.ok(src.includes('groupTicketsByStatus(visibleTickets)'));
+    // The grouped render is shared: project groups use the same
+    // header + rows + collapse as the status groups, keyed by the
+    // project id, which cannot collide with the status group keys.
+    assert.ok(src.includes('groupedTickets.map(({ group, rows })'));
+    assert.ok(src.includes('collapsedGroups[group.key]'));
+    // The mode state defaults to status.
+    assert.ok(src.includes("useState<'status' | 'project'>('status')"));
+    // The selector styling exists.
+    const css = fs.readFileSync(path.join(__dirname, '../src/index.css'), 'utf8');
+    assert.ok(css.includes('.tickets-group-mode'));
   });
 
   await ok('the component renders the redesign: toolbar, counts, next step everywhere, stalled dot', () => {
