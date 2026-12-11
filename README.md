@@ -914,11 +914,22 @@ each sub-page owns its own form state and handlers.
   switching tabs needs no round trip.
 - **Filter and group on ALL:** a status-filter chip row on the ALL tab
   only (All + one chip per status group, counts from the searched set;
-  tapping a chip filters and scrolls to the top) and a group-by toggle,
-  default ON, with collapsible group headers in workflow order (e.g.
-  'Working - 5'). Search, chip filter and grouping combine. The
-  toolbar (search, density, chips) is sticky and never overlaps the
-  title bar.
+  tapping a chip filters and scrolls to the top) and grouping controls
+  that read 'Group [checkbox] Group by [Status / Project]' — the 'Group'
+  checkbox (default ON) turns grouping on or off, and the 'Group by'
+  selector picks the mode. In Status mode the collapsible group headers
+  are in workflow order (e.g. 'Working - 5'), and a fifth 'Other' group
+  catches tickets in states outside the four fixed groups (Prototype-flow
+  states and custom workflow states such as the YouTube and Taobao
+  states) instead of dropping them from the grouped view; the chips, the
+  grouped render, the counts and the Other filter all follow, so the four
+  groups plus Other sum to all tickets. In Project mode there is one
+  collapsible group per project, headers alphabetical by project name
+  with 'Uncategorized' (null project_id) last; only non-empty groups
+  render, and every ticket lands in exactly one project group. Search and
+  the chip filter narrow the set before grouping in either mode, and with
+  the 'Group' checkbox off the list is flat in either mode. The toolbar
+  (search, density, chips) is sticky and never overlaps the title bar.
 - **Next step everywhere:** a Next-step column renders on every tab, not
   just Claimable — the server attaches `next_transition` to every row
   the list endpoint returns, so a ticket in any state shows the
