@@ -11,6 +11,7 @@ import {
   filterTicketsByStatusGroup,
   filterTicketsByTitle,
   formatTime,
+  groupTicketsByProject,
   groupTicketsByStatus,
   isStalledTicket,
   resolveUserName,
@@ -81,6 +82,10 @@ export default function TicketList(props: TicketListProps) {
   // exactly as today.
   const [groupFilter, setGroupFilter] = useState('all');
   const [groupBy, setGroupBy] = useState(true);
+  // Group-by-project (ticket 76c05e65): the grouping mode, 'status'
+  // or 'project'. Default 'status' — the mode that shipped first;
+  // the toggle above still means grouping on or off, in either mode.
+  const [groupMode, setGroupMode] = useState<'status' | 'project'>('status');
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
@@ -182,7 +187,16 @@ export default function TicketList(props: TicketListProps) {
   const visibleTickets = isAllTab
     ? filterTicketsByStatusGroup(tabTickets, groupFilter)
     : tabTickets;
-  const groupedTickets = isAllTab && groupBy ? groupTicketsByStatus(visibleTickets) : [];
+  // Group-by-project (ticket 76c05e65): the grouped set is
+  // mode-dependent — project groups when the mode is 'project',
+  // status groups otherwise. The search and the status-group filter
+  // chips narrow the set before grouping, in either mode; the toggle
+  // off means a flat list, in either mode.
+  const groupedTickets = isAllTab && groupBy
+    ? groupMode === 'project'
+      ? groupTicketsByProject(visibleTickets, projectName)
+      : groupTicketsByStatus(visibleTickets)
+    : [];
 
   // One desktop row: the 6-column table row, unchanged.
   function desktopRow(t: QueueEntry): ReactElement {
@@ -399,6 +413,17 @@ export default function TicketList(props: TicketListProps) {
                   onChange={(e) => setGroupBy(e.target.checked)}
                 />
                 Group by status
+              </label>
+              <label className="tickets-group-mode">
+                Group by
+                <select
+                  value={groupMode}
+                  onChange={(e) => setGroupMode(e.target.value as 'status' | 'project')}
+                  aria-label="Group by"
+                >
+                  <option value="status">Status</option>
+                  <option value="project">Project</option>
+                </select>
               </label>
               <span className="tickets-result-count">
                 {visibleTickets.length} ticket{visibleTickets.length === 1 ? '' : 's'}
