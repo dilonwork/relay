@@ -19,11 +19,18 @@ export const STATUS_LABELS: Record<string, string> = {
 
 export const ALL_STATUSES = Object.keys(STATUS_LABELS);
 
-export const STATUS_GROUPS: { key: string; label: string; statuses: string[] }[] = [
+// The four fixed groups cover only the 14 built-in states. The
+// 'Other' catch-all (ticket 9a0c1efe) holds every ticket whose status
+// is in none of the fixed groups — the Prototype flow states and
+// every custom workflow state — so no ticket is invisible on the
+// ALL tab with group-by on. The catchAll flag is the marker; do not
+// special-case on the key string.
+export const STATUS_GROUPS: { key: string; label: string; statuses: string[]; catchAll?: boolean }[] = [
   { key: 'working', label: 'Working', statuses: ['decomposing', 'in_dev', 'in_review', 'in_test', 'deploying'] },
   { key: 'waiting', label: 'Waiting', statuses: ['requirement', 'pending_dev', 'pending_review', 'pending_test', 'pending_deploy'] },
   { key: 'needs_attention', label: 'Needs attention', statuses: ['needs_clarification', 'needs_acceptance_clarification'] },
   { key: 'done', label: 'Done', statuses: ['delivered', 'cancelled'] },
+  { key: 'other', label: 'Other', statuses: [], catchAll: true },
 ];
 
 export const SHORT_STATUS_LABELS: Record<string, string> = {
@@ -51,6 +58,12 @@ export function filterTicketsByStatusGroup<T extends { status: string }>(tickets
   if (!groupKey || groupKey === 'all') return tickets;
   const group = STATUS_GROUPS.find((g) => g.key === groupKey);
   if (!group) return tickets;
+  if (group.catchAll) {
+    // Catch-all ('Other'): every ticket whose status is in none of
+    // the fixed groups.
+    const listed = new Set(STATUS_GROUPS.filter((g) => !g.catchAll).flatMap((g) => g.statuses));
+    return tickets.filter((t) => !listed.has(t.status));
+  }
   const set = new Set(group.statuses);
   return tickets.filter((t) => set.has(t.status));
 }
@@ -58,13 +71,14 @@ export function filterTicketsByStatusGroup<T extends { status: string }>(tickets
 export function countTicketsByStatusGroup<T extends { status: string }>(tickets: T[]): Record<string, number> {
   const counts: Record<string, number> = { all: tickets.length };
   for (const g of STATUS_GROUPS) counts[g.key] = 0;
+  // The catch-all group ('Other') counts every ticket whose status is
+  // in none of the fixed groups, so the group counts sum to all.
+  const fixed = STATUS_GROUPS.filter((g) => !g.catchAll);
+  const catchAll = STATUS_GROUPS.filter((g) => g.catchAll);
   for (const t of tickets) {
-    for (const g of STATUS_GROUPS) {
-      if (g.statuses.includes(t.status)) {
-        counts[g.key]++;
-        break;
-      }
-    }
+    const group = fixed.find((g) => g.statuses.includes(t.status));
+    if (group) counts[group.key]++;
+    else for (const g of catchAll) counts[g.key]++;
   }
   return counts;
 }
@@ -148,7 +162,13 @@ export function filterAdminUsers<
 export function groupTicketsByStatus<T extends { status: string }>(
   tickets: T[]
 ): { group: { key: string; label: string; statuses: string[] }; rows: T[] }[] {
+  // The catch-all group ('Other') holds every ticket whose status is
+  // in none of the fixed groups, so no ticket is dropped.
+  const listed = new Set(STATUS_GROUPS.filter((g) => !g.catchAll).flatMap((g) => g.statuses));
   return STATUS_GROUPS.map((g) => {
+    if (g.catchAll) {
+      return { group: g, rows: tickets.filter((t) => !listed.has(t.status)) };
+    }
     const set = new Set(g.statuses);
     return {
       group: g,
