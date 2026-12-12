@@ -24,6 +24,9 @@ class FakeDb {
     this.apiKeys = [];
     this.sessions = [];
     this.seq = 0;
+    this.workspaces = [];
+    this.workspaceMembers = [];
+    this.workspaceRoleAssignments = [];
   }
 
   _norm(sql) {
@@ -78,6 +81,7 @@ class FakeDb {
         key_hash: params[2],
         key_prefix: params[3],
         created_by: params[4] ?? null,
+        workspace_id: params[5] ?? null,
         created_at: new Date().toISOString(),
         last_used_at: null,
         revoked_at: null,
@@ -131,17 +135,92 @@ class FakeDb {
       this.sessions = this.sessions.filter((x) => new Date(x.expires_at).getTime() >= now);
       return { rows: [] };
     }
+    // Workspace tables (ticket f9f34724, S1): default Workspace
+    // provisioning, membership, workflow-scoped role assignments,
+    // and the actor-context reads behind requireAuth.
+    if (sql.startsWith('SELECT * FROM workspaces WHERE project_id = $1 AND is_default')) {
+      const w = this.workspaces.find((x) => x.project_id === params[0] && x.is_default);
+      return { rows: w ? [{ ...w }] : [] };
+    }
+    if (sql.startsWith('SELECT * FROM workspaces WHERE id = $1')) {
+      const w = this.workspaces.find((x) => x.id === params[0]);
+      return { rows: w ? [{ ...w }] : [] };
+    }
+    if (sql.startsWith('INSERT INTO workspaces')) {
+      // ON CONFLICT DO NOTHING: one default Workspace per Project.
+      if (this.workspaces.some((x) => x.project_id === params[0] && x.is_default)) {
+        return { rows: [] };
+      }
+      const w = {
+        id: `test-workspace-${++this.seq}`,
+        project_id: params[0],
+        name: 'Default',
+        is_default: true,
+        created_by: params[1] ?? null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      };
+      this.workspaces.push(w);
+      return { rows: [{ ...w }] };
+    }
+    if (sql.startsWith('SELECT wf.id FROM workflows wf')) {
+      const project = (this.projects || []).find((p) => p.id === params[0]);
+      if (!project) return { rows: [] };
+      return {
+        rows: (this.workflows || [])
+          .filter((wf) => wf.project_id === project.id || wf.id === project.workflow_id)
+          .map((wf) => ({ id: wf.id })),
+      };
+    }
+    if (sql.startsWith("SELECT * FROM users WHERE kind = 'human'")) {
+      return {
+        rows: this.users
+          .filter((u) => u.kind === 'human' && u.roles.includes('admin'))
+          .map((u) => ({ ...u, roles: [...u.roles] })),
+      };
+    }
+    if (sql.startsWith('INSERT INTO workspace_members')) {
+      if (!this.workspaceMembers.some((m) => m.workspace_id === params[0] && m.user_id === params[1])) {
+        this.workspaceMembers.push({
+          workspace_id: params[0], user_id: params[1], joined_at: new Date().toISOString(),
+        });
+      }
+      return { rows: [] };
+    }
+    if (sql.startsWith('INSERT INTO workspace_role_assignments')) {
+      const row = { workspace_id: params[0], workflow_id: params[1], user_id: params[2], role: params[3] };
+      if (!this.workspaceRoleAssignments.some((a) => a.workspace_id === row.workspace_id
+        && a.workflow_id === row.workflow_id && a.user_id === row.user_id && a.role === row.role)) {
+        this.workspaceRoleAssignments.push(row);
+      }
+      return { rows: [] };
+    }
+    if (sql.startsWith('SELECT w.id AS workspace_id')) {
+      return {
+        rows: this.workspaceMembers
+          .filter((m) => m.user_id === params[0])
+          .map((m) => this.workspaces.find((x) => x.id === m.workspace_id))
+          .filter(Boolean)
+          .map((w) => ({ workspace_id: w.id, project_id: w.project_id, name: w.name, is_default: w.is_default })),
+      };
+    }
+    if (sql.startsWith('SELECT workspace_id, workflow_id, role FROM workspace_role_assignments')) {
+      return { rows: this.workspaceRoleAssignments.filter((a) => a.user_id === params[0]).map((a) => ({ ...a })) };
+    }
     throw new Error(`FakeDb: unhandled query: ${sql}`);
   }
 
   async withTransaction(fn) {
-    const snap = JSON.stringify({ users: this.users, apiKeys: this.apiKeys, sessions: this.sessions });
+    const snap = JSON.stringify({ users: this.users, apiKeys: this.apiKeys, workspaces: this.workspaces, workspaceMembers: this.workspaceMembers, workspaceRoleAssignments: this.workspaceRoleAssignments, sessions: this.sessions });
     try {
       return await fn(this);
     } catch (err) {
       const restored = JSON.parse(snap);
       this.users = restored.users;
       this.apiKeys = restored.apiKeys;
+      this.workspaces = restored.workspaces;
+      this.workspaceMembers = restored.workspaceMembers;
+      this.workspaceRoleAssignments = restored.workspaceRoleAssignments;
       this.sessions = restored.sessions;
       throw err;
     }

@@ -26,6 +26,7 @@
 const auth = require('./auth');
 const onboarding = require('./onboarding');
 const workflows = require('./workflows');
+const workspaces = require('./workspaces');
 
 const PROJECT_TYPES = ['internal', 'external'];
 
@@ -64,6 +65,17 @@ function abort(result) {
   const err = new Error(result.message || result.error);
   err.result = result;
   throw err;
+}
+
+// S1 (ticket f9f34724): a provisioned role agent joins the
+// Project's default Workspace with a role assignment for each of
+// the Project's workflows — the same state the migration 036
+// backfill produces for pre-existing agents. Nothing enforces
+// membership yet (S2); this keeps the data model converged.
+async function joinDefaultWorkspace(client, { projectId, workspaceId, userId, roles }) {
+  const workflowIds = await workspaces.projectWorkflowIds(client, projectId);
+  await workspaces.addWorkspaceMember(client, workspaceId, userId);
+  await workspaces.addRoleAssignments(client, { workspaceId, workflowIds, userId, roles });
 }
 
 // A project chooses its workflow at creation (design doc ch. 19):
@@ -108,6 +120,13 @@ async function createProject(db, { actorId, actorRoles, name, description, type,
         [cleanName, cleanDescription, cleanType, cleanWorkflowId, String(actorId).trim()]
       );
       const project = rows[0];
+      // S1 (ticket f9f34724): the Project's default Workspace is
+      // created in the same transaction, for internal and external
+      // projects alike. Creator/human-admin membership follows the
+      // backfill rules; the existing creation response is unchanged.
+      const workspace = await workspaces.ensureDefaultWorkspace(client, {
+        projectId: project.id, createdBy: actorId,
+      });
       if (cleanType === 'internal') {
         return { ok: true, status: 201, project, agents: [] };
       }
@@ -136,8 +155,14 @@ async function createProject(db, { actorId, actorRoles, name, description, type,
           // Ticket 46af7899: the acting admin is recorded as the new
           // key's created_by (who issued it).
           createdBy: actorId,
+          // S1 (ticket f9f34724): the role agent's key is scoped to
+          // the Project's default Workspace.
+          workspaceId: workspace.id,
         });
         if (!created.ok) abort(created);
+        await joinDefaultWorkspace(client, {
+          projectId: project.id, workspaceId: workspace.id, userId: created.user.id, roles: [role],
+        });
         const doc = await onboarding.buildOnboardingDocument(client, { projectId: project.id, role });
         if (!doc.ok) abort(doc);
         agents.push({
@@ -243,6 +268,12 @@ async function updateProjectType(db, { actorId, actorRoles, projectId, type, ori
       if (missing.length === 0) {
         return { ok: true, status: 200, project: updated, agents: [] };
       }
+      // S1 (ticket f9f34724): provisioned role agents join the
+      // Project's default Workspace (created here when a pre-S1
+      // Project has none yet) and their keys are scoped to it.
+      const workspace = await workspaces.ensureDefaultWorkspace(client, {
+        projectId: updated.id, createdBy: actorId,
+      });
       // The project prompt bundle is built once per project and
       // shared by every role agent (it is project-level, not
       // role-level); each agent's package carries the same bundle.
@@ -264,8 +295,14 @@ async function updateProjectType(db, { actorId, actorRoles, projectId, type, ori
           // Ticket 46af7899: the acting admin is recorded as the new
           // key's created_by (who issued it).
           createdBy: actorId,
+          // S1 (ticket f9f34724): scope the key to the default
+          // Workspace, like project creation.
+          workspaceId: workspace.id,
         });
         if (!created.ok) abort(created);
+        await joinDefaultWorkspace(client, {
+          projectId: updated.id, workspaceId: workspace.id, userId: created.user.id, roles: [role],
+        });
         const doc = await onboarding.buildOnboardingDocument(client, { projectId: updated.id, role });
         if (!doc.ok) abort(doc);
         agents.push({
@@ -389,6 +426,16 @@ async function preprovisionProjectAgent(db, { actorId, actorRoles, projectId, ro
       createdBy: actorId,
     });
     if (!created.ok) return created;
+    // S1 (ticket f9f34724): the pre-provisioned agent joins the
+    // Project's default Workspace with its role assignment now; the
+    // key minted later at binding time is scoped by the backfill
+    // (or explicitly, once S3/S4 wire the binding flow).
+    const workspace = await workspaces.ensureDefaultWorkspace(client, {
+      projectId: project.id, createdBy: actorId,
+    });
+    await joinDefaultWorkspace(client, {
+      projectId: project.id, workspaceId: workspace.id, userId: created.user.id, roles: [role],
+    });
     return { ok: true, status: 201, user: created.user };
   });
 }
@@ -445,10 +492,21 @@ async function assignTicketProject(db, { actorId, actorRoles, ticketId, projectI
         return { ok: false, status: 400, error: 'unknown_project', message: `Unknown project: ${target}.` };
       }
     }
+    // S1 (ticket f9f34724): the ticket's Workspace follows its
+    // Project — the target Project's default Workspace, or NULL
+    // (legacy unscoped) when it goes back to uncategorized. A
+    // Project with no default Workspace yet leaves the ticket
+    // unscoped until the backfill runs; assignment never fails
+    // over Workspace bookkeeping in S1.
+    let workspaceId = null;
+    if (target) {
+      const workspace = await workspaces.defaultWorkspaceForProject(client, target);
+      workspaceId = workspace ? workspace.id : null;
+    }
     const { rows: updatedRows } = await client.query(
-      `UPDATE tickets SET project_id = $1, updated_at = CURRENT_TIMESTAMP
-       WHERE id = $2 RETURNING *`,
-      [target, ticket.id]
+      `UPDATE tickets SET project_id = $1, workspace_id = $2, updated_at = CURRENT_TIMESTAMP
+       WHERE id = $3 RETURNING *`,
+      [target, workspaceId, ticket.id]
     );
     return { ok: true, status: 200, ticket: updatedRows[0] };
   });
