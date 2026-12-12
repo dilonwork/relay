@@ -137,6 +137,7 @@ relay/
 │   ├── tickets.js        # ticket service: create / transition / history / claim queue
 │   ├── documents.js      # document service: file / list / categories / download
 │   ├── projects.js       # project service (internal/external, role agents on external creation)
+│   ├── workspaces.js     # Workspace service: default Workspace provisioning, membership, workflow-scoped role assignments, actor context, backfill verification
 │   ├── onboarding.js     # onboarding packages: live doc from the project's chosen workflow + role definitions, project prompt bundle; agent-readable operating rules and own onboarding
 │   ├── operatingRules.js # standing operating rules: the single source for the onboarding doc and the prompt bundle
 │   ├── publicUrl.js      # public base URL resolution (explicit > PUBLIC_URL env > request origin > localhost default)
@@ -147,6 +148,7 @@ relay/
 │   ├── stateMachine.test.js
 │   ├── tickets.test.js
 │   ├── projects.test.js
+│   ├── workspaces.test.js
 │   ├── onboarding.test.js
 │   ├── operatingRules.test.js
 │   ├── publicUrl.test.js
@@ -161,7 +163,7 @@ relay/
 │   ├── viewHash.test.js
 │   └── migrations.test.js
 ├── db/
-│   └── migrations/       # schema as SQL migrations (001-035)
+│   └── migrations/       # schema as SQL migrations (001-036)
 ├── doc/
 │   └── design.md         # design document (Traditional Chinese)
 ├── screenshots/          # README screenshots (see screenshots/README.md)
@@ -188,8 +190,9 @@ The backend needs a PostgreSQL database (default name `relay`, see
 `.env.example`). Creating that database is a separate deployment step and is
 not done by the code in this repo; the server creates the `tickets`,
 `ticket_transitions`, `users`, `sessions`, `api_keys`, `projects`,
-`monitor_reminders`, `workflows` and `tasks` tables itself on startup (migrations
-`db/migrations/001-035`). The `tasks` table holds the Task sub-dimension
+`monitor_reminders`, `workflows`, `tasks`, `workspaces`,
+`workspace_members` and `workspace_role_assignments` tables itself on startup (migrations
+`db/migrations/001-036`). The `tasks` table holds the Task sub-dimension
 under Tickets: leaders decompose a ticket into Tasks (Pending / In
 Progress / Completed), engineers update Task statuses, and the ticket
 detail and list payloads carry `task_completed` / `task_total`.
@@ -334,8 +337,8 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-748 tests in total: state machine 22, tickets 96, tasks 12, projects 33, onboarding 47, agent-readable operating rules 13, public base URL 5, auth 32,
-admin 8, API keys 10, monitor 18, workflows 34, quick-create builder 12, documents 36, document tickets 16, document render 18, gantt helpers 35, admin nav 5, view hash 8, migrations 52, role lists 6, title bar 11, dashboard redesign 17, ticket detail redesign 20, projects redesign 22, tickets list redesign 24, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 7, admin users 3, theme tints 12, new ticket redesign 11, admin overview redesign 9, admin users redesign 11.
+768 tests in total: state machine 22, tickets 96, tasks 12, projects 37, workspaces 9, onboarding 47, agent-readable operating rules 13, public base URL 5, auth 35,
+admin 8, API keys 10, monitor 18, workflows 34, quick-create builder 12, documents 36, document tickets 16, document render 18, gantt helpers 35, admin nav 5, view hash 8, migrations 56, role lists 6, title bar 11, dashboard redesign 17, ticket detail redesign 20, projects redesign 22, tickets list redesign 24, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 7, admin users 3, theme tints 12, new ticket redesign 11, admin overview redesign 9, admin users redesign 11.
 
 ## Accounts & authentication
 
@@ -679,6 +682,22 @@ each sub-page owns its own form state and handlers.
   (the old agent stays deactivated; the flip never reactivates it).
   See the design doc, ch. 18.
 - **YouTube Video Production project:** a new external project (ticket c6bf9e9a) with a dedicated 7-state workflow (see the Workflows section). Six role agents are auto-provisioned — pm, engineer, video_producer, reviewer, ui_ux, deployer — where the YouTube producer / scriptwriter / designer / publisher map to pm / engineer / ui_ux / deployer. Dylan (admin) creates the project via the Admin UI; the six API keys are shown once at creation. See the design doc, ch. 44.
+- **Workspaces:** a Project is a flow template that can hold multiple
+  Workspaces (ticket f9f34724, S1 of the Workspace chain). Every
+  Project has exactly one default Workspace — created in the same
+  transaction as the Project, and backfilled by migration 036 for
+  existing Projects, inheriting their tickets, documents, project
+  agents and key scope; NULL-project tickets/documents stay
+  legacy-unscoped. Human admins are members of every default
+  Workspace; role permissions are workflow-scoped assignments
+  (workspace + workflow + user + role), so the same role in two
+  workflows is two assignments that never substitute for each other.
+  Provisioned agent keys are scoped to their Project's default
+  Workspace, and the authenticated actor context carries memberships,
+  role assignments and key scope. S1 is behavior-preserving —
+  visibility/role enforcement (cross-Workspace access answers 404) is
+  S2, multi-workflow provisioning and version pinning S3, management
+  UI/API S4. See the design doc, ch. 45.
 - **Single-project view:** the ticket list has a project filter (all
   projects / uncategorized / one project). Picking a project shows only
   its tickets, with a one-line chip in the toolbar — the project name

@@ -24,7 +24,14 @@ class FakeDb {
     // unassigns tickets but never touches the audit rows.
     this.tickets = [];
     this.transitions = [];
+    // Projects/workflows, for createAgent into a Project (S1
+    // Workspace provisioning reads them).
+    this.projects = [];
+    this.workflows = [];
     this.seq = 0;
+    this.workspaces = [];
+    this.workspaceMembers = [];
+    this.workspaceRoleAssignments = [];
   }
 
   _norm(sql) {
@@ -92,6 +99,7 @@ class FakeDb {
         key_hash: params[2],
         key_prefix: params[3],
         created_by: params[4] ?? null,
+        workspace_id: params[5] ?? null,
         created_at: new Date().toISOString(),
         last_used_at: null,
         revoked_at: null,
@@ -134,7 +142,8 @@ class FakeDb {
       return { rows: [...byUser.values()] };
     }
     if (sql.startsWith('SELECT * FROM projects WHERE id = $1')) {
-      return { rows: [] };
+      const p = this.projects.find((x) => x.id === params[0]);
+      return { rows: p ? [{ ...p }] : [] };
     }
     if (sql.startsWith('UPDATE users SET password_hash')) {
       const u = this.users.find((x) => x.id === params[1]);
@@ -191,11 +200,83 @@ class FakeDb {
       if (u) this.users = this.users.filter((x) => x.id !== params[0]);
       return { rows: u ? [{ ...u, roles: [...u.roles] }] : [] };
     }
+    // Workspace tables (ticket f9f34724, S1): default Workspace
+    // provisioning, membership, workflow-scoped role assignments,
+    // and the actor-context reads behind requireAuth.
+    if (sql.startsWith('SELECT * FROM workspaces WHERE project_id = $1 AND is_default')) {
+      const w = this.workspaces.find((x) => x.project_id === params[0] && x.is_default);
+      return { rows: w ? [{ ...w }] : [] };
+    }
+    if (sql.startsWith('SELECT * FROM workspaces WHERE id = $1')) {
+      const w = this.workspaces.find((x) => x.id === params[0]);
+      return { rows: w ? [{ ...w }] : [] };
+    }
+    if (sql.startsWith('INSERT INTO workspaces')) {
+      // ON CONFLICT DO NOTHING: one default Workspace per Project.
+      if (this.workspaces.some((x) => x.project_id === params[0] && x.is_default)) {
+        return { rows: [] };
+      }
+      const w = {
+        id: `test-workspace-${++this.seq}`,
+        project_id: params[0],
+        name: 'Default',
+        is_default: true,
+        created_by: params[1] ?? null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      };
+      this.workspaces.push(w);
+      return { rows: [{ ...w }] };
+    }
+    if (sql.startsWith('SELECT wf.id FROM workflows wf')) {
+      const project = (this.projects || []).find((p) => p.id === params[0]);
+      if (!project) return { rows: [] };
+      return {
+        rows: (this.workflows || [])
+          .filter((wf) => wf.project_id === project.id || wf.id === project.workflow_id)
+          .map((wf) => ({ id: wf.id })),
+      };
+    }
+    if (sql.startsWith("SELECT * FROM users WHERE kind = 'human'")) {
+      return {
+        rows: this.users
+          .filter((u) => u.kind === 'human' && u.roles.includes('admin'))
+          .map((u) => ({ ...u, roles: [...u.roles] })),
+      };
+    }
+    if (sql.startsWith('INSERT INTO workspace_members')) {
+      if (!this.workspaceMembers.some((m) => m.workspace_id === params[0] && m.user_id === params[1])) {
+        this.workspaceMembers.push({
+          workspace_id: params[0], user_id: params[1], joined_at: new Date().toISOString(),
+        });
+      }
+      return { rows: [] };
+    }
+    if (sql.startsWith('INSERT INTO workspace_role_assignments')) {
+      const row = { workspace_id: params[0], workflow_id: params[1], user_id: params[2], role: params[3] };
+      if (!this.workspaceRoleAssignments.some((a) => a.workspace_id === row.workspace_id
+        && a.workflow_id === row.workflow_id && a.user_id === row.user_id && a.role === row.role)) {
+        this.workspaceRoleAssignments.push(row);
+      }
+      return { rows: [] };
+    }
+    if (sql.startsWith('SELECT w.id AS workspace_id')) {
+      return {
+        rows: this.workspaceMembers
+          .filter((m) => m.user_id === params[0])
+          .map((m) => this.workspaces.find((x) => x.id === m.workspace_id))
+          .filter(Boolean)
+          .map((w) => ({ workspace_id: w.id, project_id: w.project_id, name: w.name, is_default: w.is_default })),
+      };
+    }
+    if (sql.startsWith('SELECT workspace_id, workflow_id, role FROM workspace_role_assignments')) {
+      return { rows: this.workspaceRoleAssignments.filter((a) => a.user_id === params[0]).map((a) => ({ ...a })) };
+    }
     throw new Error(`FakeDb: unhandled query: ${sql}`);
   }
 
   async withTransaction(fn) {
-    const snap = JSON.stringify({ users: this.users, sessions: this.sessions, apiKeys: this.apiKeys, tickets: this.tickets, transitions: this.transitions });
+    const snap = JSON.stringify({ users: this.users, sessions: this.sessions, apiKeys: this.apiKeys, workspaces: this.workspaces, workspaceMembers: this.workspaceMembers, workspaceRoleAssignments: this.workspaceRoleAssignments, tickets: this.tickets, transitions: this.transitions });
     try {
       return await fn(this);
     } catch (err) {
@@ -203,6 +284,9 @@ class FakeDb {
       this.users = restored.users;
       this.sessions = restored.sessions;
       this.apiKeys = restored.apiKeys;
+      this.workspaces = restored.workspaces;
+      this.workspaceMembers = restored.workspaceMembers;
+      this.workspaceRoleAssignments = restored.workspaceRoleAssignments;
       this.tickets = restored.tickets;
       this.transitions = restored.transitions;
       throw err;
@@ -842,6 +926,80 @@ async function main() {
     });
     assert.equal(withActor.ok, true, JSON.stringify(withActor));
     assert.equal(db.apiKeys[2].created_by, admin.user.id, 'createAgent records the actor');
+  });
+
+  await ok('S1: createAgent into a Project joins its default Workspace and scopes the key (ticket f9f34724)', async () => {
+    const db = new FakeDb();
+    const admin = await auth.createUser(db, {
+      username: 'dylan', password: 'correct horse battery staple', displayName: 'Dylan', roles: ['admin', 'pm'],
+    });
+    db.projects.push({ id: 'proj-1', name: 'Relay', workflow_id: 'wf-default' });
+    db.workflows.push({ id: 'wf-default', project_id: null, name: 'Default' });
+    const created = await auth.createAgent(db, {
+      username: 'relay-engineer', displayName: 'Relay Engineer', role: 'engineer',
+      projectId: 'proj-1', actorId: admin.user.id,
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    assert.equal(db.workspaces.length, 1, 'default Workspace provisioned');
+    const ws = db.workspaces[0];
+    assert.equal(ws.project_id, 'proj-1');
+    assert.equal(ws.is_default, true);
+    assert.equal(db.apiKeys[0].workspace_id, ws.id, 'first key is scoped to the default Workspace');
+    const memberIds = db.workspaceMembers.map((m) => m.user_id).sort();
+    assert.deepEqual(memberIds, [admin.user.id, created.user.id].sort(),
+      'human admin and the new agent are members');
+    const agentAssignments = db.workspaceRoleAssignments.filter((a) => a.user_id === created.user.id);
+    assert.deepEqual(agentAssignments.map((a) => [a.workflow_id, a.role]), [['wf-default', 'engineer']]);
+    const adminAssignments = db.workspaceRoleAssignments.filter((a) => a.user_id === admin.user.id);
+    assert.deepEqual(adminAssignments.map((a) => a.role), ['pm'], 'admin is an account role, never an assignment');
+  });
+
+  await ok('S1: requireAuth attaches the actor context; a scoped key carries its Workspace (ticket f9f34724)', async () => {
+    const db = new FakeDb();
+    db.projects.push({ id: 'proj-1', name: 'Relay', workflow_id: 'wf-default' });
+    db.workflows.push({ id: 'wf-default', project_id: null, name: 'Default' });
+    const created = await auth.createAgent(db, {
+      username: 'relay-engineer', displayName: 'Relay Engineer', role: 'engineer', projectId: 'proj-1',
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    const middleware = auth.requireAuth(db);
+    const req = { headers: { 'x-api-key': created.key } };
+    const res = fakeRes();
+    let nextCalled = false;
+    await middleware(req, res, () => { nextCalled = true; });
+    assert.equal(nextCalled, true);
+    assert.equal(req.authType, 'api_key');
+    assert.equal(req.actor.user_id, created.user.id);
+    assert.equal(req.actor.key_workspace_id, db.workspaces[0].id, 'key scope reaches the actor context');
+    assert.equal(req.actor.memberships.length, 1);
+    assert.equal(req.actor.memberships[0].workspace_id, db.workspaces[0].id);
+    assert.deepEqual(req.actor.role_assignments.map((a) => a.role), ['engineer']);
+    // authenticateApiKey still returns just the user (compat), and
+    // the record form exposes the scope.
+    const who = await auth.authenticateApiKey(db, created.key);
+    assert.equal(who.username, 'relay-engineer');
+    const record = await auth.authenticateApiKeyRecord(db, created.key);
+    assert.equal(record.keyWorkspaceId, db.workspaces[0].id);
+  });
+
+  await ok('S1: createApiKey validates an explicit Workspace scope (ticket f9f34724)', async () => {
+    const db = new FakeDb();
+    const agent = await auth.createUser(db, {
+      username: 'agent-1', displayName: 'Agent One', roles: ['engineer'], kind: 'agent',
+    });
+    const bad = await auth.createApiKey(db, { userId: agent.user.id, name: '', workspaceId: 'no-such-workspace' });
+    assert.equal(bad.ok, false);
+    assert.equal(bad.status, 400);
+    assert.equal(bad.error, 'unknown_workspace');
+    assert.equal(db.apiKeys.length, 0, 'the rejected key was not stored');
+    db.workspaces.push({
+      id: 'ws-1', project_id: 'proj-1', name: 'Default', is_default: true, created_by: 'system',
+    });
+    const scoped = await auth.createApiKey(db, { userId: agent.user.id, name: '', workspaceId: 'ws-1' });
+    assert.equal(scoped.ok, true, JSON.stringify(scoped));
+    assert.equal(scoped.key.workspace_id, 'ws-1');
+    const unscoped = await auth.createApiKey(db, { userId: agent.user.id, name: '' });
+    assert.equal(unscoped.key.workspace_id, null, 'omitted scope stays legacy-unscoped until backfill');
   });
 
   console.log(`\n${passed} auth service tests passed.`);

@@ -76,6 +76,14 @@
 // 013 seed UPDATE would fail on the second run (column does not
 // exist) and block 011-021. The CREATE TABLE columns stay: a fresh
 // database needs them so 020's backfill can read them.
+// Migration 036 adds Workspaces (ticket f9f34724, S1): workspaces
+// (exactly one default per Project, partial unique index),
+// workspace_members, workspace_role_assignments (role CHECK of the
+// 11 workflow roles only), and nullable workspace_id FKs on
+// tickets/documents/api_keys, plus the idempotent backfill — one
+// default Workspace per Project inheriting its tickets, documents,
+// members, role assignments and scoped keys; NULL-project rows stay
+// legacy-unscoped. Behavior-preserving: enforcement is S2.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -896,6 +904,86 @@ async function main() {
     const inserted = JSON.parse(m[1]);
     const builtin = BUILTIN_DEFINITION.transitions.find((t) => t.from === 'pending_dev' && t.to === 'decomposing');
     assert.deepEqual(inserted, builtin, '031: the inserted transition must equal the built-in one');
+  });
+
+  await ok('migration 036 creates workspaces with exactly one default per Project (ticket f9f34724)', async () => {
+    const sql = readMigration('036_add_workspaces.sql');
+    assert.ok(sql.includes('CREATE TABLE IF NOT EXISTS workspaces'), '036: must create workspaces idempotently');
+    assert.ok(sql.includes('project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE'),
+      '036: a Workspace belongs to one Project and dies with it');
+    assert.ok(sql.includes('is_default BOOLEAN NOT NULL DEFAULT false'), '036: must carry is_default');
+    assert.ok(sql.includes('CREATE UNIQUE INDEX IF NOT EXISTS idx_workspaces_one_default'),
+      '036: exactly one default per Project must be enforced');
+    assert.ok(sql.includes('ON workspaces (project_id) WHERE is_default'),
+      '036: the one-default index must be partial on is_default');
+    assert.ok(sql.includes('CREATE UNIQUE INDEX IF NOT EXISTS idx_workspaces_project_name'),
+      '036: Workspace names must be unique within a Project');
+    assert.ok(sql.includes('f9f34724'), '036: header must name this ticket');
+  });
+
+  await ok('migration 036 creates membership and workflow-scoped role assignments (ticket f9f34724)', async () => {
+    const sql = readMigration('036_add_workspaces.sql');
+    assert.ok(sql.includes('CREATE TABLE IF NOT EXISTS workspace_members'), '036: must create workspace_members');
+    assert.ok(sql.includes('PRIMARY KEY (workspace_id, user_id)'), '036: membership pair must be unique');
+    assert.ok(sql.includes('CREATE TABLE IF NOT EXISTS workspace_role_assignments'),
+      '036: must create workspace_role_assignments');
+    assert.ok(sql.includes('PRIMARY KEY (workspace_id, workflow_id, user_id, role)'),
+      '036: the assignment tuple must be unique — the same role in two workflows is two rows');
+    // The role CHECK allows exactly the 11 workflow roles: guest and
+    // admin are account roles, never workflow-scoped assignments.
+    const m = sql.match(/CHECK \(role IN \(([^)]*)\)\)/);
+    assert.ok(m, '036: assignments must carry a role CHECK');
+    const roles = m[1].split(',').map((s) => s.trim().replace(/^'|'$/g, ''));
+    assert.deepEqual([...roles].sort(), [...ROLES].sort(),
+      '036: assignment role CHECK must be exactly the 11 workflow roles');
+  });
+
+  await ok('migration 036 adds nullable workspace_id FKs to tickets, documents and api_keys (ticket f9f34724)', async () => {
+    const sql = readMigration('036_add_workspaces.sql');
+    for (const table of ['tickets', 'documents', 'api_keys']) {
+      assert.ok(sql.includes(`ALTER TABLE ${table}`), `036: must alter ${table}`);
+      assert.ok(sql.includes('ADD COLUMN IF NOT EXISTS workspace_id UUID REFERENCES workspaces(id) ON DELETE SET NULL'),
+        `036: ${table}.workspace_id must be a nullable FK that unlinks on Workspace delete`);
+      assert.ok(sql.includes(`CREATE INDEX IF NOT EXISTS idx_${table}_workspace ON ${table} (workspace_id)`),
+        `036: ${table}.workspace_id must be indexed`);
+    }
+  });
+
+  await ok('migration 036 backfills defaults, rows, members, assignments and key scope idempotently (ticket f9f34724)', async () => {
+    const sql = readMigration('036_add_workspaces.sql');
+    // One default Workspace per existing Project, only where missing.
+    assert.ok(sql.includes('INSERT INTO workspaces (project_id, name, is_default, created_by)'),
+      '036: must backfill a default Workspace per Project');
+    assert.ok(sql.includes('WHERE NOT EXISTS ('), '036: default backfill must only create where missing');
+    // Tickets/documents move only when they have a project and no
+    // Workspace yet; NULL-project rows stay legacy-unscoped.
+    assert.ok(sql.includes('UPDATE tickets t'), '036: must backfill tickets.workspace_id');
+    assert.ok(sql.includes('UPDATE documents d'), '036: must backfill documents.workspace_id');
+    assert.ok(sql.includes('t.project_id IS NOT NULL') && sql.includes('t.workspace_id IS NULL'),
+      '036: ticket backfill must skip legacy NULL-project rows and never move assigned rows');
+    assert.ok(sql.includes('d.project_id IS NOT NULL') && sql.includes('d.workspace_id IS NULL'),
+      '036: document backfill must skip legacy NULL-project rows and never move assigned rows');
+    // Membership: project-assigned users plus human admins everywhere.
+    assert.ok(sql.includes('INSERT INTO workspace_members (workspace_id, user_id)'),
+      '036: must backfill membership');
+    assert.ok(sql.includes("u.kind = 'human' AND 'admin' = ANY (u.roles)"),
+      '036: human admins must join every default Workspace (decision 2)');
+    // Assignments cover owned workflows plus the chosen workflow.
+    assert.ok(sql.includes('INSERT INTO workspace_role_assignments (workspace_id, workflow_id, user_id, role)'),
+      '036: must backfill role assignments');
+    assert.ok(sql.includes('wf.project_id = p.id OR wf.id = p.workflow_id'),
+      '036: assignments must cover owned workflows plus the chosen workflow');
+    assert.ok(sql.includes('unnest(u.roles)'), '036: assignments derive from users.roles');
+    // Key scope: owner's project default; owner without a project
+    // stays NULL-scope. Key values never change.
+    assert.ok(sql.includes('UPDATE api_keys k'), '036: must scope existing api_keys');
+    assert.ok(sql.includes('k.workspace_id IS NULL'), '036: key backfill must only touch unscoped keys');
+    assert.ok(!sql.includes('key_hash'), '036: key values/hashes must never be touched');
+    // Idempotence: every INSERT backfill is conflict-safe.
+    const inserts = sql.match(/INSERT INTO (workspaces|workspace_members|workspace_role_assignments)/g) || [];
+    const conflicts = sql.match(/ON CONFLICT DO NOTHING/g) || [];
+    assert.ok(conflicts.length >= inserts.length,
+      '036: every backfill INSERT must be ON CONFLICT DO NOTHING so re-running is a no-op');
   });
 
   console.log(`\n${passed} migration tests passed.`);

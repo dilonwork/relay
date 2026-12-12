@@ -16,6 +16,7 @@
 // server/database.js (db.query / db.withTransaction); tests inject an
 // in-memory fake, so no live database is needed.
 const crypto = require('crypto');
+const workspaces = require('./workspaces');
 
 const WORKFLOW_ROLES = ['pm', 'leader', 'engineer', 'reviewer', 'tester', 'deployer', 'ui_ux', 'video_producer', 'planner', 'worker', 'reporter'];
 // Account kinds (ticket 0f26169c): 'human' accounts sign in with a
@@ -230,7 +231,14 @@ async function createUser(db, { username, password, displayName, roles, kind, pr
 // createdBy (ticket 46af7899): the acting admin who issues the
 // key, recorded as api_keys.created_by. Omitted, the key is
 // recorded without an issuer (the key still issues fine).
-async function createAgentTx(client, { username, displayName, role, roles, projectId, skipKey, createdBy }) {
+//
+// workspaceId (ticket f9f34724, S1): the Workspace the key is
+// scoped to (api_keys.workspace_id). A scoped key restricts its
+// actor to that Workspace even if the user is a member of several
+// (enforced in S2). Omitted, the key is legacy-unscoped (NULL)
+// until the migration 036 backfill scopes it to the default
+// Workspace of the owner's project on the next startup.
+async function createAgentTx(client, { username, displayName, role, roles, projectId, skipKey, createdBy, workspaceId }) {
   // Accept either the legacy single `role` (external project creation)
   // or the `roles` array (Admin create-agent form). No validation here:
   // the caller (createAgent, or a flow that supplies valid roles by
@@ -243,7 +251,7 @@ async function createAgentTx(client, { username, displayName, role, roles, proje
   if (skipKey) {
     return { ok: true, status: 201, user: created.user };
   }
-  const key = await createApiKey(client, { userId: created.user.id, name: `${created.user.username} key`, createdBy });
+  const key = await createApiKey(client, { userId: created.user.id, name: `${created.user.username} key`, createdBy, workspaceId });
   if (!key.ok) return key;
   return { ok: true, status: 201, user: created.user, key: key.key.key };
 }
@@ -272,9 +280,31 @@ async function createAgent(db, { username, displayName, role, roles, projectId, 
       return { ok: false, status: 400, error: 'unknown_project', message: `Unknown project: ${cleanProjectId}.` };
     }
   }
-  return db.withTransaction(async (client) => createAgentTx(client, {
-    username, displayName, roles: roleList, projectId: cleanProjectId, createdBy: actorId,
-  }));
+  return db.withTransaction(async (client) => {
+    // S1 (ticket f9f34724): an agent created into a Project joins
+    // its default Workspace with role assignments for the Project's
+    // workflows, and its first key is scoped to that Workspace —
+    // the same state the migration 036 backfill produces for
+    // pre-existing agents. A Project with no default Workspace yet
+    // (backfill not run) provisions one here.
+    let workspaceId = null;
+    if (cleanProjectId) {
+      const workspace = await workspaces.ensureDefaultWorkspace(client, {
+        projectId: cleanProjectId, createdBy: actorId,
+      });
+      workspaceId = workspace.id;
+    }
+    const created = await createAgentTx(client, {
+      username, displayName, roles: roleList, projectId: cleanProjectId, createdBy: actorId, workspaceId,
+    });
+    if (!created.ok || !workspaceId) return created;
+    const workflowIds = await workspaces.projectWorkflowIds(client, cleanProjectId);
+    await workspaces.addWorkspaceMember(client, workspaceId, created.user.id);
+    await workspaces.addRoleAssignments(client, {
+      workspaceId, workflowIds, userId: created.user.id, roles: roleList,
+    });
+    return created;
+  });
 }
 
 // First-run setup: only when the users table is empty. Creates the first
@@ -481,6 +511,9 @@ function apiKeyPrefix(key) {
 // that were never resolved (create / revoke responses) or whose issuer
 // is gone (old rows, deleted admin), which the key page renders as
 // "unknown".
+// workspace_id is the key's Workspace scope (ticket f9f34724, S1):
+// null means legacy-unscoped (the owner's project has no default
+// Workspace yet, or the owner has no project).
 function publicApiKey(row) {
   if (!row) return null;
   return {
@@ -488,6 +521,7 @@ function publicApiKey(row) {
     user_id: row.user_id,
     name: row.name,
     key_prefix: row.key_prefix,
+    workspace_id: row.workspace_id ?? null,
     created_by: row.created_by ?? null,
     created_by_name: row.created_by_name ?? null,
     created_at: row.created_at,
@@ -496,7 +530,7 @@ function publicApiKey(row) {
   };
 }
 
-async function createApiKey(db, { userId, name, createdBy }) {
+async function createApiKey(db, { userId, name, createdBy, workspaceId }) {
   const user = await findUserById(db, userId);
   if (!user) {
     return { ok: false, status: 404, error: 'user_not_found', message: 'User not found.' };
@@ -524,10 +558,22 @@ async function createApiKey(db, { userId, name, createdBy }) {
   if (cleanName.length > MAX_API_KEY_NAME_LENGTH) {
     return { ok: false, status: 400, error: 'bad_request', message: `Key name must be at most ${MAX_API_KEY_NAME_LENGTH} characters.` };
   }
+  // workspaceId (ticket f9f34724, S1): the Workspace this key is
+  // scoped to. When provided, the Workspace must exist (a clean
+  // 400 beats the FK's 500); omitted, the key is legacy-unscoped
+  // until the migration 036 backfill scopes it on the next startup.
+  let scopeWorkspaceId = null;
+  if (workspaceId !== undefined && workspaceId !== null && String(workspaceId).trim() !== '') {
+    const workspace = await workspaces.getWorkspace(db, String(workspaceId).trim());
+    if (!workspace) {
+      return { ok: false, status: 400, error: 'unknown_workspace', message: `Unknown workspace: ${String(workspaceId).trim()}.` };
+    }
+    scopeWorkspaceId = workspace.id;
+  }
   const fullKey = newApiKey();
   const { rows } = await db.query(
-    'INSERT INTO api_keys (user_id, name, key_hash, key_prefix, created_by) VALUES ($1, $2, $3, $4, $5) RETURNING *',
-    [user.id, cleanName, hashPassword(fullKey), apiKeyPrefix(fullKey), issuerId]
+    'INSERT INTO api_keys (user_id, name, key_hash, key_prefix, created_by, workspace_id) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *',
+    [user.id, cleanName, hashPassword(fullKey), apiKeyPrefix(fullKey), issuerId, scopeWorkspaceId]
   );
   // The full key is returned exactly once, here. It is never stored.
   return { ok: true, status: 201, key: { ...publicApiKey(rows[0]), key: fullKey } };
@@ -592,10 +638,12 @@ async function revokeApiKey(db, keyId) {
   return { ok: true, status: 200, key: publicApiKey(updated[0]) };
 }
 
-// Resolve an API key to its user, or null. Revocation and deactivation
-// are checked on every call: a revoked key, or a key whose account is
-// deactivated, authenticates nothing.
-async function authenticateApiKey(db, key) {
+// Resolve an API key to its user and Workspace scope, or null.
+// Revocation and deactivation are checked on every call: a revoked
+// key, or a key whose account is deactivated, authenticates
+// nothing. keyWorkspaceId is the key's scope (ticket f9f34724, S1):
+// null for a legacy-unscoped key.
+async function authenticateApiKeyRecord(db, key) {
   if (!key || typeof key !== 'string') return null;
   const { rows } = await db.query(
     'SELECT * FROM api_keys WHERE key_prefix = $1 AND revoked_at IS NULL',
@@ -627,7 +675,14 @@ async function authenticateApiKey(db, key) {
   } catch (err) {
     // Ignore: last_used_at is informational only.
   }
-  return publicUser(user);
+  return { user: publicUser(user), keyWorkspaceId: matched.workspace_id || null };
+}
+
+// Resolve an API key to its user, or null (scope-discarding wrapper
+// kept for existing callers).
+async function authenticateApiKey(db, key) {
+  const record = await authenticateApiKeyRecord(db, key);
+  return record ? record.user : null;
 }
 
 function parseApiKey(req) {
@@ -638,19 +693,31 @@ function parseApiKey(req) {
 
 // Resolve the caller by session token first, then by API key. Either
 // credential resolves to the same user and roles; downstream role and
-// self-work checks cannot tell which one was used.
+// self-work checks cannot tell which one was used. The result also
+// carries the actor context (ticket f9f34724, S1): Workspace
+// memberships, workflow-scoped role assignments, and the API key's
+// Workspace scope (null for a session or a legacy-unscoped key).
+// S1 exposes the context without enforcing it; S2 enforces.
 async function authenticateAny(db, req) {
   const sessionUser = await authenticate(db, parseBearerToken(req));
-  if (sessionUser) return { user: sessionUser, authType: 'session' };
-  const keyUser = await authenticateApiKey(db, parseApiKey(req));
-  if (keyUser) return { user: keyUser, authType: 'api_key' };
+  if (sessionUser) {
+    const actor = await workspaces.resolveActorContext(db, sessionUser, null);
+    return { user: sessionUser, authType: 'session', actor };
+  }
+  const record = await authenticateApiKeyRecord(db, parseApiKey(req));
+  if (record) {
+    const actor = await workspaces.resolveActorContext(db, record.user, record.keyWorkspaceId);
+    return { user: record.user, authType: 'api_key', actor };
+  }
   return null;
 }
 
 // Express middleware: every route after this point requires a valid
 // session or API key. Attaches req.user (public user), req.authType
-// ('session' | 'api_key') and req.token (session token, or null when the
-// caller authenticated with an API key).
+// ('session' | 'api_key'), req.token (session token, or null when the
+// caller authenticated with an API key) and req.actor (the Workspace
+// actor context: memberships, workflow-scoped role assignments, key
+// scope — exposed in S1, enforced in S2).
 function requireAuth(db) {
   return async (req, res, next) => {
     try {
@@ -660,6 +727,7 @@ function requireAuth(db) {
       }
       req.user = resolved.user;
       req.authType = resolved.authType;
+      req.actor = resolved.actor;
       req.token = parseBearerToken(req);
       return next();
     } catch (err) {
@@ -708,6 +776,7 @@ module.exports = {
   logout,
   authenticate,
   authenticateApiKey,
+  authenticateApiKeyRecord,
   authenticateAny,
   parseBearerToken,
   parseApiKey,

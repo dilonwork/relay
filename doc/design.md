@@ -64,6 +64,7 @@ Tickets carry project development work through a pipeline: the PM creates a requ
 42. Leader Return from Pending Dev, and No History Row for Rejected Transitions
 43. Developer ID on the Stored Default Workflow: Pickup, Self-Check, Return, and Backfill
 44. YouTube Video Production Project: Dedicated Workflow
+45. Workspaces: Schema, Default Backfill, Membership, Workflow-Scoped Roles, Scoped Keys (S1)
 - Appendix A State Code Reference
 - Appendix B Ticket Lifecycle Example
 
@@ -2221,3 +2222,203 @@ The canonical copy is `doc/youtube-video-production-workflow.json` — the JSON 
 - `server/workflows.test.js` (+1 test, now 34): loads `doc/youtube-video-production-workflow.json`, runs `validateWorkflowDefinition` on it (must return ok), and asserts the structure: 7 states in chain order, `topic_selection` the only start, `published` the only terminal (role null), 7 transitions (the 6-step linear chain, all `forward`, plus the `review -> video_production` return with `requiresReason` true and role `reviewer`), platform roles only (no `producer` / `scriptwriter` / `designer` / `publisher` as role values), no filming state, and the avatar intro in `video_production`'s responsibilities.
 - Full suite 734 tests pass (733 baseline + 1 new); `vite build` passes.
 - Not verified: the Admin UI creation of the project and workflow, and the six agents' onboarding (admin-only; Dylan creates them).
+
+---
+
+## 45. Workspaces: Schema, Default Backfill, Membership, Workflow-Scoped Roles, Scoped Keys (S1)
+
+Ticket f9f34724, the first of a five-ticket chain (S1 schema/backfill,
+S2 enforcement, S3 multi-workflow provisioning and version pinning,
+S4 management UI/API, S5 YouTube merge migration). The architecture
+(Dylan-approved 2026-12-12): a Project is a flow template that can
+hold multiple Workspaces; an agent sees and claims only its own
+Workspace's tickets; existing Projects get an auto-created default
+Workspace holding their current tickets, agents and documents; other
+joiners create their own Workspace. Role permissions are
+workflow-scoped (a topic-selection PM and a production PM are both
+`pm` but cannot act for each other). Workflows get version pinning
+(S3). A Project maintainer by default cannot see other Workspaces'
+private tickets.
+
+S1 is behavior-preserving: schema, backfill, membership,
+workflow-scoped role assignments, scoped keys and the actor context
+exist, but no endpoint changes behavior — visibility/role enforcement
+(404 for cross-Workspace access, never 403; lists and counts exclude
+other Workspaces) is S2.
+
+### Locked decisions carried by the chain
+
+1. Legacy NULL-project tickets/documents keep `workspace_id` NULL and
+   today's visibility; new tickets under a Project always resolve to
+   a Workspace (S2).
+2. Existing human admins are backfilled as members of every default
+   Workspace; the maintainer restriction applies to non-members from
+   S2.
+3. No admin break-glass: a non-member admin/maintainer gets the same
+   404 as anyone else.
+4. Cross-Workspace direct-ID access is 404, never 403; lists/counts
+   exclude other Workspaces with no leakage.
+5. Workflow versioning: `workflow_versions` snapshots, a Workspace
+   pin per workflow, ticket snapshots `workflow_version`; publishing
+   changes nothing existing; upgrading affects new tickets only (S3).
+6. A scoped key restricts the actor to that Workspace. Existing keys
+   are backfilled to the default Workspace of the owner's project;
+   owner-has-no-project keys are reported in verification output and
+   restricted to legacy-unscoped in S2 until scoped. Key values never
+   change in S1/S5.
+7. A merged/archived Project rejects new tickets (S5); existing ones
+   stay readable for audit.
+8. English-only; develop branch; README/design sync in the same
+   delivery; no secret values in code, docs, logs or tickets.
+
+### Schema (migration 036)
+
+- `workspaces`: `id`, `project_id` (FK, cascade), `name` (unique per
+  Project), `is_default`, `created_by` (free text, like
+  `projects.created_by`), timestamps. Exactly one default per Project
+  is enforced by the partial unique index
+  `idx_workspaces_one_default ON workspaces (project_id) WHERE
+  is_default`.
+- `workspace_members`: primary key `(workspace_id, user_id)`, both
+  FKs cascade, `joined_at`.
+- `workspace_role_assignments`: primary key `(workspace_id,
+  workflow_id, user_id, role)`; the role CHECK allows exactly the 11
+  workflow roles — `guest` and `admin` are account roles and never
+  become assignments. The same role in two workflows is two rows and
+  the two are never interchangeable.
+- `tickets.workspace_id`, `documents.workspace_id`,
+  `api_keys.workspace_id`: nullable FKs (`ON DELETE SET NULL`, so
+  deleting a Workspace unlinks rows instead of deleting them), each
+  indexed. NULL means legacy-unscoped.
+
+### Backfill (migration 036, idempotent)
+
+Migrations run on every startup (`initDb`), so every backfill
+statement is ensure-style: `ON CONFLICT DO NOTHING`, or an UPDATE
+guarded by `workspace_id IS NULL`. Re-running is a no-op and never
+moves an assigned row.
+
+1. One default Workspace per Project (name `Default`, created_by
+   `system`), only where missing.
+2. Tickets/documents with a project move into that Project's default
+   Workspace; NULL-project rows stay NULL (decision 1).
+3. Membership: every user assigned to the Project
+   (`users.project_id`) joins its default Workspace, and every human
+   admin joins every default Workspace (decision 2).
+4. Role assignments: for each member, their workflow roles are
+   assigned in each of the Project's workflows — workflows the
+   Project owns plus its chosen workflow (`projects.workflow_id`).
+   Human admins get assignments for their workflow roles (e.g. `pm`)
+   in every default Workspace, so a human admin who acts as PM today
+   keeps that capability when S2 enforces.
+5. Key scope: each key is scoped to the default Workspace of its
+   owner's project; a key whose owner has no project stays NULL-scope
+   (decision 6). Key values/hashes are never touched.
+
+Deliberate consequence, to revisit in S4: because the backfill
+re-runs on every startup, removing a membership or assignment that
+the backfill would re-create is not meaningful until S4 adds an
+applied-marker or a narrower guard.
+
+### Provisioning paths (server/workspaces.js)
+
+`ensureDefaultWorkspace` creates a Project's default Workspace when
+missing and returns the existing one otherwise; human admins and the
+creator (when the creator id names a real user) join with their
+workflow-role assignments, mirroring the backfill. It runs inside the
+caller's transaction on every path that creates a Project or a
+project agent:
+
+- Project creation (internal and external) provisions the default
+  Workspace in the same transaction; external role agents join it and
+  their first keys are scoped to it.
+- Internal-to-external type flip provisions missing agents the same
+  way (scoped keys, membership, assignments).
+- Pre-provisioning an external Project agent joins it with its role
+  assignment; no key is issued at pre-provision time, so the key
+  minted later at binding time is scoped by the backfill until
+  S3/S4 wire the binding flow.
+- `createAgent` into a Project joins the agent and scopes its first
+  key; `createApiKey` accepts an explicit `workspaceId` (validated,
+  `400 unknown_workspace`) and otherwise stays legacy-unscoped until
+  the backfill scopes it.
+- Assigning a ticket to a Project moves it into that Project's
+  default Workspace; clearing the project returns it to legacy scope.
+  A Project without a default Workspace (pre-migration row) leaves
+  `workspace_id` NULL rather than failing the assignment.
+
+### Actor context
+
+`requireAuth` attaches `req.actor` beside the unchanged `req.user`:
+`{ user_id, memberships, role_assignments, key_workspace_id }` —
+memberships with Project/name/default flag, workflow-scoped role
+assignments, and the authenticating key's Workspace scope (null for
+sessions and legacy-unscoped keys). `server/workspaces.js` exports
+`actorWorkspaces`, `actorRoleAssignments`, `isWorkspaceMember`,
+`hasWorkflowRole`, `resolveActorContext` and the pure predicates
+`contextIsMember` / `contextHasWorkflowRole`. Nothing enforces on
+the context yet; S2 consumes it.
+
+### Verification runbook
+
+`verifyBackfill(db)` in `server/workspaces.js` reports per-Project
+counts (tickets/documents/agents/members/keys, in-default and scoped
+subcounts), legacy NULL-project counts, unmappable active keys (id,
+prefix, owner only — never key material), and a `problems` list:
+a Project without exactly one default Workspace, a project ticket or
+document outside the default, a project agent who is not a member,
+or an active key whose owner has a project but which is unscoped or
+scoped elsewhere. `ok` is true when `problems` is empty.
+
+Equivalent spot-check SQL against the live database:
+
+```sql
+-- exactly one default Workspace per Project (expect no rows)
+SELECT p.id, COUNT(w.id) FILTER (WHERE w.is_default) AS defaults
+FROM projects p LEFT JOIN workspaces w ON w.project_id = p.id
+GROUP BY p.id HAVING COUNT(w.id) FILTER (WHERE w.is_default) <> 1;
+
+-- project tickets/documents outside the default (expect 0)
+SELECT COUNT(*) FROM tickets t
+WHERE t.project_id IS NOT NULL AND t.workspace_id IS DISTINCT FROM
+  (SELECT id FROM workspaces WHERE project_id = t.project_id AND is_default);
+
+-- unmappable keys: active, unscoped, owner has no project (report ids/prefixes)
+SELECT k.id, k.key_prefix, k.user_id FROM api_keys k
+JOIN users u ON u.id = k.user_id
+WHERE k.revoked_at IS NULL AND k.workspace_id IS NULL AND u.project_id IS NULL;
+```
+
+### Known S1 gaps (by design, later tickets)
+
+- Ticket/document creation paths do not set `workspace_id` yet (S2);
+  rows created under a Project between S1 and S2 are picked up by the
+  backfill on the next startup.
+- Onboarding binding-time key minting and the admin create-key
+  endpoint issue unscoped keys until the backfill scopes them
+  (S3/S4 wire explicit scope).
+- No Workspace management UI/API (S4), no version pinning (S3), no
+  enforcement (S2), no YouTube merge (S5).
+
+### Tests
+
+- `server/workspaces.test.js` (new, 9): ensure/idempotence, human
+  admin + creator membership, synthetic creator skipped,
+  owned-plus-chosen workflow resolution, same role in two workflows
+  never interchangeable, account-role filtering, actor context and
+  predicates, `verifyBackfill` passing on production-shaped seed data
+  (multi-workflow Project, NULL-project legacy rows, agent with a
+  role in two workflows, unmappable key) and flagging each problem
+  class.
+- `server/migrations.test.js` (+4): migration 036 schema, partial
+  unique index, 11-role CHECK, nullable FKs, backfill statements and
+  idempotence guards, key material untouched.
+- `server/auth.test.js` (+3): createAgent into a Project joins and
+  scopes; `requireAuth` actor context with key scope;
+  `createApiKey` scope validation.
+- `server/projects.test.js` (+4): creation provisions the default
+  Workspace, external agents join with scoped keys, ticket assignment
+  moves the Workspace, pre-provisioning joins.
+- Fake-DB workspace handlers added to `apikeys.test.js`,
+  `onboarding.test.js` and `operatingRules.test.js` (their fakes meet
+  the new provisioning/context queries); no assertions changed there.
