@@ -957,6 +957,37 @@ app.post('/api/projects/:id/workspaces/:workspaceId/keys/:keyId/revoke', async (
   }
 });
 
+// One-click slot provisioning (ticket 9f8086c9): a session manager
+// provisions every unfilled role slot of the Workspace — agent
+// account, membership, slot assignment, Workspace-scoped key —
+// and receives the shown-once package (full keys and onboarding
+// documents exist only in this response). Idempotent: slots held
+// by an active agent are skipped, so a re-run provisions nothing.
+app.post('/api/projects/:id/workspaces/:workspaceId/provision-slots', async (req, res) => {
+  try {
+    const result = await projects.provisionWorkspaceSlots(db, {
+      actorId: req.user.id,
+      actorRoles: req.user.roles,
+      projectId: req.params.id,
+      workspaceId: req.params.workspaceId,
+      // The origin the request came in on: the prompt bundle
+      // prints the base URL agents connect to.
+      origin: `${req.protocol}://${req.get('host')}`,
+      actor: req.actor,
+    });
+    if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
+    res.status(result.status).json({
+      workspace: result.workspace,
+      provisioned: result.provisioned,
+      skipped: result.skipped,
+      package_markdown: result.package_markdown,
+      generated_at: result.generated_at,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.delete('/api/workflows/:id', async (req, res) => {
   try {
     const result = await workflows.deleteWorkflow(db, req.params.id, {

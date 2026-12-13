@@ -69,6 +69,7 @@ Tickets carry project development work through a pipeline: the PM creates a requ
 47. Multi-Workflow Provisioning, Explicit Workflow Selection, Version Pinning and Upgrades (S3)
 48. Workspace Management UI/API: Create, Members, Role Slots, Scoped Keys, Pin Upgrades, List Filter (S4)
 49. YouTube Merge: One Multi-Workflow Project, Archived Source, Handoff Link (S5)
+50. Workspace Onboarding: One-Click Slot Provisioning with Keys and Onboarding Documents
 - Appendix A State Code Reference
 - Appendix B Ticket Lifecycle Example
 
@@ -3204,4 +3205,120 @@ verification, not by a fake-DB unit test.
 - No Workspace rename/delete/archive, no ticket move between
   Workspaces of one Project, no cross-Workspace aggregate for
   PM patrol — none were in S5 scope.
+- Guest-account reach: unchanged, still Dylan's decision.
+
+## 50. Workspace Onboarding: One-Click Slot Provisioning with Keys and Onboarding Documents
+
+Ticket 9f8086c9, building on S4 management (ch. 48) and S3
+per-workflow onboarding (ch. 47). S4 let a joiner create their
+own Workspace under a Project template, but staffing it was
+manual: agent accounts had to pre-exist (admin pre-provisioning
+joins the default Workspace), and the manager added members,
+assigned slots and issued keys one by one. For a partner joining
+a multi-workflow Project (YouTube after the S5 merge: two
+workflows, nine slots) that is nine rounds of setup before their
+PM agent can start. This chapter adds the one action that does
+it all: a Workspace manager provisions every unfilled role slot
+and receives a shown-once package to hand over.
+
+### The action and its gates
+
+`POST /api/projects/:id/workspaces/:workspaceId/provision-slots`
+(`projects.provisionWorkspaceSlots`). Gate posture is exactly
+the S4 management mutations: visibility resolves first — a
+Workspace the caller does not belong to (including a non-member
+maintainer/admin, decision 3) answers the same 404
+`workspace_not_found` as a nonexistent one — then an API-key
+actor answers 403 `session_required`, then a plain member
+answers 403 `wrong_role`. Only a session manager (member Admin
+or member holding a pm assignment in the Workspace) provisions.
+Key issuance stays session-only by design: a partner PM agent
+cannot self-provision, the partner human clicks once. A
+degraded actor fails closed with the 404, never a 500. A
+merged/archived Project provisions nothing (409
+`project_archived`, decision 7): its Workspaces accept no
+tickets, so new agents there could never work.
+
+### What gets provisioned
+
+Slots come from the definitions the Workspace pins (S3), for
+every included workflow. A slot held by an **active agent
+member** is skipped and reported in `skipped` with its holder —
+the action is idempotent, never duplicates an agent and never
+re-issues a key, mirroring `provisionWorkflowAgents` (ch. 47).
+A slot held only by a human (the creator's own-role staffing
+from S4 creation) or by a deactivated agent is unfilled: the
+package is for agents, and the human manager still needs a PM
+agent with a key, so both PM slots of a fresh partner Workspace
+are provisioned even though the creator holds pm assignments.
+
+For each unfilled slot, in **one transaction** for the whole
+package: create the agent account (`kind=agent`, project set,
+unique username — project/workspace/workflow/role slugs, the
+workflow slug only when the Project includes several workflows,
+so the two PMs are distinguishable), add Workspace membership,
+assign exactly that one slot (explicit, S3 — no cross-grant),
+and mint a Workspace-scoped API key. Partial failure cannot
+leave half-provisioned slots with lost keys: any failure (no
+free username, onboarding document build) aborts the
+transaction and nothing is created. That is the chosen
+semantics; there are no per-slot partial results.
+
+### The shown-once package
+
+The response carries, per provisioned slot: username, workflow,
+role, the full key, and the role onboarding document for that
+Workspace/workflow at its pinned version (plus the project
+prompt bundle), and a composed `package_markdown` — the single
+downloadable file the partner PM distributes, containing every
+slot, key and document. Full keys exist only in this response;
+the database keeps hash + prefix, list/detail keep serving
+prefixes only, and nothing logs a key. A re-run provisions
+nothing, returns 200 with every slot in `skipped`, and its
+package carries no keys. Onboarding documents are an
+external-Project surface (`buildOnboardingDocument` refuses
+internal Projects), so an internal Workspace provisions agents,
+membership, slots and keys with `onboarding: null` per slot;
+the package then has no prompt-bundle section.
+
+### UI
+
+The Workspaces panel gains a "One-click slot provisioning"
+section for managers: it counts unfilled slots from the detail
+payload (same active-agent-holder rule), asks inline
+confirmation, then shows the package view — per-slot username
+and key, Copy package, Download .md, Done. The confirm and the
+shown-once package clear on Workspace switch, like the issued
+key box. Theme variables only (dark mode has no light blocks),
+rows wrap at ~390px, English UI. Browser click-through
+(light/dark, desktop/mobile) remains Dylan's manual check.
+
+### Tests
+
+8 new tests (856 -> 864): `workspaces.test.js` +7 (nine-slot
+two-workflow provisioning with scoped keys, documents and
+package contents, detail prefix-only; gate order foreign 404 /
+api_key `session_required` / plain member `wrong_role` /
+degraded 404, refusals create nothing; idempotent re-run, no
+new users or keys, re-run package keyless; active-agent slot
+skipped, deactivated holder replaced; provisioned key reaches
+only its Workspace and cannot self-provision; internal Project
+provisions without documents; archived Project 409 with
+nothing created — the workspaces FakeDb learned user inserts
+and username lookup), `projectsRedesign.test.js` +1 (panel
+button/confirm/package copy+download, route and client wiring;
+the S4 disarm assertion now also covers the provision confirm
+and package).
+
+### Known gaps deferred
+
+- Invite links and cross-Workspace agent sharing stay out of
+  scope (ticket); API-key self-provisioning stays forbidden.
+- A slot whose active agent holder lost its key is not
+  re-issued here — rotation/issue-key (S4) is the path, so the
+  idempotent skip never surprises a working agent.
+- Onboarding fingerprint for non-default Workspaces is still
+  computed from the default Workspace's pins (ch. 47); the
+  documents themselves are generated at the addressed
+  Workspace's pinned definitions.
 - Guest-account reach: unchanged, still Dylan's decision.

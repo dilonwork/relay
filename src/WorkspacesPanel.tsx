@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from './api';
-import type { ApiKey, Project, PublicUser, WorkspaceDetail, WorkspaceSummary } from './api';
+import type {
+  ApiKey, Project, ProvisionSlotsResult, PublicUser, WorkspaceDetail, WorkspaceSummary,
+} from './api';
 import { ROLE_LABELS } from './helpers';
 
 interface WorkspacesPanelProps {
@@ -47,6 +49,12 @@ export default function WorkspacesPanel(props: WorkspacesPanelProps) {
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
   const [confirmRevoke, setConfirmRevoke] = useState<string | null>(null);
   const [confirmUpgrade, setConfirmUpgrade] = useState<string | null>(null);
+  // One-click slot provisioning (ticket 9f8086c9): the confirm step
+  // and the shown-once package (full keys exist only in this
+  // state, only until the manager closes it).
+  const [confirmProvision, setConfirmProvision] = useState(false);
+  const [provisionPackage, setProvisionPackage] = useState<ProvisionSlotsResult | null>(null);
+  const [packageCopied, setPackageCopied] = useState(false);
 
   const loadList = useCallback(async () => {
     try {
@@ -102,6 +110,9 @@ export default function WorkspacesPanel(props: WorkspacesPanelProps) {
     setConfirmRemove(null);
     setConfirmRevoke(null);
     setConfirmUpgrade(null);
+    setConfirmProvision(false);
+    setProvisionPackage(null);
+    setPackageCopied(false);
     setIssuedKey(null);
     setCopied(false);
     if (selectedId) void loadDetail(selectedId);
@@ -162,6 +173,41 @@ export default function WorkspacesPanel(props: WorkspacesPanelProps) {
     } catch {
       setCopied(false);
     }
+  }
+
+  // Slots one-click provisioning would fill: no active agent
+  // member holds them (a human holder — e.g. the creator's own PM
+  // staffing — still gets a PM agent with a key). Mirrors the
+  // server rule; the server re-checks inside its transaction.
+  const unfilledSlots = (detail?.workflows || []).reduce((count, w) => count + w.roles.filter(
+    (role) => !detail!.assignments.some((a) => {
+      if (a.workflow_id !== w.workflow_id || a.role !== role) return false;
+      const holder = detail!.members.find((m) => m.user_id === a.user_id);
+      return Boolean(holder && holder.kind === 'agent' && holder.is_active);
+    })
+  ).length, 0);
+
+  async function handleCopyPackage() {
+    if (!provisionPackage) return;
+    try {
+      await navigator.clipboard.writeText(provisionPackage.package_markdown);
+      setPackageCopied(true);
+    } catch {
+      setPackageCopied(false);
+    }
+  }
+
+  function handleDownloadPackage() {
+    if (!provisionPackage || !detail) return;
+    const slug = `${project.name}-${detail.workspace.name}`
+      .toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+    const blob = new Blob([provisionPackage.package_markdown], { type: 'text/markdown' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${slug || 'workspace'}-onboarding-package.md`;
+    link.click();
+    URL.revokeObjectURL(url);
   }
 
   return (
@@ -448,6 +494,90 @@ export default function WorkspacesPanel(props: WorkspacesPanelProps) {
               })}
             </div>
           ))}
+
+          <h5>One-click slot provisioning</h5>
+          <p className="muted">
+            Provision every unfilled role slot at once: agent account, membership,
+            slot assignment and a Workspace-scoped key per slot, returned as a
+            shown-once package with onboarding documents to hand to your PM agent.
+            Slots already held by an active agent are skipped.
+          </p>
+          {provisionPackage && (
+            <div className="projects-success">
+              <h3>Onboarding package — shown only once</h3>
+              <p className="muted">
+                Copy or download it now; the full keys will never be shown again.
+                {' '}{provisionPackage.provisioned.length} agent(s) provisioned
+                {provisionPackage.skipped.length > 0
+                  && `, ${provisionPackage.skipped.length} slot(s) already staffed and skipped`}.
+              </p>
+              {provisionPackage.provisioned.map((slot) => (
+                <div className="projects-keyrow" key={`${slot.workflow_id}:${slot.role}`}>
+                  <span>
+                    {slot.workflow_name} — {ROLE_LABELS[slot.role] || slot.role}:{' '}
+                    <b>{slot.username}</b>
+                  </span>
+                  <code>{slot.key}</code>
+                </div>
+              ))}
+              <div className="workspaces-form-row">
+                <button type="button" className="secondary" onClick={() => void handleCopyPackage()}>
+                  {packageCopied ? 'Copied' : 'Copy package'}
+                </button>
+                <button type="button" className="secondary" onClick={handleDownloadPackage}>
+                  Download .md
+                </button>
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => {
+                    setProvisionPackage(null);
+                    setPackageCopied(false);
+                  }}
+                >
+                  Done
+                </button>
+              </div>
+            </div>
+          )}
+          {canManage && (
+            confirmProvision ? (
+              <span className="workspaces-confirm">
+                <span className="muted">
+                  Provision {unfilledSlots} unfilled slot(s)? Each gets a new agent
+                  account and a Workspace-scoped key, shown once in the package.
+                </span>
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={busy}
+                  onClick={() => void run(async () => {
+                    const result = await api.provisionWorkspaceSlots(project.id, detail.workspace.id);
+                    setProvisionPackage(result);
+                    setPackageCopied(false);
+                    setConfirmProvision(false);
+                    await refresh();
+                  }, 'Slots provisioned — copy or download the package above; it is shown only once.')}
+                >
+                  Confirm provision
+                </button>
+                <button type="button" className="secondary" onClick={() => setConfirmProvision(false)}>
+                  Cancel
+                </button>
+              </span>
+            ) : (
+              <button
+                type="button"
+                className="secondary"
+                disabled={busy || unfilledSlots === 0}
+                onClick={() => setConfirmProvision(true)}
+              >
+                {unfilledSlots === 0
+                  ? 'All slots staffed'
+                  : `Provision ${unfilledSlots} unfilled slot(s)`}
+              </button>
+            )
+          )}
 
           <h5>Scoped API keys</h5>
           {detail.keys.length === 0 ? (
