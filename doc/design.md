@@ -3219,7 +3219,6 @@ verification, not by a fake-DB unit test.
 - Guest-account reach: unchanged, still Dylan's decision.
 
 ## 50. Workspace Onboarding: One-Click Slot Provisioning with Keys and Onboarding Documents
-51. Zero-Basis Partner Package: Self-Sufficient Setup Guide and Simulated Acceptance
 
 Ticket 9f8086c9, building on S4 management (ch. 48) and S3
 per-workflow onboarding (ch. 47). S4 let a joiner create their
