@@ -39,6 +39,19 @@
 --      roles. Human admins become members of every default
 --      Workspace, with assignments for their own workflow roles, so
 --      Dylan's current access is preserved exactly.
+--      Narrowed in S5 (ticket b7afdef4, design doc ch. 49): agent
+--      assignments are only backfilled when the Project includes
+--      exactly one workflow. In a multi-workflow Project an agent
+--      holds exactly the (workflow, role) slots it was provisioned
+--      for (S3 slot explicitness); the un-narrowed backfill would
+--      re-grant every agent its role in every included workflow on
+--      every startup — the Topic Selection PM would silently
+--      become the Video Production PM again after the YouTube
+--      merge. Humans keep the every-workflow backfill (a human PM
+--      acting across a Project's workflows is the pre-Workspace
+--      access model), and existing assignment rows are never
+--      deleted here; convergence of already-spanning assignments
+--      is the merge script's explicit job.
 --   3. Each existing api_key is scoped to the default Workspace of
 --      its owner's project. A key whose owner has no project stays
 --      NULL-scope (legacy unscoped) and is reported by the backfill
@@ -157,6 +170,11 @@ ON CONFLICT DO NOTHING;
 -- member above gets one assignment per (workflow, workflow role
 -- they hold); account roles (guest, admin) never become
 -- assignments. The same role in two workflows stays two rows.
+-- S5 narrowing (ticket b7afdef4): in a multi-workflow Project,
+-- agent assignments are NOT backfilled — slots are explicit (S3)
+-- and this ensure-style statement re-runs on every startup, so
+-- backfilling agents here would undo slot separation after every
+-- restart. Single-workflow Projects and humans are unchanged.
 INSERT INTO workspace_role_assignments (workspace_id, workflow_id, user_id, role)
 SELECT w.id, wf.id, u.id, r.role
 FROM users u
@@ -166,6 +184,13 @@ JOIN workflows wf ON (wf.project_id = p.id OR wf.id = p.workflow_id)
 CROSS JOIN LATERAL unnest(u.roles) AS r(role)
 WHERE u.project_id IS NOT NULL
   AND r.role IN ('pm', 'leader', 'engineer', 'reviewer', 'tester', 'deployer', 'ui_ux', 'video_producer', 'planner', 'worker', 'reporter')
+  AND (
+    u.kind = 'human'
+    OR (
+      SELECT COUNT(*) FROM workflows wf2
+      WHERE wf2.project_id = p.id OR wf2.id = p.workflow_id
+    ) = 1
+  )
 ON CONFLICT DO NOTHING;
 
 INSERT INTO workspace_role_assignments (workspace_id, workflow_id, user_id, role)

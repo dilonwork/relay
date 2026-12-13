@@ -167,6 +167,10 @@ app.post('/api/tickets', async (req, res) => {
       // workspace_id validated against the actor's memberships,
       // else the Project default Workspace.
       workspaceId: req.body ? req.body.workspace_id : undefined,
+      // Cross-workflow handoff link (ticket b7afdef4, S5): the
+      // source ticket in the same Workspace this creation hands
+      // off from (Topic Selection -> Video Production).
+      handoffFromTicketId: req.body ? req.body.handoff_from_ticket_id : undefined,
       actor: req.actor,
     });
     if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });

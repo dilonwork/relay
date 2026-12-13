@@ -164,7 +164,7 @@ relay/
 │   ├── viewHash.test.js
 │   └── migrations.test.js
 ├── db/
-│   └── migrations/       # schema as SQL migrations (001-038)
+│   └── migrations/       # schema as SQL migrations (001-039)
 ├── doc/
 │   └── design.md         # design document (Traditional Chinese)
 ├── screenshots/          # README screenshots (see screenshots/README.md)
@@ -194,7 +194,7 @@ not done by the code in this repo; the server creates the `tickets`,
 `monitor_reminders`, `workflows`, `tasks`, `workspaces`,
 `workspace_members`, `workspace_role_assignments` and
 `workspace_member_removals` tables itself on startup (migrations
-`db/migrations/001-038`). The `tasks` table holds the Task sub-dimension
+`db/migrations/001-039`). The `tasks` table holds the Task sub-dimension
 under Tickets: leaders decompose a ticket into Tasks (Pending / In
 Progress / Completed), engineers update Task statuses, and the ticket
 detail and list payloads carry `task_completed` / `task_total`.
@@ -319,8 +319,9 @@ way, including the three-layer role-map fallback and the delete rules.
 Custom workflow definitions are covered too: the three example flows
 are walked end to end (including the backward move), the definition
 validator's rules are tested case by case, and the migration files
-(001-038) are checked statically, including the Workspace schema and
-backfill guards in 036 and the removal tombstones in 038. The document service is tested the
+(001-039) are checked statically, including the Workspace schema and
+backfill guards in 036, the removal tombstones in 038, and the
+merged/archived project columns and handoff link in 039. The document service is tested the
 same way, including the filename slug, the project scope rules, the
 project ownership (project_id stored and returned, the list filters by
 project, unassigned documents show as Unassigned, the agent upload
@@ -340,8 +341,8 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-849 tests in total: state machine 22, tickets 110, tasks 13, projects 47, workspaces 29, onboarding 55, agent-readable operating rules 13, public base URL 5, auth 39,
-admin 9, API keys 10, monitor 19, workflows 42, quick-create builder 12, documents 41, document tickets 16, document render 18, gantt helpers 35, admin nav 5, view hash 8, migrations 59, role lists 6, title bar 11, dashboard redesign 17, ticket detail redesign 20, projects redesign 26, tickets list redesign 25, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 7, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 9, admin users redesign 11.
+856 tests in total: state machine 22, tickets 113, tasks 13, projects 49, workspaces 29, onboarding 55, agent-readable operating rules 13, public base URL 5, auth 39,
+admin 9, API keys 10, monitor 19, workflows 42, quick-create builder 12, documents 41, document tickets 16, document render 18, gantt helpers 35, admin nav 5, view hash 8, migrations 61, role lists 6, title bar 11, dashboard redesign 17, ticket detail redesign 20, projects redesign 26, tickets list redesign 25, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 7, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 9, admin users redesign 11.
 
 ## Accounts & authentication
 
@@ -755,8 +756,25 @@ each sub-page owns its own form state and handlers.
   The ticket list has a Workspace filter and the New ticket
   form a Workspace selector, both shown only when the caller
   belongs to more than one Workspace or a non-default one, so
-  the single-default-Workspace experience is unchanged. See the
-  design doc, ch. 45-48.
+  the single-default-Workspace experience is unchanged. The
+  YouTube merge (ticket b7afdef4, S5) makes Topic Selection and
+  Video Production one multi-workflow Project (canonical Video
+  Production renamed YouTube; nine role slots, two separate PM
+  slots): `deploy/youtube-merge/migrate-youtube-merge.mjs`
+  moves the workflow, tickets, documents, agents and key scopes
+  into Dylan's default Workspace (dry-run counts first, one
+  transaction, idempotent, key values unchanged) and marks the
+  Topic Selection Project merged/archived — an archived Project
+  rejects new tickets, ticket assignment and Workspace creation
+  with `409 project_archived` naming the canonical Project.
+  Cross-workflow handoff creation inside one Workspace uses
+  `handoff_from_ticket_id`: the source workflow's PM files the
+  linked ticket into the target workflow, the link is stored for
+  feedback, and claim/transition stay workflow-scoped. The
+  migration 036 startup backfill no longer re-grants agent slots
+  across workflows in multi-workflow Projects, so slot
+  separation survives restarts. See the design doc, ch. 45-49
+  and `deploy/youtube-merge/README.md`.
 - **Single-project view:** the ticket list has a project filter (all
   projects / uncategorized / one project). Picking a project shows only
   its tickets, with a one-line chip in the toolbar — the project name
