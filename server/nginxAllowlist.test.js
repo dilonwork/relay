@@ -10,6 +10,14 @@
 // These tests fail the suite if the checked-in config loses a
 // production rule or reintroduces a Vite proxy, so the exposure
 // cannot come back silently when the file is edited.
+//
+// Ticket b6e3c619 (2026-12-13): HTTPS went live on the VM (Let's
+// Encrypt IP certificate via acme.sh) and the repo copy was synced
+// to live. The HTTPS assertions below pin that shape — 443
+// listeners, certificate path references only (never PEM material),
+// and the ^~ acme-challenge location that must keep winning over
+// the dotfile regex block so renewal keeps working. Port 80 stays
+// dual-open until the follow-up migration.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -75,6 +83,30 @@ async function main() {
 
   await ok('the config keeps the public zip location', async () => {
     assert.ok(text.includes('location = /relay-main-2026-11-12.zip {'), 'missing /relay-main zip location');
+  });
+
+  await ok('the config listens on 443 with TLS and keeps 80 dual-open', async () => {
+    assert.ok(text.includes('listen 80 default_server;'), 'port 80 listener missing (dual-open until the follow-up migration)');
+    assert.ok(text.includes('listen 443 ssl http2;'), '443 ssl listener missing');
+    assert.ok(text.includes('listen [::]:443 ssl http2;'), 'IPv6 443 ssl listener missing');
+    assert.ok(text.includes('ssl_protocols TLSv1.2 TLSv1.3;'), 'ssl_protocols must pin TLSv1.2/TLSv1.3');
+  });
+
+  await ok('the config references certificate paths only, never PEM material', async () => {
+    assert.ok(text.includes('ssl_certificate /home/opc/ssl/129.146.97.44.fullchain.cer;'), 'ssl_certificate path missing');
+    assert.ok(text.includes('ssl_certificate_key /home/opc/ssl/129.146.97.44.key;'), 'ssl_certificate_key path missing');
+    assert.ok(!text.includes('BEGIN PRIVATE KEY'), 'private key material must never be checked in');
+    assert.ok(!text.includes('BEGIN CERTIFICATE'), 'certificate material must never be checked in');
+  });
+
+  await ok('the acme-challenge location wins over the dotfile block', async () => {
+    // ^~ prefix locations beat regex locations in nginx, so the
+    // challenge path stays reachable for HTTP-01 renewal even though
+    // it starts with a dot. A plain prefix here would be swallowed
+    // by the dotfile regex block and renewal would break.
+    const block = blockAfter(text, 'location ^~ /.well-known/acme-challenge/ {');
+    assert.ok(block.includes('root /usr/share/nginx/html;'), 'acme-challenge root missing');
+    assert.ok(block.includes('try_files $uri =404;'), 'acme-challenge try_files missing');
   });
 
   console.log(`\n${passed} nginx allowlist tests passed.`);
