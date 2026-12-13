@@ -17,9 +17,10 @@ audit rules and the data model.
 
 ## Screenshots
 
-The screenshots below are light-theme captures from 2026-12-10, taken
-from the live app (production build) — the pages match main.
-Recapturing them in both themes is deferred; see
+The screenshots below are light-theme captures taken from the live
+app (production build). The ticket list and Gantt shots were
+recaptured 2026-12-13 and match main; the other five are from
+2026-12-10. Recapturing them in both themes is deferred; see
 [screenshots/README.md](screenshots/README.md) for the capture list.
 
 ![Dashboard — project overview](screenshots/dashboard.png)
