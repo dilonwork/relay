@@ -277,7 +277,7 @@ function readRule(cssText, selector) {
     assert.ok(app.includes('statusFilter={statusFilter}'), 'App must pass the status filter to TicketList');
     assert.ok(app.includes('onStatusFilterChange={setStatusFilter}'), 'App must pass the filter setter to TicketList');
     assert.ok(list.includes('statusFilter: string | null'), 'TicketList must take the status filter');
-    assert.ok(list.includes('filterTicketsByStatus(tickets, statusFilter)'), 'TicketList must filter the tickets by the status');
+    assert.ok(list.includes('filterTicketsByStatus(workspaceTickets, statusFilter)'), 'TicketList must filter the tickets by the status (over the Workspace-filtered set, ticket 119cbdf3)');
     assert.ok(list.includes('onStatusFilterChange(null)'), 'TicketList must clear the filter on tab change or chip clear');
     assert.ok(list.includes('className="tickets-status-chip"'), 'TicketList must show the status chip');
     assert.ok(list.includes('statusLabel(statusFilter)'), 'the chip must show the status label');

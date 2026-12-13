@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, api, getToken, onUnauthorized, setToken } from './api';
-import type { LegalTransition, Project, PublicUser, QueueEntry, RoleAgent, Ticket, TicketWithHistory, Transition, User, Workflow } from './api';
+import type { LegalTransition, Project, PublicUser, QueueEntry, RoleAgent, Ticket, TicketWithHistory, Transition, User, Workflow, WorkspaceSummary } from './api';
 import { ROLE_LABELS, composeTicketDescription, countProjectAttention, countTicketsByProject, isClarificationState, isTerminalFor, roleForState, stateLabelFor, statusLabel, targetsForUser, validateNewTicket } from './helpers';
 import NewTicketForm, { type CreatedTicketSummary } from './NewTicketForm';
 import { ADMIN_TABS, adminTabForView, adminViewForTab, isAdminView } from './adminNav';
@@ -147,6 +147,13 @@ export default function App() {
 
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectFilter, setProjectFilter] = useState('all');
+  // Workspaces (ticket 119cbdf3, S4): the caller's own Workspaces
+  // across all Projects — the TicketList filter options and the
+  // New ticket Workspace selector. 'all' is the default filter
+  // experience; membership changes reload the list.
+  const [myWorkspaces, setMyWorkspaces] = useState<WorkspaceSummary[]>([]);
+  const [workspaceFilter, setWorkspaceFilter] = useState('all');
+  const [newWorkspaceId, setNewWorkspaceId] = useState('');
   // Admin Overview redesign (ticket 1b17c264): the status a status row
   // opened the Tickets list with. The list has no tab for every status
   // (only 7 of the 14 states have tab keys), so the row opens the
@@ -253,6 +260,18 @@ export default function App() {
     } catch (err) {
       if ((err as { status?: number }).status === 401) return; // handled by onUnauthorized
       setError(err instanceof Error ? err.message : 'Failed to load projects.');
+    }
+  }, []);
+
+  const loadMyWorkspaces = useCallback(async () => {
+    try {
+      const result = await api.listMyWorkspaces();
+      setMyWorkspaces(result.workspaces);
+    } catch (err) {
+      if ((err as { status?: number }).status === 401) return; // handled by onUnauthorized
+      // The Workspace list only feeds filters/selectors; a failure
+      // leaves the default experience rather than blocking the app.
+      setMyWorkspaces([]);
     }
   }, []);
 
@@ -497,7 +516,8 @@ export default function App() {
   useEffect(() => {
     if (authState !== 'app') return;
     loadProjects();
-  }, [authState, loadProjects]);
+    loadMyWorkspaces();
+  }, [authState, loadProjects, loadMyWorkspaces]);
 
   // Workflows reload on login and on every view change, so the New
   // ticket picker always offers workflows created in Admin → Workflows
@@ -606,12 +626,21 @@ export default function App() {
     setNotice('');
     setBusy(true);
     try {
+      // Workspace (ticket 119cbdf3, S4): an explicit selection
+      // wins; otherwise a caller who belongs to exactly one
+      // Workspace of the Project files there (a joiner who is not
+      // in the default Workspace would otherwise 404); with
+      // several, the server default applies as before.
+      const projectWorkspaces = myWorkspaces.filter((w) => w.project_id === newProjectId);
+      const workspaceId = newWorkspaceId
+        || (projectWorkspaces.length === 1 ? projectWorkspaces[0].id : null);
       const created = await api.createTicket({
         title: newTitle.trim(),
         description: composeTicketDescription(newGoal, newScope, newDone),
         source: newSource,
         project_id: newProjectId || null,
         workflow_id: newWorkflowId || null,
+        workspace_id: workspaceId,
       });
       // The submit lands on a confirmation that says where the ticket
       // is and what happens next; it does not jump to the detail page.
@@ -1415,6 +1444,8 @@ export default function App() {
             setCreatedAgentsHeading(null);
           }}
           onSelectProject={selectProject}
+          currentUserId={user.id}
+          onWorkspacesChanged={loadMyWorkspaces}
         />
       ) : mainView === 'new' ? (
         <NewTicketForm
@@ -1443,8 +1474,14 @@ export default function App() {
           onScopeChange={setNewScope}
           onDoneChange={setNewDone}
           onSourceChange={setNewSource}
-          onProjectIdChange={setNewProjectId}
+          onProjectIdChange={(value) => {
+            setNewProjectId(value);
+            setNewWorkspaceId('');
+          }}
           onWorkflowIdChange={setNewWorkflowId}
+          workspaces={myWorkspaces}
+          workspaceId={newWorkspaceId}
+          onWorkspaceIdChange={setNewWorkspaceId}
           onSubmit={handleCreate}
           onOpenCreated={handleOpenCreated}
           onCreateAnother={handleCreateAnother}
@@ -1509,6 +1546,9 @@ export default function App() {
           selectedId={selectedId}
           onSelectTicket={openTicket}
           projectName={projectName}
+          workspaces={myWorkspaces}
+          workspaceFilter={workspaceFilter}
+          onWorkspaceFilterChange={setWorkspaceFilter}
         />
       )}
       </div>

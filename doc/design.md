@@ -67,6 +67,7 @@ Tickets carry project development work through a pipeline: the PM creates a requ
 45. Workspaces: Schema, Default Backfill, Membership, Workflow-Scoped Roles, Scoped Keys (S1)
 46. Workspace Enforcement: Visibility and Workflow-Scoped Roles on Every Endpoint (S2)
 47. Multi-Workflow Provisioning, Explicit Workflow Selection, Version Pinning and Upgrades (S3)
+48. Workspace Management UI/API: Create, Members, Role Slots, Scoped Keys, Pin Upgrades, List Filter (S4)
 - Appendix A State Code Reference
 - Appendix B Ticket Lifecycle Example
 
@@ -2867,4 +2868,197 @@ workflow's key untouched).
   may span workflows until then), merged/archived Project rejects
   new tickets. The interim handoff-creation refusal from S2
   retires there.
+- Guest-account reach: unchanged, still Dylan's decision.
+
+## 48. Workspace Management UI/API: Create, Members, Role Slots, Scoped Keys, Pin Upgrades, List Filter (S4)
+
+Ticket 119cbdf3, S4 of the Workspace chain (ch. 45-47). S1-S3
+built the schema, enforcement, multi-workflow provisioning and
+version pinning; memberships, assignments and keys could only
+change through provisioning or direct database edits, and the
+ticket list had no Workspace dimension. S4 adds the management
+surface — API plus UI — without changing any S1-S3 rule: the
+Project template stays visible, Workspace data stays member-only,
+cross-Workspace stays the same 404 as nonexistent, and the
+single-default-Workspace experience is unchanged.
+
+### Who may manage a Workspace
+
+The management gate is a *Workspace manager*: a member who holds
+the admin account role or a `pm` assignment in that Workspace
+(any included workflow). Dylan manages every default Workspace
+as a backfilled human-admin member; a joiner manages their own
+Workspace through its `pm` slot. A non-member maintainer/admin
+manages nothing (locked decision 3 — no break-glass), and a
+plain member without `pm` reads but does not manage.
+
+Management *mutations* are session-only: an API key answers 403
+`session_required`, whatever its scope — the same posture as
+Project creation (ch. 46), because a scoped agent key must never
+rewrite the membership it is confined by. Reads (list, detail)
+follow the S2 visibility rule for any auth type: visible to
+members (and to a key scoped to that Workspace), the same 404
+`workspace_not_found` for everyone else. Visibility is always
+resolved before the manager gate, so a non-member learns nothing
+from a 403. A degraded actor (ch. 45) fails closed with the same
+404, never 500.
+
+### Creating a Workspace under a Project template
+
+`POST /api/projects/:id/workspaces { name }` is session PM/Admin
+only — an API key answers 403 `api_key_cannot_create_workspace`,
+mirroring Project creation. The creator is the first and only
+member: human admins are *not* backfilled into non-default
+Workspaces (locked decision 2 covers default Workspaces only),
+so the joiner's Workspace is private to them until they add
+people. The creator receives their own account-role assignments
+in every included workflow and pins at each workflow's latest
+published version, in the same transaction. Names are unique per
+Project (409 `workspace_name_taken`, at most 80 characters).
+Creation does not touch the default Workspace, its members, or
+any existing ticket: the new Workspace starts empty, which is
+the point — a joiner runs the same flow template on their own
+tickets, invisible to the default Workspace and vice versa.
+
+### Members, role slots, and removal durability
+
+`GET /api/projects/:id/workspaces` lists only the caller's
+Workspaces in that Project; `GET /api/workspaces` lists the
+caller's across all Projects (the TicketList filter source).
+`GET .../workspaces/:workspaceId` returns members, assignments,
+included workflows with their pinned slot roles and version, and
+scoped keys as prefixes only, plus `can_manage` so the UI
+renders controls from the server-computed gate.
+
+Adding a member (`POST .../members { user_id }`) takes an
+existing active user: a human receives their own account-role
+assignments across the included workflows (the provisioning
+convention); an agent receives no slot automatically — agent
+slots are always assigned explicitly, so a second agent never
+silently duplicates a slot. Slot management is explicit and
+validated: `POST .../assignments { workflow_id, user_id, role }`
+requires the workflow to be included in the Project (else the
+same 404 `workflow_not_found` as an unknown workflow), the user
+to be a member (400 `not_a_member`), and the role to be a slot
+of the Workspace's pinned definition (400 `unknown_role_slot`);
+it is idempotent. `DELETE .../assignments` (JSON body) removes
+one assignment (404 `assignment_not_found` when absent).
+Assignments stay workflow-scoped: granting `pm` in one workflow
+never grants it in another (S2).
+
+Removal (`DELETE .../members/:userId`) deletes the membership
+and every assignment in the Workspace and revokes the user's
+API keys scoped to it — a scoped key's reach ends with the
+membership, and re-adding the member later does not resurrect
+the revoked key. Two guards: nobody removes themselves (400
+`cannot_remove_self`, so a Workspace cannot lose its last
+manager by accident), and a human admin cannot be removed from
+a *default* Workspace (400 `cannot_remove_admin_from_default`):
+decision 2 makes admins members of every default Workspace, and
+the backfill below would re-add them anyway, so the API refuses
+instead of pretending. Removing a non-member is the same 404
+`member_not_found`.
+
+Removal durability is migration 038: a tombstone table
+`workspace_member_removals` (workspace + user) plus BEFORE
+INSERT triggers on `workspace_members` and
+`workspace_role_assignments` that silently skip tombstoned
+pairs. The S1 ensure-style backfill re-runs on every startup and
+would otherwise resurrect a removed member on the next restart;
+the triggers make every insert path — backfill, provisioning,
+pin upgrade — honor the removal without editing migration 036.
+An explicit re-add deletes the tombstone in the same
+transaction, so re-adding works and then sticks. The migration
+also deletes any assignment whose membership row is already
+gone. Because removals can only be recorded after 038 ships,
+there is no window in which a removal predates its tombstone.
+
+### Scoped keys: issue and revoke
+
+`POST .../keys { user_id, name? }` issues a key for a member
+agent, scoped to this Workspace; the full key is in the 201
+response exactly once and only its hash and prefix are stored
+(the existing `auth.createApiKey` path). A human target answers
+403 `human_no_api_key`; a non-member 400 `not_a_member`. The
+detail lists keys prefix-only with active/revoked state.
+`POST .../keys/:keyId/revoke` revokes only keys scoped to this
+Workspace — a key of another Workspace answers the same 404
+`api_key_not_found` as a nonexistent one, so key existence does
+not leak across Workspaces. Revoke is idempotent.
+
+### Pin upgrade gate widened to managers
+
+The S3 explicit upgrade (`POST .../workflow-pins`) required
+Admin + membership, which locked a joiner out of upgrading
+their own Workspace. S4 widens the gate to Workspace managers
+(member admin or member `pm`); a member without `pm` still
+answers 403, and a non-visible Workspace still 404s first.
+Everything else about pins is unchanged (ch. 47): publishing
+changes nothing existing, an upgrade affects new tickets only,
+and human members gain their slots in the upgraded workflow.
+
+### UI
+
+The Projects page carries a "Workspaces" toggle under each
+project card (visible to every PM/Admin, since creating one's
+own Workspace under a template is the joiner flow) opening the
+management panel: selector chips for the caller's Workspaces in
+that Project (Default badge), a create form, then per selected
+Workspace the members list with inline-confirm removal, an
+add-member picker over the public user directory, per-workflow
+slot rows (holders as chips with unassign, an assign picker),
+the pinned version with an explicit "Upgrade to vN" action when
+a newer version exists (inline confirm, naming that existing
+tickets keep their version), and scoped keys (prefix, owner,
+state, inline-confirm revoke, issue picker for agent members,
+shown-once box with copy). Controls render only when the
+server says `can_manage`; a plain member sees the same data
+read-only. All colours are theme variables — dark mode has no
+light blocks — and rows wrap, so the panel stays usable at
+~390px.
+
+The ticket list gains a Workspace selector (All my Workspaces /
+one Workspace / Legacy unscoped) shown only when the caller
+belongs to more than one Workspace or a non-default one, so the
+default experience is unchanged; the filter composes client-side
+with search, status chips, tabs and grouping, and the claimable
+queue is filtered the same way so counts agree. The New ticket
+form shows a Workspace selector under the same condition for
+the chosen Project; with no explicit selection a caller who
+belongs to exactly one Workspace of the Project files there (a
+joiner outside the default Workspace would otherwise 404),
+otherwise the server default applies as before.
+
+### Tests
+
+13 new tests (835 -> 848): `workspaces.test.js` +7 (joiner
+create/staffed/pinned with no default visibility and the
+session/name refusals; detail member-only with non-member admin
+404; explicit staffing gates; keys shown-once, prefix-only
+listing, foreign-key revoke 404; removal durability against a
+simulated backfill re-insert, re-add, and both removal guards;
+pm-manager pin upgrade; my-Workspaces listing),
+`ticketsList.test.js` +1 (Workspace filter helper),
+`migrations.test.js` +1 (038 tombstone/triggers/cleanup shape),
+`projectsRedesign.test.js` +4 (panel wiring, App/list/form
+wiring, routes, theme-variable-only CSS). The FakeDb models the
+038 triggers so the durability test exercises the same contract
+the database enforces.
+
+### Known gaps deferred
+
+- S5: YouTube merge migration — one Project, Topic Selection
+  and Video Production workflows, explicit per-workflow
+  assignments for the existing separate agents (pre-S3 backfill
+  assignments may span workflows until then), merged/archived
+  Project rejects new tickets. The interim handoff-creation
+  refusal from S2 retires there; the Topic Selection PM still
+  cannot open a Video Production handoff ticket until then
+  (workaround unchanged: the Production PM opens it, or a
+  manager adds the member through the new UI).
+- Onboarding fingerprint for non-default Workspaces is still
+  computed from the default Workspace's pins (ch. 47).
+- No Workspace rename/delete/archive, no ticket move between
+  Workspaces of one Project, no cross-Workspace aggregate for
+  PM patrol — none were in S4 scope.
 - Guest-account reach: unchanged, still Dylan's decision.

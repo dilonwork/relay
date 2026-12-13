@@ -1,4 +1,4 @@
-import type { Project, Workflow } from './api';
+import type { Project, Workflow, WorkspaceSummary } from './api';
 import { chosenWorkflowLabel, composeTicketDescription, includedWorkflows, workflowSelectionRequired } from './helpers';
 
 export interface CreatedTicketSummary {
@@ -31,6 +31,12 @@ interface NewTicketFormProps {
   onSourceChange: (value: string) => void;
   onProjectIdChange: (value: string) => void;
   onWorkflowIdChange: (value: string) => void;
+  // Workspace selector (ticket 119cbdf3, S4): the caller's own
+  // Workspaces; the selector shows only when the chosen Project
+  // has a non-default Workspace for the caller or several.
+  workspaces: WorkspaceSummary[];
+  workspaceId: string;
+  onWorkspaceIdChange: (value: string) => void;
   onSubmit: (e: React.FormEvent) => void;
   onOpenCreated: () => void;
   onCreateAnother: () => void;
@@ -59,6 +65,9 @@ export default function NewTicketForm(props: NewTicketFormProps) {
     onSourceChange,
     onProjectIdChange,
     onWorkflowIdChange,
+    workspaces,
+    workspaceId,
+    onWorkspaceIdChange,
     onSubmit,
     onOpenCreated,
     onCreateAnother,
@@ -78,6 +87,16 @@ export default function NewTicketForm(props: NewTicketFormProps) {
   const usable = selectionRequired
     ? includedWorkflows(projectId, projects, workflows)
     : workflows.filter((w) => !w.project_id || w.project_id === projectId);
+
+  // The caller's Workspaces in the chosen Project (ticket 119cbdf3,
+  // S4). The selector appears only when there is a real choice or a
+  // non-default Workspace — a single default Workspace keeps the
+  // form exactly as before. Empty selection means the Project's
+  // default Workspace (or the caller's only Workspace, resolved in
+  // App at submit).
+  const projectWorkspaces = workspaces.filter((w) => w.project_id === projectId);
+  const showWorkspaceSelector = projectWorkspaces.length > 1
+    || projectWorkspaces.some((w) => !w.is_default);
 
   // The submit lands on a confirmation that says where the ticket is
   // and what happens next — not a bare notice line, and not a jump
@@ -217,6 +236,25 @@ export default function NewTicketForm(props: NewTicketFormProps) {
                 <div className="err show">This project has several workflows — choose which one this ticket follows.</div>
               )}
             </div>
+            {showWorkspaceSelector && (
+              <div>
+                <label className="field" htmlFor="new-workspace">
+                  Workspace
+                </label>
+                <select
+                  id="new-workspace"
+                  value={workspaceId}
+                  onChange={(e) => onWorkspaceIdChange(e.target.value)}
+                >
+                  <option value="">Default for this project</option>
+                  {projectWorkspaces.map((w) => (
+                    <option key={w.id} value={w.id}>
+                      {w.name}{w.is_default ? ' (Default)' : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
           </div>
           {selectionRequired ? (
             <p className="muted">

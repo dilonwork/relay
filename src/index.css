@@ -1560,3 +1560,52 @@ input.bad, textarea.bad { border-color: var(--error); }
      the toggle-row buttons inside them keep 44px. */
   .editor-card .replace-notice .link { min-height: 44px; }
 }
+
+/* Workspace management (ticket 119cbdf3, S4): the per-Project
+   panel under its card — selector chips, members, workflow role
+   slots, scoped keys, pin upgrades. Theme variables only, so dark
+   mode has no light blocks; rows wrap instead of squeezing, so
+   the panel stays usable at ~390px. */
+.workspaces-panel {
+  border: 1px solid var(--card-border);
+  border-radius: 8px;
+  background: var(--card-bg);
+  padding: 12px 14px;
+  margin: 4px 0 8px;
+}
+.workspaces-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.workspaces-head h4 { margin: 0; font-size: 14px; color: var(--text); }
+.workspaces-panel h5 { margin: 14px 0 6px; font-size: 13px; color: var(--text); }
+.workspaces-error { color: var(--tint-red-text); font-size: 13px; }
+.workspaces-create { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; margin: 8px 0; }
+.workspaces-create input { min-width: 0; }
+.workspaces-detail { border-top: 1px solid var(--border); margin-top: 10px; padding-top: 4px; }
+.workspaces-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+  color: var(--text);
+}
+.workspaces-row code { background: var(--code-bg); border: 1px solid var(--border); border-radius: 4px; padding: 2px 7px; font-size: 12px; }
+.workspaces-slot { padding-left: 12px; }
+.workspaces-slot .chip { display: inline-flex; align-items: center; gap: 4px; margin: 2px 2px 2px 0; }
+.workspaces-confirm { display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.workspaces-form-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; }
+.workspaces-form-row select { width: auto; max-width: 100%; }
+.workspaces-workflow { margin-bottom: 6px; }
+/* TicketList Workspace selector (ticket 119cbdf3, S4): same type
+   size and weight as the group-by selector beside it. */
+.tickets-workspace-filter { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; color: var(--text); }
+.tickets-workspace-filter select { width: auto; max-width: 100%; }
+@media (max-width: 720px) {
+  .workspaces-panel { padding: 10px; }
+  .workspaces-row { align-items: flex-start; }
+  .workspaces-form-row select { flex: 1 1 160px; }
+  .tickets-workspace-filter { flex: 1 1 100%; }
+  .tickets-workspace-filter select { flex: 1; min-height: 44px; }
+}

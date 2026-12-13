@@ -1,9 +1,12 @@
 // Relay Workspace service: default Workspace provisioning, membership
 // and workflow-scoped role queries, actor context, backfill
-// verification, the S2 enforcement predicates, and the S3 workflow
-// version / Workspace pin data layer (ticket f9f34724 S1, ticket
-// fdc8d948 S2, ticket 0dec4b81 S3 of the Workspace split, design
-// doc ch. 45-47).
+// verification, the S2 enforcement predicates, the S3 workflow
+// version / Workspace pin data layer, and the S4 management gate
+// (ticket f9f34724 S1, ticket fdc8d948 S2, ticket 0dec4b81 S3,
+// ticket 119cbdf3 S4 of the Workspace split, design doc ch. 45-48).
+// The management operations themselves live in server/projects.js,
+// which can also mint scoped keys through server/auth.js without an
+// import cycle (auth requires this module).
 //
 // A Project is the flow template; a Workspace under it is the
 // tenant/team instance that owns members, tickets, documents and
@@ -475,6 +478,28 @@ function contextHasWorkflowRole(context, { workspaceId, workflowId, role }) {
   );
 }
 
+// The S4 management gate (ticket 119cbdf3, design doc ch. 48): who
+// may manage one Workspace — its members, workflow-scoped role
+// assignments, scoped keys and pin upgrades. A manager is a member
+// who either holds the admin account role or holds a pm assignment
+// in the Workspace (any included workflow): Dylan manages every
+// default Workspace as a human-admin member, and a joiner who
+// created their own Workspace manages it through the pm slot they
+// were staffed with, without seeing the default Workspace. A
+// maintainer/admin who is not a member manages nothing here
+// (decision 3, no break-glass). Pure over the resolved context;
+// the management mutations additionally require a session (an API
+// key never mints keys or changes membership), which the service
+// in server/projects.js enforces.
+function isWorkspaceManager(actor, actorRoles, workspaceId) {
+  if (!actor || !workspaceId) return false;
+  if (!contextIsMember(actor, workspaceId)) return false;
+  if (Array.isArray(actorRoles) && actorRoles.includes('admin')) return true;
+  return (actor.role_assignments || []).some(
+    (a) => a.workspace_id === workspaceId && a.role === 'pm'
+  );
+}
+
 // --- S2 enforcement (ticket fdc8d948, design doc ch. 45) ---
 //
 // Every service entry point takes the actor context requireAuth
@@ -669,12 +694,17 @@ async function resolveCreationWorkspace(db, actor, { projectId, workspaceId }) {
 //
 // Publishing a version changes nothing existing; moving a
 // Workspace pin is the explicit upgrade, and it affects new
-// tickets only — in-flight tickets keep their snapshot. Template
-// management is Admin work, and the Workspace gate is S2's: a
-// Workspace the actor cannot see (or that belongs to another
-// Project) answers the same 404 as a nonexistent one, no admin
-// break-glass (decision 3). A degraded actor fails closed with
-// that 404 — pin management is not a duty path.
+// tickets only — in-flight tickets keep their snapshot. The
+// Workspace gate is S2's: a Workspace the actor cannot see (or
+// that belongs to another Project) answers the same 404 as a
+// nonexistent one, no admin break-glass (decision 3). Upgrading
+// is Workspace management (ticket 119cbdf3, S4): a manager —
+// admin member, or member holding a pm assignment in the
+// Workspace — may move the pin, so a joiner can upgrade their own
+// Workspace without an admin; S3's admin-only gate widened to the
+// shared management gate, nothing else about the upgrade changed.
+// A degraded actor fails closed with that 404 — pin management is
+// not a duty path.
 async function resolvePinWorkspace(db, actor, projectId, workspaceId) {
   const notFound = { ok: false, status: 404, error: 'workspace_not_found', message: 'Workspace not found.' };
   if (actor && actor.degraded) return notFound;
@@ -702,14 +732,20 @@ async function listWorkspacePins(db, { projectId, workspaceId, actor }) {
 }
 
 async function upgradeWorkspacePin(db, { actorId, actorRoles, projectId, workspaceId, workflowId, workflowVersionId, actor }) {
-  if (!Array.isArray(actorRoles) || !actorRoles.includes('admin')) {
-    return { ok: false, status: 403, error: 'wrong_role', message: 'Only an Admin may upgrade a Workspace workflow pin.' };
-  }
   if (!actorId || !String(actorId).trim()) {
     return { ok: false, status: 400, error: 'bad_request', message: 'actor_id is required.' };
   }
   const resolved = await resolvePinWorkspace(db, actor, projectId, workspaceId);
   if (!resolved.ok) return resolved;
+  // Management gate (ticket 119cbdf3, S4): admin member or
+  // pm-assignment member. Without an actor (internal callers,
+  // pre-S2 tests) the historical admin check decides, as before.
+  const mayUpgrade = actor
+    ? isWorkspaceManager(actor, actorRoles, workspaceId)
+    : Array.isArray(actorRoles) && actorRoles.includes('admin');
+  if (!mayUpgrade) {
+    return { ok: false, status: 403, error: 'wrong_role', message: 'Only a Workspace manager (an Admin member, or a member holding a PM assignment in this Workspace) may upgrade a Workspace workflow pin.' };
+  }
   const cleanWorkflowId = workflowId === undefined || workflowId === null || !String(workflowId).trim()
     ? null
     : String(workflowId).trim();
@@ -885,6 +921,7 @@ module.exports = {
   resolveActorContext,
   contextIsMember,
   contextHasWorkflowRole,
+  isWorkspaceManager,
   visibleWorkspaceIds,
   rowVisibleTo,
   filterVisible,

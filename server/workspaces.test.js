@@ -10,6 +10,10 @@
 // two workflows, and an unmappable key.
 const assert = require('node:assert/strict');
 const workspaces = require('./workspaces.js');
+// S4 management operations live in projects.js (it can mint scoped
+// keys through auth.js without an import cycle); they are tested
+// here against the same fake.
+const projects = require('./projects.js');
 
 let passed = 0;
 function ok(name, fn) {
@@ -32,6 +36,12 @@ class FakeDb {
     this.workspaceRoleAssignments = [];
     this.workflowVersions = [];
     this.workspacePins = [];
+    // S4 (ticket 119cbdf3): removal tombstones. The fake applies
+    // the migration-038 trigger rule on member/assignment inserts
+    // below, so durability is exercised at the service level; the
+    // trigger SQL itself is statically checked in
+    // migrations.test.js.
+    this.workspaceMemberRemovals = [];
     this.seq = 0;
   }
 
@@ -78,6 +88,21 @@ class FakeDb {
       return { rows: w ? [{ ...w }] : [] };
     }
     if (sql.startsWith('INSERT INTO workspaces')) {
+      // S4 management creation (ticket 119cbdf3): named, non-default.
+      if (sql.includes('FALSE')) {
+        if (this.workspaces.some((x) => x.project_id === params[0] && x.name === params[1])) {
+          const err = new Error('duplicate key value violates unique constraint');
+          err.code = '23505';
+          throw err;
+        }
+        const w = {
+          id: `test-workspace-${++this.seq}`, project_id: params[0], name: params[1],
+          is_default: false, created_by: params[2] ?? null,
+          created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+        };
+        this.workspaces.push(w);
+        return { rows: [{ ...w }] };
+      }
       if (this.workspaces.some((x) => x.project_id === params[0] && x.is_default)) {
         return { rows: [] };
       }
@@ -110,7 +135,13 @@ class FakeDb {
       return { rows: u ? [{ ...u, roles: [...u.roles] }] : [] };
     }
     if (sql.startsWith('INSERT INTO workspace_members')) {
-      if (!this.workspaceMembers.some((m) => m.workspace_id === params[0] && m.user_id === params[1])) {
+      // Migration 038 trigger: a tombstoned pair never re-joins
+      // through any insert path (the startup backfill included).
+      const tombstoned = this.workspaceMemberRemovals.some(
+        (r) => r.workspace_id === params[0] && r.user_id === params[1]
+      );
+      if (!tombstoned
+        && !this.workspaceMembers.some((m) => m.workspace_id === params[0] && m.user_id === params[1])) {
         this.workspaceMembers.push({
           workspace_id: params[0], user_id: params[1], joined_at: new Date().toISOString(),
         });
@@ -119,8 +150,12 @@ class FakeDb {
     }
     if (sql.startsWith('INSERT INTO workspace_role_assignments')) {
       const row = { workspace_id: params[0], workflow_id: params[1], user_id: params[2], role: params[3] };
-      if (!this.workspaceRoleAssignments.some((a) => a.workspace_id === row.workspace_id
-        && a.workflow_id === row.workflow_id && a.user_id === row.user_id && a.role === row.role)) {
+      const tombstoned = this.workspaceMemberRemovals.some(
+        (r) => r.workspace_id === row.workspace_id && r.user_id === row.user_id
+      );
+      if (!tombstoned
+        && !this.workspaceRoleAssignments.some((a) => a.workspace_id === row.workspace_id
+          && a.workflow_id === row.workflow_id && a.user_id === row.user_id && a.role === row.role)) {
         this.workspaceRoleAssignments.push(row);
       }
       return { rows: [] };
@@ -260,6 +295,88 @@ class FakeDb {
       return { rows: this.workspaceRoleAssignments.filter(
         (a) => a.workspace_id === params[0]
       ).map((a) => ({ ...a })) };
+    }
+
+    // S4 management (ticket 119cbdf3).
+    if (sql.startsWith('SELECT * FROM projects WHERE id = $1')) {
+      const p = this.projects.find((x) => x.id === params[0]);
+      return { rows: p ? [{ ...p }] : [] };
+    }
+    if (sql.startsWith('SELECT workspace_id, user_id, joined_at FROM workspace_members')) {
+      return { rows: this.workspaceMembers.filter((m) => m.workspace_id === params[0]).map((m) => ({ ...m })) };
+    }
+    if (sql.startsWith('SELECT workspace_id, workflow_id, user_id, role FROM workspace_role_assignments')) {
+      return { rows: this.workspaceRoleAssignments.filter((a) => a.workspace_id === params[0]).map((a) => ({ ...a })) };
+    }
+    if (sql.startsWith('INSERT INTO workspace_member_removals')) {
+      if (!this.workspaceMemberRemovals.some((r) => r.workspace_id === params[0] && r.user_id === params[1])) {
+        this.workspaceMemberRemovals.push({
+          workspace_id: params[0], user_id: params[1], removed_by: params[2] ?? null,
+          removed_at: new Date().toISOString(),
+        });
+      }
+      return { rows: [] };
+    }
+    if (sql.startsWith('DELETE FROM workspace_member_removals')) {
+      this.workspaceMemberRemovals = this.workspaceMemberRemovals.filter(
+        (r) => !(r.workspace_id === params[0] && r.user_id === params[1])
+      );
+      return { rows: [] };
+    }
+    if (sql.startsWith('DELETE FROM workspace_role_assignments')) {
+      // Two shapes: member removal (workspace, user) and single
+      // unassign (workspace, workflow, user, role) with RETURNING.
+      const before = this.workspaceRoleAssignments.length;
+      if (sql.includes('RETURNING')) {
+        this.workspaceRoleAssignments = this.workspaceRoleAssignments.filter((a) => !(
+          a.workspace_id === params[0] && a.workflow_id === params[1]
+          && a.user_id === params[2] && a.role === params[3]
+        ));
+      } else {
+        this.workspaceRoleAssignments = this.workspaceRoleAssignments.filter((a) => !(
+          a.workspace_id === params[0] && a.user_id === params[1]
+        ));
+      }
+      const removed = before - this.workspaceRoleAssignments.length;
+      return { rows: sql.includes('RETURNING') && removed > 0 ? [{ workspace_id: params[0] }] : [] };
+    }
+    if (sql.startsWith('DELETE FROM workspace_members')) {
+      this.workspaceMembers = this.workspaceMembers.filter(
+        (m) => !(m.workspace_id === params[0] && m.user_id === params[1])
+      );
+      return { rows: [] };
+    }
+    if (sql.startsWith('SELECT * FROM api_keys WHERE workspace_id = $1')) {
+      return { rows: this.apiKeys.filter((k) => k.workspace_id === params[0]).map((k) => ({ ...k })) };
+    }
+    if (sql.startsWith('SELECT * FROM api_keys WHERE id = $1')) {
+      const k = this.apiKeys.find((x) => x.id === params[0]);
+      return { rows: k ? [{ ...k }] : [] };
+    }
+    if (sql.startsWith('INSERT INTO api_keys')) {
+      const row = {
+        id: `key-${++this.seq}`, user_id: params[0], name: params[1],
+        key_hash: params[2], key_prefix: params[3], created_by: params[4],
+        workspace_id: params[5], created_at: new Date().toISOString(),
+        last_used_at: null, revoked_at: null,
+      };
+      this.apiKeys.push(row);
+      return { rows: [{ ...row }] };
+    }
+    if (sql.startsWith('UPDATE api_keys SET revoked_at')) {
+      if (sql.includes('WHERE workspace_id = $1')) {
+        const rows = [];
+        for (const k of this.apiKeys) {
+          if (k.workspace_id === params[0] && k.user_id === params[1] && !k.revoked_at) {
+            k.revoked_at = new Date().toISOString();
+            rows.push({ id: k.id });
+          }
+        }
+        return { rows };
+      }
+      const k = this.apiKeys.find((x) => x.id === params[0]);
+      if (k && !k.revoked_at) k.revoked_at = new Date().toISOString();
+      return { rows: k ? [{ ...k }] : [] };
     }
     throw new Error(`FakeDb: unhandled query: ${sql}`);
   }
@@ -742,6 +859,418 @@ async function main() {
       projectId: 'proj-1', workspaceId: ws.id, actor: actorCtx({ memberOf: ['ws-elsewhere'] }),
     });
     assert.deepEqual([deniedList.ok, deniedList.status], [false, 404]);
+  });
+
+  // ---- S4 management (ticket 119cbdf3) --------------------------
+  // A multi-workflow Project with a default Workspace (Dylan, human
+  // admin + PM) and a joiner PM who belongs to nothing yet.
+  const s4Seed = async () => {
+    const db = new FakeDb();
+    db.seedProject('proj-1', 'wf-prod');
+    const topic = db.seedWorkflow('wf-topic', 'proj-1');
+    topic.states = [
+      { code: 'scanning', label: 'Scanning', sort_order: 1, is_start: true, is_terminal: false },
+      { code: 'decision', label: 'Decision', sort_order: 2, is_start: false, is_terminal: false },
+    ];
+    topic.roles = { scanning: { role: 'worker' }, decision: { role: 'pm' } };
+    topic.transitions = [];
+    const prod = db.seedWorkflow('wf-prod', 'proj-1');
+    prod.states = [
+      { code: 'script', label: 'Script', sort_order: 1, is_start: true, is_terminal: false },
+      { code: 'review', label: 'Review', sort_order: 2, is_start: false, is_terminal: false },
+    ];
+    prod.roles = { script: { role: 'engineer' }, review: { role: 'reviewer' } };
+    prod.transitions = [];
+    db.seedWorkflow('wf-other', 'proj-2');
+    db.seedUser('dylan', { kind: 'human', roles: ['admin', 'pm'] });
+    db.seedUser('joiner', { kind: 'human', roles: ['pm'] });
+    db.seedUser('eng-human', { kind: 'human', roles: ['engineer'] });
+    db.seedUser('agent-eng', { kind: 'agent', roles: ['engineer'], projectId: 'proj-1' });
+    const defaultWs = await workspaces.ensureDefaultWorkspace(db, { projectId: 'proj-1', createdBy: 'dylan' });
+    return { db, defaultWs };
+  };
+  // An actor context resolved from the fake's current state, the
+  // shape resolveActorContext returns.
+  const s4Actor = (db, userId, { authType = 'session', keyWorkspaceId = null } = {}) => ({
+    user_id: userId,
+    memberships: db.workspaceMembers
+      .filter((m) => m.user_id === userId)
+      .map((m) => {
+        const w = db.workspaces.find((x) => x.id === m.workspace_id);
+        return { workspace_id: w.id, project_id: w.project_id, name: w.name, is_default: w.is_default };
+      }),
+    role_assignments: db.workspaceRoleAssignments
+      .filter((a) => a.user_id === userId)
+      .map((a) => ({ workspace_id: a.workspace_id, workflow_id: a.workflow_id, role: a.role })),
+    key_workspace_id: keyWorkspaceId,
+    auth_type: authType,
+  });
+
+  await ok('S4: a joiner creates their own Workspace, staffed and pinned, without seeing the default (ticket 119cbdf3)', async () => {
+    const { db, defaultWs } = await s4Seed();
+    const joiner = s4Actor(db, 'joiner');
+    const created = await projects.createWorkspace(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-1', name: 'Joiner Team', actor: joiner,
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    assert.equal(created.status, 201);
+    const ws = created.workspace;
+    assert.equal(ws.is_default, false);
+    assert.equal(ws.can_manage, true, 'creator manages through their pm assignment');
+    // Creator is the only member: human admins join default
+    // Workspaces only (decision 2), never a joiner's Workspace.
+    assert.deepEqual(
+      db.workspaceMembers.filter((m) => m.workspace_id === ws.id).map((m) => m.user_id),
+      ['joiner'],
+    );
+    // Own workflow roles assigned in every included workflow; pins
+    // at each included workflow's latest version.
+    assert.deepEqual(
+      db.workspaceRoleAssignments.filter((a) => a.workspace_id === ws.id && a.user_id === 'joiner')
+        .map((a) => `${a.workflow_id}:${a.role}`).sort(),
+      ['wf-prod:pm', 'wf-topic:pm'],
+    );
+    assert.deepEqual(
+      db.workspacePins.filter((p) => p.workspace_id === ws.id).map((p) => p.workflow_id).sort(),
+      ['wf-prod', 'wf-topic'],
+    );
+    // Listing is membership-scoped both ways: the joiner does not
+    // learn the default Workspace exists, Dylan does not learn the
+    // joiner's does (decision 3/4, no maintainer break-glass).
+    const joinerList = await projects.listProjectWorkspaces(db, {
+      projectId: 'proj-1', actor: s4Actor(db, 'joiner'), actorRoles: ['pm'],
+    });
+    assert.deepEqual(joinerList.workspaces.map((w) => w.id), [ws.id]);
+    const dylanList = await projects.listProjectWorkspaces(db, {
+      projectId: 'proj-1', actor: s4Actor(db, 'dylan'), actorRoles: ['admin', 'pm'],
+    });
+    assert.deepEqual(dylanList.workspaces.map((w) => w.id), [defaultWs.id]);
+    // Name collision, API key, wrong role, missing Project.
+    const dupe = await projects.createWorkspace(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-1', name: 'Joiner Team', actor: s4Actor(db, 'joiner'),
+    });
+    assert.deepEqual([dupe.ok, dupe.status, dupe.error], [false, 409, 'workspace_name_taken']);
+    const byKey = await projects.createWorkspace(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-1', name: 'Key Team',
+      actor: s4Actor(db, 'joiner', { authType: 'api_key', keyWorkspaceId: ws.id }),
+    });
+    assert.deepEqual([byKey.ok, byKey.status, byKey.error], [false, 403, 'api_key_cannot_create_workspace']);
+    const byEngineer = await projects.createWorkspace(db, {
+      actorId: 'eng-human', actorRoles: ['engineer'], projectId: 'proj-1', name: 'Eng Team',
+      actor: s4Actor(db, 'eng-human'),
+    });
+    assert.deepEqual([byEngineer.ok, byEngineer.status, byEngineer.error], [false, 403, 'wrong_role']);
+    const noProject = await projects.createWorkspace(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-nope', name: 'Nowhere',
+      actor: s4Actor(db, 'joiner'),
+    });
+    assert.deepEqual([noProject.ok, noProject.status, noProject.error], [false, 404, 'project_not_found']);
+    assert.equal(db.workspaces.filter((w) => !w.is_default).length, 1, 'refusals create nothing');
+  });
+
+  await ok('S4: workspace detail is member-only; a non-member admin gets the same 404 (ticket 119cbdf3)', async () => {
+    const { db, defaultWs } = await s4Seed();
+    const created = await projects.createWorkspace(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-1', name: 'Joiner Team',
+      actor: s4Actor(db, 'joiner'),
+    });
+    const ws = created.workspace;
+    const detail = await projects.getWorkspaceDetail(db, {
+      projectId: 'proj-1', workspaceId: ws.id, actor: s4Actor(db, 'joiner'), actorRoles: ['pm'],
+    });
+    assert.equal(detail.ok, true, JSON.stringify(detail));
+    assert.equal(detail.workspace.can_manage, true);
+    assert.deepEqual(detail.members.map((m) => m.user_id), ['joiner']);
+    assert.deepEqual(
+      Object.fromEntries(detail.workflows.map((w) => [w.workflow_id, w.roles])),
+      { 'wf-topic': ['worker', 'pm'], 'wf-prod': ['engineer', 'reviewer'] },
+      'slot roles come from the pinned definitions',
+    );
+    assert.equal(detail.pins.length, 2);
+    assert.deepEqual(detail.keys, []);
+    const adminPeek = await projects.getWorkspaceDetail(db, {
+      projectId: 'proj-1', workspaceId: ws.id, actor: s4Actor(db, 'dylan'), actorRoles: ['admin', 'pm'],
+    });
+    assert.deepEqual([adminPeek.ok, adminPeek.status, adminPeek.error], [false, 404, 'workspace_not_found'],
+      'maintainer/admin non-member: no break-glass read');
+    const joinerPeek = await projects.getWorkspaceDetail(db, {
+      projectId: 'proj-1', workspaceId: defaultWs.id, actor: s4Actor(db, 'joiner'), actorRoles: ['pm'],
+    });
+    assert.deepEqual([joinerPeek.ok, joinerPeek.status], [false, 404]);
+  });
+
+  await ok('S4: staffing slots is explicit — agents get no automatic slot, humans get their own roles (ticket 119cbdf3)', async () => {
+    const { db } = await s4Seed();
+    const created = await projects.createWorkspace(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-1', name: 'Joiner Team',
+      actor: s4Actor(db, 'joiner'),
+    });
+    const ws = created.workspace;
+    const mgr = () => s4Actor(db, 'joiner');
+    const added = await projects.addWorkspaceMember(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-1', workspaceId: ws.id,
+      userId: 'agent-eng', actor: mgr(),
+    });
+    assert.equal(added.ok, true, JSON.stringify(added));
+    assert.equal(
+      db.workspaceRoleAssignments.filter((a) => a.workspace_id === ws.id && a.user_id === 'agent-eng').length,
+      0, 'agent member holds no slot until explicitly assigned',
+    );
+    const assigned = await projects.assignWorkspaceRole(db, {
+      actorRoles: ['pm'], projectId: 'proj-1', workspaceId: ws.id,
+      userId: 'agent-eng', workflowId: 'wf-prod', role: 'engineer', actor: mgr(),
+    });
+    assert.equal(assigned.ok, true, JSON.stringify(assigned));
+    const badSlot = await projects.assignWorkspaceRole(db, {
+      actorRoles: ['pm'], projectId: 'proj-1', workspaceId: ws.id,
+      userId: 'agent-eng', workflowId: 'wf-prod', role: 'worker', actor: mgr(),
+    });
+    assert.deepEqual([badSlot.ok, badSlot.status, badSlot.error], [false, 400, 'unknown_role_slot'],
+      'worker is not a slot of the production workflow');
+    const foreign = await projects.assignWorkspaceRole(db, {
+      actorRoles: ['pm'], projectId: 'proj-1', workspaceId: ws.id,
+      userId: 'agent-eng', workflowId: 'wf-other', role: 'engineer', actor: mgr(),
+    });
+    assert.deepEqual([foreign.ok, foreign.status, foreign.error], [false, 404, 'workflow_not_found']);
+    const nonMember = await projects.assignWorkspaceRole(db, {
+      actorRoles: ['pm'], projectId: 'proj-1', workspaceId: ws.id,
+      userId: 'eng-human', workflowId: 'wf-prod', role: 'engineer', actor: mgr(),
+    });
+    assert.deepEqual([nonMember.ok, nonMember.status, nonMember.error], [false, 400, 'not_a_member']);
+    const unassigned = await projects.unassignWorkspaceRole(db, {
+      actorRoles: ['pm'], projectId: 'proj-1', workspaceId: ws.id,
+      userId: 'agent-eng', workflowId: 'wf-prod', role: 'engineer', actor: mgr(),
+    });
+    assert.equal(unassigned.ok, true, JSON.stringify(unassigned));
+    const unassignAgain = await projects.unassignWorkspaceRole(db, {
+      actorRoles: ['pm'], projectId: 'proj-1', workspaceId: ws.id,
+      userId: 'agent-eng', workflowId: 'wf-prod', role: 'engineer', actor: mgr(),
+    });
+    assert.deepEqual([unassignAgain.ok, unassignAgain.status, unassignAgain.error],
+      [false, 404, 'assignment_not_found']);
+    // Human member: own workflow roles provisioned across included
+    // workflows, the S1/S3 human rule.
+    await projects.addWorkspaceMember(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-1', workspaceId: ws.id,
+      userId: 'eng-human', actor: mgr(),
+    });
+    assert.deepEqual(
+      db.workspaceRoleAssignments.filter((a) => a.workspace_id === ws.id && a.user_id === 'eng-human')
+        .map((a) => `${a.workflow_id}:${a.role}`).sort(),
+      ['wf-prod:engineer', 'wf-topic:engineer'],
+    );
+    // A non-manager member and an API key cannot manage.
+    const byMember = await projects.addWorkspaceMember(db, {
+      actorId: 'eng-human', actorRoles: ['engineer'], projectId: 'proj-1', workspaceId: ws.id,
+      userId: 'dylan', actor: s4Actor(db, 'eng-human'),
+    });
+    assert.deepEqual([byMember.ok, byMember.status, byMember.error], [false, 403, 'wrong_role']);
+    const byKey = await projects.addWorkspaceMember(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-1', workspaceId: ws.id,
+      userId: 'dylan', actor: s4Actor(db, 'joiner', { authType: 'api_key', keyWorkspaceId: ws.id }),
+    });
+    assert.deepEqual([byKey.ok, byKey.status, byKey.error], [false, 403, 'session_required']);
+  });
+
+  await ok('S4: scoped keys are shown once, listed by prefix only, and revoke is Workspace-scoped (ticket 119cbdf3)', async () => {
+    const { db, defaultWs } = await s4Seed();
+    const created = await projects.createWorkspace(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-1', name: 'Joiner Team',
+      actor: s4Actor(db, 'joiner'),
+    });
+    const ws = created.workspace;
+    const mgr = () => s4Actor(db, 'joiner');
+    await projects.addWorkspaceMember(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-1', workspaceId: ws.id,
+      userId: 'agent-eng', actor: mgr(),
+    });
+    const issued = await projects.issueWorkspaceKey(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-1', workspaceId: ws.id,
+      userId: 'agent-eng', actor: mgr(),
+    });
+    assert.equal(issued.ok, true, JSON.stringify(issued));
+    assert.equal(issued.status, 201);
+    assert.ok(issued.key.key.startsWith('rl_'), 'full key shown once at issuance');
+    assert.equal(issued.key.workspace_id, ws.id, 'key is scoped to the Workspace');
+    const stored = db.apiKeys.find((k) => k.id === issued.key.id);
+    assert.notEqual(stored.key_hash, issued.key.key, 'only the hash is stored');
+    assert.ok(!JSON.stringify(stored).includes(issued.key.key), 'plaintext key nowhere in the row');
+    const detail = await projects.getWorkspaceDetail(db, {
+      projectId: 'proj-1', workspaceId: ws.id, actor: mgr(), actorRoles: ['pm'],
+    });
+    assert.equal(detail.keys.length, 1);
+    assert.equal(detail.keys[0].key, undefined, 'listings never re-serve the full key');
+    assert.equal(detail.keys[0].key_prefix, issued.key.key_prefix);
+    // Humans hold no keys; non-members hold no scoped key.
+    await projects.addWorkspaceMember(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-1', workspaceId: ws.id,
+      userId: 'eng-human', actor: mgr(),
+    });
+    const humanKey = await projects.issueWorkspaceKey(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-1', workspaceId: ws.id,
+      userId: 'eng-human', actor: mgr(),
+    });
+    assert.deepEqual([humanKey.ok, humanKey.status, humanKey.error], [false, 403, 'human_no_api_key']);
+    const outsiderKey = await projects.issueWorkspaceKey(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-1', workspaceId: ws.id,
+      userId: 'dylan', actor: mgr(),
+    });
+    assert.deepEqual([outsiderKey.ok, outsiderKey.status, outsiderKey.error], [false, 400, 'not_a_member']);
+    // Revoking another Workspace's key answers the same 404 as a
+    // nonexistent key, and revokes nothing.
+    db.apiKeys.push({
+      id: 'key-default', user_id: 'agent-eng', name: 'default key', key_hash: 'x',
+      key_prefix: 'rl_zzzz', created_by: 'dylan', workspace_id: defaultWs.id,
+      created_at: new Date().toISOString(), last_used_at: null, revoked_at: null,
+    });
+    const foreignRevoke = await projects.revokeWorkspaceKey(db, {
+      actorRoles: ['pm'], projectId: 'proj-1', workspaceId: ws.id,
+      keyId: 'key-default', actor: mgr(),
+    });
+    assert.deepEqual([foreignRevoke.ok, foreignRevoke.status, foreignRevoke.error],
+      [false, 404, 'api_key_not_found']);
+    assert.equal(db.apiKeys.find((k) => k.id === 'key-default').revoked_at, null);
+    const revoked = await projects.revokeWorkspaceKey(db, {
+      actorRoles: ['pm'], projectId: 'proj-1', workspaceId: ws.id,
+      keyId: issued.key.id, actor: mgr(),
+    });
+    assert.equal(revoked.ok, true, JSON.stringify(revoked));
+    assert.ok(db.apiKeys.find((k) => k.id === issued.key.id).revoked_at, 'key revoked');
+  });
+
+  await ok('S4: member removal is durable — tombstone blocks backfill resurrection, re-adding clears it (ticket 119cbdf3)', async () => {
+    const { db, defaultWs } = await s4Seed();
+    const created = await projects.createWorkspace(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-1', name: 'Joiner Team',
+      actor: s4Actor(db, 'joiner'),
+    });
+    const ws = created.workspace;
+    const mgr = () => s4Actor(db, 'joiner');
+    await projects.addWorkspaceMember(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-1', workspaceId: ws.id,
+      userId: 'agent-eng', actor: mgr(),
+    });
+    await projects.assignWorkspaceRole(db, {
+      actorRoles: ['pm'], projectId: 'proj-1', workspaceId: ws.id,
+      userId: 'agent-eng', workflowId: 'wf-prod', role: 'engineer', actor: mgr(),
+    });
+    const issued = await projects.issueWorkspaceKey(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-1', workspaceId: ws.id,
+      userId: 'agent-eng', actor: mgr(),
+    });
+    assert.equal(issued.ok, true, JSON.stringify(issued));
+    const removed = await projects.removeWorkspaceMember(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-1', workspaceId: ws.id,
+      userId: 'agent-eng', actor: mgr(),
+    });
+    assert.equal(removed.ok, true, JSON.stringify(removed));
+    assert.equal(removed.revoked_keys, 1, 'scoped keys revoked on removal');
+    assert.equal(await workspaces.isWorkspaceMember(db, 'agent-eng', ws.id), false);
+    assert.equal(
+      db.workspaceRoleAssignments.filter((a) => a.workspace_id === ws.id && a.user_id === 'agent-eng').length,
+      0, 'assignments deleted',
+    );
+    assert.ok(db.apiKeys.find((k) => k.id === issued.key.id).revoked_at);
+    // Simulate the migration-036 startup backfill re-inserting the
+    // membership and assignments: the tombstone (migration 038
+    // trigger, modeled by the fake) keeps the removal durable.
+    await workspaces.addWorkspaceMember(db, ws.id, 'agent-eng');
+    await workspaces.addSlotAssignments(db, {
+      workspaceId: ws.id, userId: 'agent-eng',
+      slots: [{ workflowId: 'wf-prod', role: 'engineer' }],
+    });
+    assert.equal(await workspaces.isWorkspaceMember(db, 'agent-eng', ws.id), false,
+      'backfill cannot resurrect a removed member');
+    assert.equal(
+      db.workspaceRoleAssignments.filter((a) => a.workspace_id === ws.id && a.user_id === 'agent-eng').length,
+      0, 'backfill cannot resurrect removed assignments',
+    );
+    // Explicit re-adding clears the tombstone and works.
+    const readded = await projects.addWorkspaceMember(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-1', workspaceId: ws.id,
+      userId: 'agent-eng', actor: mgr(),
+    });
+    assert.equal(readded.ok, true, JSON.stringify(readded));
+    assert.equal(await workspaces.isWorkspaceMember(db, 'agent-eng', ws.id), true);
+    assert.equal(db.workspaceMemberRemovals.length, 0, 'tombstone cleared on re-add');
+    // Guards: self-removal, non-member, human admin from default.
+    const selfRemove = await projects.removeWorkspaceMember(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-1', workspaceId: ws.id,
+      userId: 'joiner', actor: mgr(),
+    });
+    assert.deepEqual([selfRemove.ok, selfRemove.status, selfRemove.error],
+      [false, 400, 'cannot_remove_self']);
+    const ghostRemove = await projects.removeWorkspaceMember(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-1', workspaceId: ws.id,
+      userId: 'eng-human', actor: mgr(),
+    });
+    assert.deepEqual([ghostRemove.ok, ghostRemove.status, ghostRemove.error],
+      [false, 404, 'member_not_found']);
+    db.seedUser('admin-2', { kind: 'human', roles: ['admin'] });
+    db.workspaceMembers.push({ workspace_id: defaultWs.id, user_id: 'admin-2' });
+    const adminRemove = await projects.removeWorkspaceMember(db, {
+      actorId: 'dylan', actorRoles: ['admin', 'pm'], projectId: 'proj-1', workspaceId: defaultWs.id,
+      userId: 'admin-2', actor: s4Actor(db, 'dylan'),
+    });
+    assert.deepEqual([adminRemove.ok, adminRemove.status, adminRemove.error],
+      [false, 400, 'cannot_remove_admin_from_default']);
+  });
+
+  await ok('S4: a pm-assignment manager upgrades their own Workspace pin; a plain member cannot (ticket 119cbdf3)', async () => {
+    const { db } = await s4Seed();
+    const created = await projects.createWorkspace(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-1', name: 'Joiner Team',
+      actor: s4Actor(db, 'joiner'),
+    });
+    const ws = created.workspace;
+    await workspaces.publishWorkflowVersion(db, {
+      workflowId: 'wf-topic',
+      definition: { states: [], transitions: [], roles: {} },
+      publishedBy: 'dylan',
+    });
+    const upgraded = await workspaces.upgradeWorkspacePin(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-1', workspaceId: ws.id,
+      workflowId: 'wf-topic', actor: s4Actor(db, 'joiner'),
+    });
+    assert.equal(upgraded.ok, true, JSON.stringify(upgraded));
+    assert.equal(upgraded.pin.version, 2, 'joiner manager moves the pin without an admin');
+    await projects.addWorkspaceMember(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-1', workspaceId: ws.id,
+      userId: 'eng-human', actor: s4Actor(db, 'joiner'),
+    });
+    const denied = await workspaces.upgradeWorkspacePin(db, {
+      actorId: 'eng-human', actorRoles: ['engineer'], projectId: 'proj-1', workspaceId: ws.id,
+      workflowId: 'wf-topic', actor: s4Actor(db, 'eng-human'),
+    });
+    assert.deepEqual([denied.ok, denied.status, denied.error], [false, 403, 'wrong_role']);
+  });
+
+  await ok('S4: listMyWorkspaces feeds the selector — session memberships, scoped key one, legacy/degraded none (ticket 119cbdf3)', async () => {
+    const { db, defaultWs } = await s4Seed();
+    const created = await projects.createWorkspace(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-1', name: 'Joiner Team',
+      actor: s4Actor(db, 'joiner'),
+    });
+    const mine = await projects.listMyWorkspaces(db, {
+      actor: s4Actor(db, 'joiner'), actorRoles: ['pm'],
+    });
+    assert.deepEqual(mine.workspaces.map((w) => w.id), [created.workspace.id]);
+    assert.equal(mine.workspaces[0].project_name, 'proj-1');
+    assert.equal(mine.workspaces[0].can_manage, true);
+    const dylanMine = await projects.listMyWorkspaces(db, {
+      actor: s4Actor(db, 'dylan'), actorRoles: ['admin', 'pm'],
+    });
+    assert.deepEqual(dylanMine.workspaces.map((w) => w.id), [defaultWs.id]);
+    const keyMine = await projects.listMyWorkspaces(db, {
+      actor: s4Actor(db, 'joiner', { authType: 'api_key', keyWorkspaceId: created.workspace.id }),
+      actorRoles: ['pm'],
+    });
+    assert.deepEqual(keyMine.workspaces.map((w) => w.id), [created.workspace.id]);
+    const legacyMine = await projects.listMyWorkspaces(db, {
+      actor: s4Actor(db, 'joiner', { authType: 'api_key', keyWorkspaceId: null }),
+      actorRoles: ['pm'],
+    });
+    assert.deepEqual(legacyMine.workspaces, [], 'legacy-unscoped key belongs to no Workspace');
   });
 
   console.log(`\n${passed} workspace service tests passed.`);

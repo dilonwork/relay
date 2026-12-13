@@ -4,6 +4,7 @@ import type { Project, RoleAgent, Workflow } from './api';
 import { ROLE_LABELS } from './helpers';
 import type { ProjectAttention } from './helpers';
 import { filterProjectsByName, previewAgentUsernames } from './helpers';
+import WorkspacesPanel from './WorkspacesPanel';
 
 interface ProjectsPanelProps {
   projects: Project[];
@@ -53,6 +54,11 @@ interface ProjectsPanelProps {
   // Tickets view, so the user sees that project's tickets (as before,
   // when the list sat right below the projects card).
   onSelectProject: (id: string) => void;
+  // Workspace management (ticket 119cbdf3, S4): the signed-in user
+  // (the panel hides Remove on their own row) and a refresh hook
+  // for App's own-Workspace list after membership changes.
+  currentUserId: string;
+  onWorkspacesChanged: () => void;
 }
 
 // The roles one workflow assigns, in state order: the role agents an
@@ -100,6 +106,8 @@ export default function ProjectsPanel(props: ProjectsPanelProps) {
     onChangeProjectOnboardingMode,
     onClearCreatedAgents,
     onSelectProject,
+    currentUserId,
+    onWorkspacesChanged,
   } = props;
   const [workflows, setWorkflows] = useState<Workflow[]>([]);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -112,6 +120,9 @@ export default function ProjectsPanel(props: ProjectsPanelProps) {
   // target mode: same inline-confirmation pattern as the type
   // switch (ticket 20559c3f).
   const [modeChange, setModeChange] = useState<{ id: string; to: string } | null>(null);
+  // The project whose Workspace management panel is open (ticket
+  // 119cbdf3, S4); one at a time, under its card.
+  const [workspacesProjectId, setWorkspacesProjectId] = useState<string | null>(null);
 
   // The workflows list is loaded when the panel mounts: the project
   // cards show each project's chosen workflow, and the create form
@@ -460,6 +471,29 @@ export default function ProjectsPanel(props: ProjectsPanelProps) {
                       </button>
                     )}
                   </div>
+                )}
+                {/* Workspace management (ticket 119cbdf3, S4): every
+                    PM/Admin may open it — the panel lists only the
+                    Workspaces they belong to and offers creating
+                    their own under this Project template. */}
+                <div className="project-card-actions">
+                  <button
+                    type="button"
+                    className="link"
+                    aria-expanded={workspacesProjectId === p.id}
+                    onClick={() => setWorkspacesProjectId(
+                      workspacesProjectId === p.id ? null : p.id
+                    )}
+                  >
+                    {workspacesProjectId === p.id ? 'Hide Workspaces' : 'Workspaces'}
+                  </button>
+                </div>
+                {workspacesProjectId === p.id && (
+                  <WorkspacesPanel
+                    project={p}
+                    currentUserId={currentUserId}
+                    onWorkspacesChanged={onWorkspacesChanged}
+                  />
                 )}
               </div>
             );
