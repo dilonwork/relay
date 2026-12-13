@@ -691,22 +691,48 @@ function parseApiKey(req) {
   return header.trim() || null;
 }
 
+// Resolve the Workspace actor context without ever failing
+// authentication (ticket f9f34724, S1). The context is additive in
+// S1 — nothing enforces it yet — so a resolution failure must not
+// change auth behavior: initDb() is not awaited and the server
+// listens immediately, so while migration 036 has not finished (or
+// if it failed) the Workspace tables may not exist, and a valid
+// session or API key must still authenticate exactly as it did
+// before S1. On failure this degrades to empty memberships and
+// role assignments, keeps the key's Workspace scope, and logs the
+// error so the missing tables stay visible in the server log.
+async function resolveActorContextOrDegraded(db, user, keyWorkspaceId) {
+  try {
+    return await workspaces.resolveActorContext(db, user, keyWorkspaceId);
+  } catch (err) {
+    console.error('Actor context resolution failed; continuing with an empty Workspace context:', err.message);
+    return {
+      user_id: user.id,
+      memberships: [],
+      role_assignments: [],
+      key_workspace_id: keyWorkspaceId || null,
+    };
+  }
+}
+
 // Resolve the caller by session token first, then by API key. Either
 // credential resolves to the same user and roles; downstream role and
 // self-work checks cannot tell which one was used. The result also
 // carries the actor context (ticket f9f34724, S1): Workspace
 // memberships, workflow-scoped role assignments, and the API key's
 // Workspace scope (null for a session or a legacy-unscoped key).
-// S1 exposes the context without enforcing it; S2 enforces.
+// S1 exposes the context without enforcing it; S2 enforces. Actor
+// resolution degrades gracefully (see above) so S1 cannot turn a
+// missing Workspace table into a global auth failure.
 async function authenticateAny(db, req) {
   const sessionUser = await authenticate(db, parseBearerToken(req));
   if (sessionUser) {
-    const actor = await workspaces.resolveActorContext(db, sessionUser, null);
+    const actor = await resolveActorContextOrDegraded(db, sessionUser, null);
     return { user: sessionUser, authType: 'session', actor };
   }
   const record = await authenticateApiKeyRecord(db, parseApiKey(req));
   if (record) {
-    const actor = await workspaces.resolveActorContext(db, record.user, record.keyWorkspaceId);
+    const actor = await resolveActorContextOrDegraded(db, record.user, record.keyWorkspaceId);
     return { user: record.user, authType: 'api_key', actor };
   }
   return null;

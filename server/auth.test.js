@@ -982,6 +982,71 @@ async function main() {
     assert.equal(record.keyWorkspaceId, db.workspaces[0].id);
   });
 
+  await ok('S1: requireAuth still authenticates when the Workspace tables are missing (ticket f9f34724)', async () => {
+    // Regression test for the first-round review FAIL: actor-context
+    // resolution must never fail authentication. initDb() is not
+    // awaited and the server listens immediately, so while migration
+    // 036 has not finished (or if it failed) workspace_members /
+    // workspace_role_assignments may not exist; a valid session and
+    // a valid API key must still authenticate exactly as before S1,
+    // with a degraded empty actor context (key scope preserved).
+    const db = new FakeDb();
+    await auth.createFirstAdmin(db, { username: 'dylan', password: 'correct horse battery staple', displayName: 'Dylan' });
+    const logged = await auth.login(db, { username: 'dylan', password: 'correct horse battery staple' });
+    db.projects.push({ id: 'proj-1', name: 'Relay', workflow_id: 'wf-default' });
+    db.workflows.push({ id: 'wf-default', project_id: null, name: 'Default' });
+    const created = await auth.createAgent(db, {
+      username: 'relay-engineer', displayName: 'Relay Engineer', role: 'engineer', projectId: 'proj-1',
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    const scopedWorkspaceId = db.workspaces[0].id;
+
+    // Simulate the missing Workspace tables: every actor-context
+    // query throws the way Postgres would before 036 lands.
+    const realQuery = db.query.bind(db);
+    db.query = async (text, params) => {
+      if (/workspace_members|workspace_role_assignments/.test(text)) {
+        throw new Error('relation "workspace_members" does not exist');
+      }
+      return realQuery(text, params);
+    };
+    const loggedErrors = [];
+    const realConsoleError = console.error;
+    console.error = (...args) => { loggedErrors.push(args.join(' ')); };
+    try {
+      const middleware = auth.requireAuth(db);
+
+      // Session path: valid token still attaches the user.
+      const sessionReq = fakeReq(logged.token);
+      const sessionRes = fakeRes();
+      let sessionNext = null;
+      await middleware(sessionReq, sessionRes, (err) => { sessionNext = err || 'ok'; });
+      assert.equal(sessionNext, 'ok', 'session auth must not take the error path');
+      assert.equal(sessionReq.user.username, 'dylan');
+      assert.equal(sessionReq.authType, 'session');
+      assert.deepEqual(sessionReq.actor.memberships, []);
+      assert.deepEqual(sessionReq.actor.role_assignments, []);
+      assert.equal(sessionReq.actor.key_workspace_id, null);
+
+      // API-key path: valid scoped key still attaches the user and
+      // keeps its Workspace scope in the degraded context.
+      const keyReq = { headers: { 'x-api-key': created.key } };
+      const keyRes = fakeRes();
+      let keyNext = null;
+      await middleware(keyReq, keyRes, (err) => { keyNext = err || 'ok'; });
+      assert.equal(keyNext, 'ok', 'API-key auth must not take the error path');
+      assert.equal(keyReq.user.username, 'relay-engineer');
+      assert.equal(keyReq.authType, 'api_key');
+      assert.deepEqual(keyReq.actor.memberships, []);
+      assert.deepEqual(keyReq.actor.role_assignments, []);
+      assert.equal(keyReq.actor.key_workspace_id, scopedWorkspaceId, 'key scope survives degradation');
+    } finally {
+      console.error = realConsoleError;
+    }
+    assert.equal(loggedErrors.length, 2, 'each degraded resolution is logged');
+    assert.ok(loggedErrors.every((line) => line.includes('Actor context resolution failed')));
+  });
+
   await ok('S1: createApiKey validates an explicit Workspace scope (ticket f9f34724)', async () => {
     const db = new FakeDb();
     const agent = await auth.createUser(db, {

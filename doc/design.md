@@ -2359,6 +2359,16 @@ sessions and legacy-unscoped keys). `server/workspaces.js` exports
 `contextIsMember` / `contextHasWorkflowRole`. Nothing enforces on
 the context yet; S2 consumes it.
 
+Actor resolution never fails authentication: if the Workspace
+tables are missing or the actor query throws (the startup window
+before migration 036 finishes — `initDb()` is not awaited and the
+server listens immediately — or a failed 036), `requireAuth`
+degrades to empty memberships and role assignments, keeps the
+key's Workspace scope, logs the error, and the valid session or
+API key authenticates exactly as it did before S1. A regression
+test covers both credential paths with the Workspace tables
+missing.
+
 ### Verification runbook
 
 `verifyBackfill(db)` in `server/workspaces.js` reports per-Project
