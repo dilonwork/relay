@@ -347,6 +347,16 @@ async function main() {
     assert.ok(panel.includes('confirmRevoke'), 'revoke asks for inline confirmation');
     assert.ok(panel.includes('api.upgradeWorkspacePin'), 'panel carries the explicit pin upgrade action');
     assert.ok(panel.includes('can_manage'), 'controls render from the server-computed gate');
+    // Switching the selected Workspace disarms every inline
+    // confirm and the shown-once key box: a confirmation armed in
+    // one Workspace must never execute in another on one click
+    // (member/workflow ids are shared across Workspaces).
+    const disarm = panel.indexOf('setConfirmRemove(null)');
+    assert.ok(disarm > 0, 'switching Workspace disarms the remove confirm');
+    const effect = panel.slice(disarm, panel.indexOf('[selectedId, loadDetail]', disarm));
+    for (const clear of ['setConfirmRevoke(null)', 'setConfirmUpgrade(null)', 'setIssuedKey(null)']) {
+      assert.ok(effect.includes(clear), `switching Workspace clears ${clear} in the selectedId effect`);
+    }
     const projectsPanel = readSrc('ProjectsPanel.tsx');
     assert.ok(projectsPanel.includes('WorkspacesPanel'), 'Projects page hosts the panel per project card');
     assert.ok(projectsPanel.includes('workspacesProjectId'), 'one project\'s panel open at a time');

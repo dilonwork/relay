@@ -1245,6 +1245,54 @@ async function main() {
     assert.deepEqual([denied.ok, denied.status, denied.error], [false, 403, 'wrong_role']);
   });
 
+  await ok('S4: pin upgrade is session-only — an API-key manager is refused, pin unmoved (ticket 119cbdf3)', async () => {
+    const { db } = await s4Seed();
+    const created = await projects.createWorkspace(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-1', name: 'Joiner Team',
+      actor: s4Actor(db, 'joiner'),
+    });
+    const ws = created.workspace;
+    await workspaces.publishWorkflowVersion(db, {
+      workflowId: 'wf-topic',
+      definition: { states: [], transitions: [], roles: {} },
+      publishedBy: 'dylan',
+    });
+    const pinVersion = () => {
+      const pin = db.workspacePins.find(
+        (p) => p.workspace_id === ws.id && p.workflow_id === 'wf-topic',
+      );
+      return db.workflowVersions.find((v) => v.id === pin.workflow_version_id).version;
+    };
+    assert.equal(pinVersion(), 1, 'pin starts at v1');
+    // The joiner's own scoped key: member + pm assignment, so the
+    // manager gate alone would pass — the session gate must refuse.
+    const byKey = await workspaces.upgradeWorkspacePin(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-1', workspaceId: ws.id,
+      workflowId: 'wf-topic',
+      actor: s4Actor(db, 'joiner', { authType: 'api_key', keyWorkspaceId: ws.id }),
+    });
+    assert.deepEqual([byKey.ok, byKey.status, byKey.error], [false, 403, 'session_required']);
+    assert.equal(pinVersion(), 1, 'refused upgrade does not move the pin');
+    // Visibility still resolves first: a key that cannot see the
+    // Workspace hears the same 404 as a nonexistent one, no leak.
+    const invisible = await workspaces.upgradeWorkspacePin(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-1', workspaceId: ws.id,
+      workflowId: 'wf-topic',
+      actor: s4Actor(db, 'joiner', { authType: 'api_key', keyWorkspaceId: null }),
+    });
+    assert.deepEqual([invisible.ok, invisible.status, invisible.error],
+      [false, 404, 'workspace_not_found']);
+    assert.equal(pinVersion(), 1);
+    // The same manager over a session still upgrades.
+    const bySession = await workspaces.upgradeWorkspacePin(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-1', workspaceId: ws.id,
+      workflowId: 'wf-topic', actor: s4Actor(db, 'joiner'),
+    });
+    assert.equal(bySession.ok, true, JSON.stringify(bySession));
+    assert.equal(bySession.pin.version, 2);
+    assert.equal(pinVersion(), 2);
+  });
+
   await ok('S4: listMyWorkspaces feeds the selector — session memberships, scoped key one, legacy/degraded none (ticket 119cbdf3)', async () => {
     const { db, defaultWs } = await s4Seed();
     const created = await projects.createWorkspace(db, {

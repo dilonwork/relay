@@ -737,6 +737,16 @@ async function upgradeWorkspacePin(db, { actorId, actorRoles, projectId, workspa
   }
   const resolved = await resolvePinWorkspace(db, actor, projectId, workspaceId);
   if (!resolved.ok) return resolved;
+  // Session-only, like every other management mutation (ticket
+  // 119cbdf3, S4): visibility resolved first (404 above), then an
+  // API key — scoped or not, manager or not — answers 403
+  // session_required. Keys do not mutate management state.
+  if (actor && actor.auth_type === 'api_key') {
+    return {
+      ok: false, status: 403, error: 'session_required',
+      message: 'Workspace management requires a signed-in session; an API key cannot upgrade a workflow pin.',
+    };
+  }
   // Management gate (ticket 119cbdf3, S4): admin member or
   // pm-assignment member. Without an actor (internal callers,
   // pre-S2 tests) the historical admin check decides, as before.
