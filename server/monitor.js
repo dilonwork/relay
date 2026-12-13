@@ -126,7 +126,7 @@ async function listStalled(db, { assignedProjectId, actor, now = new Date() } = 
   // the same project share their chosen workflow (ch. 19).
   const definitions = new Map();
   async function definitionFor(ticket) {
-    const key = ticket.workflow_id || '__builtin__';
+    const key = ticket.workflow_version_id || ticket.workflow_id || '__builtin__';
     if (!definitions.has(key)) {
       const resolved = await workflows.definitionForTicket(db, ticket);
       definitions.set(key, resolved.missing ? null : resolved.definition);
@@ -134,10 +134,10 @@ async function listStalled(db, { assignedProjectId, actor, now = new Date() } = 
     return definitions.get(key);
   }
   const roleMaps = new Map();
-  async function roleMapFor(projectId) {
-    const key = projectId || '__none__';
+  async function roleMapFor(projectId, workspaceId) {
+    const key = `${projectId || '__none__'}:${workspaceId || '__none__'}`;
     if (!roleMaps.has(key)) {
-      roleMaps.set(key, await workflows.getRoleMap(db, projectId || null));
+      roleMaps.set(key, await workflows.getRoleMap(db, projectId || null, workspaceId || null));
     }
     return roleMaps.get(key);
   }
@@ -184,7 +184,7 @@ async function listStalled(db, { assignedProjectId, actor, now = new Date() } = 
       const entry = definition.roles ? definition.roles[ticket.status] : null;
       notifyRole = (entry && entry.role) || responsibleRole(ticket.status, definition);
     } else {
-      roleMap = await roleMapFor(ticket.project_id);
+      roleMap = await roleMapFor(ticket.project_id, ticket.workspace_id);
       const entry = roleMap ? roleMap[ticket.status] : null;
       notifyRole = (entry && entry.role) || responsibleRole(ticket.status);
     }

@@ -986,6 +986,43 @@ async function main() {
       '036: every backfill INSERT must be ON CONFLICT DO NOTHING so re-running is a no-op');
   });
 
+
+  await ok('migration 037 creates workflow versions and Workspace pins (ticket 0dec4b81)', async () => {
+    const sql = readMigration('037_workflow_versions.sql');
+    assert.ok(sql.includes('CREATE TABLE IF NOT EXISTS workflow_versions'), '037: must create workflow_versions');
+    assert.ok(sql.includes('UNIQUE (workflow_id, version)'), '037: one row per (workflow, version)');
+    assert.ok(sql.includes('definition JSONB NOT NULL'), '037: versions carry the full definition snapshot');
+    assert.ok(sql.includes('published_at'), '037: versions record when they were published');
+    assert.ok(sql.includes('published_by'), '037: versions record who published them');
+    assert.ok(sql.includes('CREATE TABLE IF NOT EXISTS workspace_workflow_pins'), '037: must create workspace_workflow_pins');
+    assert.ok(sql.includes('PRIMARY KEY (workspace_id, workflow_id)'), '037: one pin per Workspace per workflow');
+    assert.ok(sql.includes('ALTER TABLE tickets'), '037: must alter tickets');
+    assert.ok(sql.includes('ADD COLUMN IF NOT EXISTS workflow_version_id UUID REFERENCES workflow_versions(id) ON DELETE SET NULL'),
+      '037: tickets.workflow_version_id must be a nullable FK that unlinks on version delete');
+    assert.ok(sql.includes('CREATE INDEX IF NOT EXISTS idx_tickets_workflow_version ON tickets (workflow_version_id)'),
+      '037: tickets.workflow_version_id must be indexed');
+    assert.ok(sql.includes('0dec4b81'), '037: header must name this ticket');
+  });
+
+  await ok('migration 037 backfills version 1, pins and ticket snapshots idempotently (ticket 0dec4b81)', async () => {
+    const sql = readMigration('037_workflow_versions.sql');
+    assert.ok(sql.includes('INSERT INTO workflow_versions (workflow_id, version, definition, published_by)'),
+      '037: must publish version 1 for existing workflows');
+    assert.ok(sql.includes("jsonb_build_object('states', wf.states, 'transitions', wf.transitions, 'roles', wf.roles)"),
+      '037: version 1 snapshots the current definition');
+    assert.ok(sql.includes('INSERT INTO workspace_workflow_pins (workspace_id, workflow_id, workflow_version_id)'),
+      '037: must pin every Workspace to its included workflows');
+    assert.ok(sql.includes('ON CONFLICT DO NOTHING'),
+      '037: an existing pin must never move on re-run — publishing changes nothing existing');
+    assert.ok(sql.includes('UPDATE tickets t'), '037: must snapshot tickets');
+    assert.ok(sql.includes('t.workflow_version_id IS NULL'),
+      '037: ticket snapshot backfill must never move an assigned snapshot');
+    const inserts = sql.match(/INSERT INTO (workflow_versions|workspace_workflow_pins)/g) || [];
+    const conflicts = sql.match(/ON CONFLICT/g) || [];
+    assert.ok(conflicts.length >= inserts.length,
+      '037: every backfill INSERT must be ON CONFLICT DO NOTHING so re-running is a no-op');
+  });
+
   console.log(`\n${passed} migration tests passed.`);
 }
 

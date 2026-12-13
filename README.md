@@ -163,7 +163,7 @@ relay/
 │   ├── viewHash.test.js
 │   └── migrations.test.js
 ├── db/
-│   └── migrations/       # schema as SQL migrations (001-036)
+│   └── migrations/       # schema as SQL migrations (001-037)
 ├── doc/
 │   └── design.md         # design document (Traditional Chinese)
 ├── screenshots/          # README screenshots (see screenshots/README.md)
@@ -192,7 +192,7 @@ not done by the code in this repo; the server creates the `tickets`,
 `ticket_transitions`, `users`, `sessions`, `api_keys`, `projects`,
 `monitor_reminders`, `workflows`, `tasks`, `workspaces`,
 `workspace_members` and `workspace_role_assignments` tables itself on startup (migrations
-`db/migrations/001-036`). The `tasks` table holds the Task sub-dimension
+`db/migrations/001-037`). The `tasks` table holds the Task sub-dimension
 under Tickets: leaders decompose a ticket into Tasks (Pending / In
 Progress / Completed), engineers update Task statuses, and the ticket
 detail and list payloads carry `task_completed` / `task_total`.
@@ -317,7 +317,7 @@ way, including the three-layer role-map fallback and the delete rules.
 Custom workflow definitions are covered too: the three example flows
 are walked end to end (including the backward move), the definition
 validator's rules are tested case by case, and the migration files
-(001-036) are checked statically, including the Workspace schema and
+(001-037) are checked statically, including the Workspace schema and
 backfill guards in 036. The document service is tested the
 same way, including the filename slug, the project scope rules, the
 project ownership (project_id stored and returned, the list filters by
@@ -338,8 +338,8 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-806 tests in total: state machine 22, tickets 106, tasks 13, projects 42, workspaces 18, onboarding 50, agent-readable operating rules 13, public base URL 5, auth 38,
-admin 9, API keys 10, monitor 19, workflows 35, quick-create builder 12, documents 40, document tickets 16, document render 18, gantt helpers 35, admin nav 5, view hash 8, migrations 56, role lists 6, title bar 11, dashboard redesign 17, ticket detail redesign 20, projects redesign 22, tickets list redesign 24, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 7, admin users 3, theme tints 12, new ticket redesign 11, admin overview redesign 9, admin users redesign 11.
+830 tests in total: state machine 22, tickets 110, tasks 13, projects 46, workspaces 21, onboarding 54, agent-readable operating rules 13, public base URL 5, auth 38,
+admin 9, API keys 10, monitor 19, workflows 41, quick-create builder 12, documents 40, document tickets 16, document render 18, gantt helpers 35, admin nav 5, view hash 8, migrations 58, role lists 6, title bar 11, dashboard redesign 17, ticket detail redesign 20, projects redesign 22, tickets list redesign 24, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 7, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 9, admin users redesign 11.
 
 ## Accounts & authentication
 
@@ -719,8 +719,24 @@ each sub-page owns its own form state and handlers.
   `pm` assignment in both Workspaces (a member session Admin may
   also move); a Workspace ticket can never move back to
   uncategorized, and its linked documents follow the move.
-  Multi-workflow provisioning and version pinning are S3,
-  management UI/API S4. See the design doc, ch. 45-46.
+  Multi-workflow provisioning and version pinning are live (ticket
+  0dec4b81, S3): a Project includes its owned workflows plus its
+  chosen one, and every Workspace is provisioned for all of them —
+  a version pin per included workflow, membership, workflow-scoped
+  slot assignments, scoped keys and per-workflow onboarding.
+  Workflow definitions are versioned (creation publishes version 1,
+  a definition edit publishes the next); each ticket snapshots the
+  version its Workspace pins and runs that snapshot, so publishing
+  changes nothing existing and only an explicit pin upgrade
+  (Admin + membership, `POST
+  /api/projects/:id/workspaces/:workspaceId/workflow-pins`) moves
+  new tickets to a newer version. Creating a ticket in a
+  multi-workflow Project requires explicit workflow selection
+  (`400 ambiguous_workflow` otherwise; the New Ticket form asks),
+  and agents hold exactly the slots they were provisioned for — a
+  workflow added to an external Project provisions its own role
+  agents rather than cross-granting the existing ones. Management
+  UI is S4. See the design doc, ch. 45-47.
 - **Single-project view:** the ticket list has a project filter (all
   projects / uncategorized / one project). Picking a project shows only
   its tickets, with a one-line chip in the toolbar — the project name

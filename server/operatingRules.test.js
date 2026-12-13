@@ -36,6 +36,8 @@ class FakeDb {
     this.workspaces = [];
     this.workspaceMembers = [];
     this.workspaceRoleAssignments = [];
+    this.workflowVersions = [];
+    this.workspacePins = [];
   }
 
   _norm(sql) {
@@ -272,6 +274,91 @@ class FakeDb {
     }
     if (sql.startsWith('SELECT workspace_id, workflow_id, role FROM workspace_role_assignments')) {
       return { rows: this.workspaceRoleAssignments.filter((a) => a.user_id === params[0]).map((a) => ({ ...a })) };
+    }
+
+    // S3 (ticket 0dec4b81): included workflows, published versions,
+    // Workspace pins, member users.
+    if (sql.startsWith('SELECT wf.* FROM workflows wf JOIN projects p')) {
+      const p = this.projects.find((x) => x.id === params[0]);
+      if (!p) return { rows: [] };
+      const rows = this.workflows.filter((w) => w.project_id === p.id || w.id === p.workflow_id);
+      return { rows: rows.map((w) => ({ ...w })) };
+    }
+    if (sql.startsWith('INSERT INTO workflow_versions')) {
+      const row = {
+        id: `wv-${++this.seq}`, workflow_id: params[0], version: params[1],
+        definition: JSON.parse(params[2]), published_at: new Date().toISOString(), published_by: params[3],
+      };
+      this.workflowVersions.push(row);
+      return { rows: [{ ...row }] };
+    }
+    if (sql.startsWith('SELECT * FROM workflow_versions WHERE workflow_id = $1 ORDER BY version DESC')) {
+      const rows = this.workflowVersions.filter((v) => v.workflow_id === params[0])
+        .sort((a, b) => b.version - a.version);
+      return { rows: rows.slice(0, 1).map((r) => ({ ...r })) };
+    }
+    if (sql.startsWith('SELECT * FROM workflow_versions WHERE workflow_id = $1 ORDER BY version ASC')) {
+      const rows = this.workflowVersions.filter((v) => v.workflow_id === params[0])
+        .sort((a, b) => a.version - b.version);
+      return { rows: rows.map((r) => ({ ...r })) };
+    }
+    if (sql.startsWith('SELECT * FROM workflow_versions WHERE id = ANY($1)')) {
+      return { rows: this.workflowVersions.filter((v) => params[0].includes(v.id)).map((r) => ({ ...r })) };
+    }
+    if (sql.startsWith('SELECT * FROM workflow_versions WHERE id = $1')) {
+      const v = this.workflowVersions.find((x) => x.id === params[0]);
+      return { rows: v ? [{ ...v }] : [] };
+    }
+    if (sql.startsWith('INSERT INTO workspace_workflow_pins')) {
+      const existing = this.workspacePins.find(
+        (p) => p.workspace_id === params[0] && p.workflow_id === params[1]
+      );
+      if (existing) {
+        if (sql.includes('DO UPDATE')) {
+          existing.workflow_version_id = params[2];
+          existing.updated_at = new Date().toISOString();
+          return { rows: [{ ...existing }] };
+        }
+        return { rows: [] };
+      }
+      const row = {
+        workspace_id: params[0], workflow_id: params[1], workflow_version_id: params[2],
+        created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+      };
+      this.workspacePins.push(row);
+      return { rows: [{ ...row }] };
+    }
+    if (sql.startsWith('SELECT * FROM workspace_workflow_pins WHERE workspace_id = $1 AND workflow_id = $2')) {
+      const pin = this.workspacePins.find(
+        (p) => p.workspace_id === params[0] && p.workflow_id === params[1]
+      );
+      return { rows: pin ? [{ ...pin }] : [] };
+    }
+    if (sql.startsWith('SELECT * FROM workspace_workflow_pins WHERE workspace_id = $1')) {
+      return { rows: this.workspacePins.filter((p) => p.workspace_id === params[0]).map((r) => ({ ...r })) };
+    }
+    if (sql.startsWith('SELECT * FROM workspaces WHERE project_id = $1')) {
+      return { rows: this.workspaces.filter((w) => w.project_id === params[0]).map((w) => ({ ...w })) };
+    }
+    if (sql.startsWith('SELECT u.* FROM users u JOIN workspace_members m')) {
+      const ids = this.workspaceMembers.filter((m) => m.workspace_id === params[0]).map((m) => m.user_id);
+      return { rows: this.users.filter((u) => ids.includes(u.id)).map((u) => ({ ...u })) };
+    }
+
+    if (sql.startsWith('SELECT * FROM workspace_role_assignments WHERE workspace_id = $1 AND workflow_id = $2 AND role = $3')) {
+      return { rows: this.workspaceRoleAssignments.filter(
+        (a) => a.workspace_id === params[0] && a.workflow_id === params[1] && a.role === params[2]
+      ).map((a) => ({ ...a })) };
+    }
+    if (sql.startsWith('SELECT * FROM workspace_role_assignments WHERE workspace_id = $1 AND workflow_id = $2')) {
+      return { rows: this.workspaceRoleAssignments.filter(
+        (a) => a.workspace_id === params[0] && a.workflow_id === params[1]
+      ).map((a) => ({ ...a })) };
+    }
+    if (sql.startsWith('SELECT * FROM workspace_role_assignments WHERE workspace_id = $1')) {
+      return { rows: this.workspaceRoleAssignments.filter(
+        (a) => a.workspace_id === params[0]
+      ).map((a) => ({ ...a })) };
     }
     throw new Error(`FakeDb: unhandled query: ${sql}`);
   }

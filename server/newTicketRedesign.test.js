@@ -9,7 +9,9 @@ const path = require('node:path');
 const {
   chosenWorkflowLabel,
   composeTicketDescription,
+  includedWorkflows,
   validateNewTicket,
+  workflowSelectionRequired,
 } = require('../src/helpers.ts');
 
 let passed = 0;
@@ -103,7 +105,8 @@ const workflows = [
     const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'NewTicketForm.tsx'), 'utf8');
     assert.ok(src.includes('Only the PM can create tickets.'));
     assert.ok(src.includes('Ask the project PM to open this ticket'));
-    assert.ok(src.includes('disabled={busy || !isPm}'));
+    assert.ok(src.includes('disabled={busy || !isPm || (selectionRequired && !workflowId)}'));
+    assert.ok(src.includes('Select a workflow'), 'multi-workflow projects require explicit selection (ticket 0dec4b81)');
     assert.ok(!src.includes('Only accounts holding the PM role may create tickets.'));
   });
 
@@ -185,6 +188,34 @@ const workflows = [
     assert.ok(block.includes('var(--tint-green-bg)'), 'success panel must use a theme variable');
     assert.ok(!block.includes('#0f2a3d'), 'no hard-coded dark navy in the new rules');
     assert.ok(!block.includes('#dc2626'), 'no hard-coded red in the new rules');
+  });
+
+
+  await ok('included workflows are owned plus chosen; several included require explicit selection (ticket 0dec4b81)', () => {
+    const multiProjects = [
+      { id: 'yt', name: 'YouTube', workflow_id: 'prod' },
+      { id: 'single', name: 'Relay', workflow_id: 'prod' },
+      { id: 'none', name: 'Empty', workflow_id: null },
+    ];
+    const multiWorkflows = [
+      { id: 'topic', name: 'Topic Selection', project_id: 'yt' },
+      { id: 'prod', name: 'Video Production', project_id: 'yt' },
+      { id: 'global', name: 'Default', project_id: null },
+    ];
+    assert.deepEqual(
+      includedWorkflows('yt', multiProjects, multiWorkflows).map((w) => w.id),
+      ['topic', 'prod'],
+    );
+    assert.equal(workflowSelectionRequired('yt', multiProjects, multiWorkflows), true);
+    assert.deepEqual(
+      includedWorkflows('single', multiProjects, multiWorkflows).map((w) => w.id),
+      ['prod'],
+      'the chosen workflow is included even when another project owns it',
+    );
+    assert.equal(workflowSelectionRequired('single', multiProjects, multiWorkflows), false);
+    assert.deepEqual(includedWorkflows('none', multiProjects, multiWorkflows), []);
+    assert.equal(workflowSelectionRequired('', multiProjects, multiWorkflows), false);
+    assert.equal(workflowSelectionRequired('missing', multiProjects, multiWorkflows), false);
   });
 
   console.log(`\n${passed} new ticket redesign tests passed.`);

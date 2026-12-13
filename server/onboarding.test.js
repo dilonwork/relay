@@ -8,6 +8,7 @@ const path = require('node:path');
 const auth = require('./auth.js');
 const onboarding = require('./onboarding.js');
 const workflows = require('./workflows.js');
+const workspaces = require('./workspaces.js');
 const sm = require('./stateMachine.js');
 
 const SRC = path.join(__dirname, '..', 'src');
@@ -38,6 +39,8 @@ class FakeDb {
     this.workspaces = [];
     this.workspaceMembers = [];
     this.workspaceRoleAssignments = [];
+    this.workflowVersions = [];
+    this.workspacePins = [];
   }
 
   _norm(sql) {
@@ -351,6 +354,91 @@ class FakeDb {
     if (sql.startsWith('SELECT workspace_id, workflow_id, role FROM workspace_role_assignments')) {
       return { rows: this.workspaceRoleAssignments.filter((a) => a.user_id === params[0]).map((a) => ({ ...a })) };
     }
+
+    // S3 (ticket 0dec4b81): included workflows, published versions,
+    // Workspace pins, member users.
+    if (sql.startsWith('SELECT wf.* FROM workflows wf JOIN projects p')) {
+      const p = this.projects.find((x) => x.id === params[0]);
+      if (!p) return { rows: [] };
+      const rows = this.workflows.filter((w) => w.project_id === p.id || w.id === p.workflow_id);
+      return { rows: rows.map((w) => ({ ...w })) };
+    }
+    if (sql.startsWith('INSERT INTO workflow_versions')) {
+      const row = {
+        id: `wv-${++this.seq}`, workflow_id: params[0], version: params[1],
+        definition: JSON.parse(params[2]), published_at: new Date().toISOString(), published_by: params[3],
+      };
+      this.workflowVersions.push(row);
+      return { rows: [{ ...row }] };
+    }
+    if (sql.startsWith('SELECT * FROM workflow_versions WHERE workflow_id = $1 ORDER BY version DESC')) {
+      const rows = this.workflowVersions.filter((v) => v.workflow_id === params[0])
+        .sort((a, b) => b.version - a.version);
+      return { rows: rows.slice(0, 1).map((r) => ({ ...r })) };
+    }
+    if (sql.startsWith('SELECT * FROM workflow_versions WHERE workflow_id = $1 ORDER BY version ASC')) {
+      const rows = this.workflowVersions.filter((v) => v.workflow_id === params[0])
+        .sort((a, b) => a.version - b.version);
+      return { rows: rows.map((r) => ({ ...r })) };
+    }
+    if (sql.startsWith('SELECT * FROM workflow_versions WHERE id = ANY($1)')) {
+      return { rows: this.workflowVersions.filter((v) => params[0].includes(v.id)).map((r) => ({ ...r })) };
+    }
+    if (sql.startsWith('SELECT * FROM workflow_versions WHERE id = $1')) {
+      const v = this.workflowVersions.find((x) => x.id === params[0]);
+      return { rows: v ? [{ ...v }] : [] };
+    }
+    if (sql.startsWith('INSERT INTO workspace_workflow_pins')) {
+      const existing = this.workspacePins.find(
+        (p) => p.workspace_id === params[0] && p.workflow_id === params[1]
+      );
+      if (existing) {
+        if (sql.includes('DO UPDATE')) {
+          existing.workflow_version_id = params[2];
+          existing.updated_at = new Date().toISOString();
+          return { rows: [{ ...existing }] };
+        }
+        return { rows: [] };
+      }
+      const row = {
+        workspace_id: params[0], workflow_id: params[1], workflow_version_id: params[2],
+        created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+      };
+      this.workspacePins.push(row);
+      return { rows: [{ ...row }] };
+    }
+    if (sql.startsWith('SELECT * FROM workspace_workflow_pins WHERE workspace_id = $1 AND workflow_id = $2')) {
+      const pin = this.workspacePins.find(
+        (p) => p.workspace_id === params[0] && p.workflow_id === params[1]
+      );
+      return { rows: pin ? [{ ...pin }] : [] };
+    }
+    if (sql.startsWith('SELECT * FROM workspace_workflow_pins WHERE workspace_id = $1')) {
+      return { rows: this.workspacePins.filter((p) => p.workspace_id === params[0]).map((r) => ({ ...r })) };
+    }
+    if (sql.startsWith('SELECT * FROM workspaces WHERE project_id = $1')) {
+      return { rows: this.workspaces.filter((w) => w.project_id === params[0]).map((w) => ({ ...w })) };
+    }
+    if (sql.startsWith('SELECT u.* FROM users u JOIN workspace_members m')) {
+      const ids = this.workspaceMembers.filter((m) => m.workspace_id === params[0]).map((m) => m.user_id);
+      return { rows: this.users.filter((u) => ids.includes(u.id)).map((u) => ({ ...u })) };
+    }
+
+    if (sql.startsWith('SELECT * FROM workspace_role_assignments WHERE workspace_id = $1 AND workflow_id = $2 AND role = $3')) {
+      return { rows: this.workspaceRoleAssignments.filter(
+        (a) => a.workspace_id === params[0] && a.workflow_id === params[1] && a.role === params[2]
+      ).map((a) => ({ ...a })) };
+    }
+    if (sql.startsWith('SELECT * FROM workspace_role_assignments WHERE workspace_id = $1 AND workflow_id = $2')) {
+      return { rows: this.workspaceRoleAssignments.filter(
+        (a) => a.workspace_id === params[0] && a.workflow_id === params[1]
+      ).map((a) => ({ ...a })) };
+    }
+    if (sql.startsWith('SELECT * FROM workspace_role_assignments WHERE workspace_id = $1')) {
+      return { rows: this.workspaceRoleAssignments.filter(
+        (a) => a.workspace_id === params[0]
+      ).map((a) => ({ ...a })) };
+    }
     throw new Error(`FakeDb: unhandled query: ${sql}`);
   }
 
@@ -362,6 +450,8 @@ class FakeDb {
       workspaces: this.workspaces,
       workspaceMembers: this.workspaceMembers,
       workspaceRoleAssignments: this.workspaceRoleAssignments,
+      workflowVersions: this.workflowVersions,
+      workspacePins: this.workspacePins,
       workflows: this.workflows,
       syncRows: this.syncRows,
     });
@@ -375,6 +465,8 @@ class FakeDb {
       this.workspaces = restored.workspaces;
       this.workspaceMembers = restored.workspaceMembers;
       this.workspaceRoleAssignments = restored.workspaceRoleAssignments;
+      this.workflowVersions = restored.workflowVersions;
+      this.workspacePins = restored.workspacePins;
       this.workflows = restored.workflows;
       this.syncRows = restored.syncRows;
       throw err;
@@ -806,10 +898,13 @@ async function main() {
 
   await ok('the panel lists workflow roles from the active workflow, not agent roles', () => {
     const panel = readSrc('OnboardingPanel.tsx');
-    // The role list comes from the project's active workflow,
-    // fetched with the existing endpoint.
-    assert.match(panel, /getActiveWorkflow\(projectId\)/, 'the panel fetches the active workflow');
-    assert.match(panel, /workflow \? flowRoles\(workflow\) : builtinFlowRoles\(workflows\)/, 'roles derive from the workflow, with the built-in fallback');
+    // The role list comes from the selected included workflow
+    // (ticket 0dec4b81, S3: multi-workflow Projects address the
+    // package per workflow), with the built-in fallback when the
+    // Project includes none.
+    assert.match(panel, /includedWorkflows\(projectId, projects, workflows\)/, 'the panel derives included workflows');
+    assert.match(panel, /flowRoles\(selected\)/, 'roles derive from the selected workflow');
+    assert.match(panel, /builtinFlowRoles\(workflows\)/, 'built-in fallback kept');
     // The old derivation — roles from the project's agent accounts —
     // is gone: agents created under a previous workflow must not
     // surface their roles here.
@@ -1045,7 +1140,7 @@ async function main() {
     const page = readSrc('AgentKeyPage.tsx');
     const apiSrc = readSrc('api.ts');
     // The client call hits the rotate endpoint.
-    assert.match(apiSrc, /rotateOnboardingKey: \(projectId: string, role: string\)/, 'api exposes rotateOnboardingKey');
+    assert.match(apiSrc, /rotateOnboardingKey: \(projectId: string, role: string/, 'api exposes rotateOnboardingKey');
     assert.match(apiSrc, /onboarding\/\$\{encodeURIComponent\(role\)\}\/rotate-key/, 'the client call hits the rotate-key endpoint');
     // The page resolves the agent through the package (which
     // enforces the workflow-role gate) and reads the history
@@ -1798,6 +1893,181 @@ async function main() {
     assert.deepEqual([pkg.ok, pkg.status, pkg.error], [false, 404, 'project_not_found']);
     const rotated = await onboarding.rotateOnboardingKey(db, { projectId: project.id, role: 'engineer', actorId: 'admin-1', actor: degraded });
     assert.deepEqual([rotated.ok, rotated.status, rotated.error], [false, 404, 'project_not_found']);
+  });
+
+
+  // ---- S3 multi-workflow onboarding (ticket 0dec4b81) ----
+  const s3TopicFlow = {
+    roles: {
+      scanning: { role: 'worker', responsibilities: 'Scan candidates.' },
+      decision: { role: 'pm', responsibilities: 'Decide the topic.' },
+      feedback: { role: null, responsibilities: 'Done.' },
+    },
+    states: [
+      { code: 'scanning', label: 'Scanning', is_start: true, is_terminal: false },
+      { code: 'decision', label: 'Decision', is_start: false, is_terminal: false },
+      { code: 'feedback', label: 'Feedback', is_start: false, is_terminal: true },
+    ],
+    transitions: [
+      { from: 'scanning', to: 'decision', role: 'worker', kind: 'forward', requiresReason: false, requiresHandoff: false },
+      { from: 'decision', to: 'feedback', role: 'pm', kind: 'forward', requiresReason: false, requiresHandoff: false },
+    ],
+  };
+  const s3ProdFlow = {
+    roles: {
+      topic_selection: { role: 'pm', responsibilities: 'Confirm the topic.' },
+      script: { role: 'engineer', responsibilities: 'Write the script.' },
+      published: { role: null, responsibilities: 'Done.' },
+    },
+    states: [
+      { code: 'topic_selection', label: 'Topic selection', is_start: true, is_terminal: false },
+      { code: 'script', label: 'Script', is_start: false, is_terminal: false },
+      { code: 'published', label: 'Published', is_start: false, is_terminal: true },
+    ],
+    transitions: [
+      { from: 'topic_selection', to: 'script', role: 'pm', kind: 'forward', requiresReason: false, requiresHandoff: false },
+      { from: 'script', to: 'published', role: 'engineer', kind: 'forward', requiresReason: false, requiresHandoff: false },
+    ],
+  };
+  const s3YouTube = async () => {
+    const db = new FakeDb();
+    const project = db.seedProject('YouTube', 'external');
+    db.workspaces.push({
+      id: 'ws-yt', project_id: project.id, name: 'Default', is_default: true,
+      created_by: 'admin-1', created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+    });
+    const topic = await workflows.createWorkflow(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], name: 'Topic Selection', projectId: project.id, ...s3TopicFlow,
+    });
+    assert.equal(topic.ok, true, JSON.stringify(topic));
+    const prod = await workflows.createWorkflow(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], name: 'Video Production', projectId: project.id, ...s3ProdFlow,
+    });
+    assert.equal(prod.ok, true, JSON.stringify(prod));
+    project.workflow_id = prod.workflow.id;
+    return { db, project, topic: topic.workflow, prod: prod.workflow };
+  };
+
+  await ok('S3: the document is addressed per included workflow — role gate, chat room, version fields (ticket 0dec4b81)', async () => {
+    const { db, project, topic, prod } = await s3YouTube();
+    const topicPm = await onboarding.buildOnboardingDocument(db, {
+      projectId: project.id, role: 'pm', workflowId: topic.id,
+    });
+    assert.equal(topicPm.ok, true, JSON.stringify(topicPm));
+    assert.equal(topicPm.workflow_name, 'Topic Selection');
+    assert.equal(topicPm.workflow_id, topic.id);
+    assert.equal(topicPm.workflow_version, 1);
+    assert.equal(topicPm.chat_room, 'YouTube Topic Selection PM');
+    assert.ok(topicPm.document.markdown.includes('Decide the topic.'));
+    const prodPm = await onboarding.buildOnboardingDocument(db, {
+      projectId: project.id, role: 'pm', workflowId: prod.id,
+    });
+    assert.equal(prodPm.chat_room, 'YouTube Video Production PM');
+    assert.ok(prodPm.document.markdown.includes('Confirm the topic.'));
+    // A role only one workflow uses is served only there.
+    const workerTopic = await onboarding.buildOnboardingDocument(db, {
+      projectId: project.id, role: 'worker', workflowId: topic.id,
+    });
+    assert.equal(workerTopic.ok, true, JSON.stringify(workerTopic));
+    const workerProd = await onboarding.buildOnboardingDocument(db, {
+      projectId: project.id, role: 'worker', workflowId: prod.id,
+    });
+    assert.deepEqual([workerProd.ok, workerProd.status, workerProd.error], [false, 404, 'agent_not_found']);
+    // A workflow the Project does not include is a plain 404.
+    const stranger = await onboarding.buildOnboardingDocument(db, {
+      projectId: project.id, role: 'pm', workflowId: 'no-such-workflow',
+    });
+    assert.deepEqual([stranger.ok, stranger.status, stranger.error], [false, 404, 'workflow_not_found']);
+    // Unaddressed keeps the chosen-workflow default.
+    const unaddressed = await onboarding.buildOnboardingDocument(db, { projectId: project.id, role: 'pm' });
+    assert.equal(unaddressed.workflow_id, prod.id);
+  });
+
+  await ok('S3: the bundle carries one Workflow section per included workflow (ticket 0dec4b81)', async () => {
+    const { db, project } = await s3YouTube();
+    const bundle = await onboarding.buildProjectPromptBundle(db, { projectId: project.id, baseUrl: 'http://localhost:3000' });
+    assert.equal(bundle.ok, true, JSON.stringify(bundle));
+    assert.ok(bundle.bundle.markdown.includes('## Workflow: Topic Selection'));
+    assert.ok(bundle.bundle.markdown.includes('## Workflow: Video Production'));
+    assert.ok(bundle.bundle.markdown.includes('Scan candidates.'));
+    assert.ok(bundle.bundle.markdown.includes('Write the script.'));
+    assert.deepEqual([...bundle.roles].sort(), ['engineer', 'pm', 'worker']);
+    assert.deepEqual(bundle.workflows.map((w) => [w.name, w.version]), [['Topic Selection', 1], ['Video Production', 1]]);
+  });
+
+  await ok('S3: publishing does not move the onboarding fingerprint; the pin upgrade does (ticket 0dec4b81)', async () => {
+    const { db, project, topic } = await s3YouTube();
+    const before = await onboarding.buildOnboardingDocument(db, {
+      projectId: project.id, role: 'pm', workflowId: topic.id,
+    });
+    assert.equal(before.ok, true, JSON.stringify(before));
+    const editedRoles = JSON.parse(JSON.stringify(s3TopicFlow.roles));
+    editedRoles.decision.responsibilities = 'Decide the topic, V2.';
+    const updated = await workflows.updateWorkflow(db, topic.id, {
+      actorId: 'admin-1', actorRoles: ['admin'], roles: editedRoles,
+    });
+    assert.equal(updated.workflow.version, 2);
+    const afterPublish = await onboarding.buildOnboardingDocument(db, {
+      projectId: project.id, role: 'pm', workflowId: topic.id,
+    });
+    assert.equal(afterPublish.version, before.version, 'publish alone does not stale agents');
+    assert.ok(!afterPublish.document.markdown.includes('V2'), 'document still pinned at v1');
+    const admin = {
+      user_id: 'admin-1',
+      memberships: [{ workspace_id: 'ws-yt', project_id: project.id, name: 'Default', is_default: true }],
+      role_assignments: [], key_workspace_id: null, auth_type: 'session',
+    };
+    const upgraded = await workspaces.upgradeWorkspacePin(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: project.id,
+      workspaceId: 'ws-yt', workflowId: topic.id, actor: admin,
+    });
+    assert.equal(upgraded.ok, true, JSON.stringify(upgraded));
+    const afterUpgrade = await onboarding.buildOnboardingDocument(db, {
+      projectId: project.id, role: 'pm', workflowId: topic.id,
+    });
+    assert.notEqual(afterUpgrade.version, before.version, 'upgrade stales agents until re-fetch');
+    assert.ok(afterUpgrade.document.markdown.includes('Decide the topic, V2.'));
+    assert.equal(afterUpgrade.workflow_version, 2);
+  });
+
+  await ok('S3: the package names the addressed workflow slot agent, not the oldest PM (ticket 0dec4b81)', async () => {
+    const { db, project, topic, prod } = await s3YouTube();
+    const prodPm = await auth.createAgent(db, {
+      username: 'youtube-pm', displayName: 'YouTube PM', role: 'pm', projectId: project.id,
+    });
+    assert.equal(prodPm.ok, true, JSON.stringify(prodPm));
+    const topicPm = await auth.createAgent(db, {
+      username: 'youtube-pm-2', displayName: 'YouTube PM 2', role: 'pm', projectId: project.id,
+    });
+    assert.equal(topicPm.ok, true, JSON.stringify(topicPm));
+    db.workspaceRoleAssignments.push(
+      { workspace_id: 'ws-yt', workflow_id: prod.id, user_id: prodPm.user.id, role: 'pm' },
+      { workspace_id: 'ws-yt', workflow_id: topic.id, user_id: topicPm.user.id, role: 'pm' },
+    );
+    const topicPkg = await onboarding.getOnboardingPackage(db, {
+      projectId: project.id, role: 'pm', workflowId: topic.id,
+    });
+    assert.equal(topicPkg.ok, true, JSON.stringify(topicPkg));
+    assert.equal(topicPkg.agent.username, 'youtube-pm-2', 'topic slot holder, though newer');
+    assert.equal(topicPkg.workflow_id, topic.id);
+    const prodPkg = await onboarding.getOnboardingPackage(db, {
+      projectId: project.id, role: 'pm', workflowId: prod.id,
+    });
+    assert.equal(prodPkg.agent.username, 'youtube-pm');
+    // Own package addressing: the topic PM reads its own workflow doc.
+    const own = await onboarding.getOwnOnboardingPackage(db, {
+      actor: db.users.find((u) => u.id === topicPm.user.id),
+      actorContext: {
+        user_id: topicPm.user.id,
+        memberships: [{ workspace_id: 'ws-yt', project_id: project.id, name: 'Default', is_default: true }],
+        role_assignments: [{ workspace_id: 'ws-yt', workflow_id: topic.id, role: 'pm' }],
+        key_workspace_id: 'ws-yt', auth_type: 'api_key',
+      },
+      projectId: project.id, role: 'pm', workflowId: topic.id,
+    });
+    assert.equal(own.ok, true, JSON.stringify(own));
+    assert.equal(own.workflow_name, 'Topic Selection');
+    assert.equal(own.key, undefined, 'own package carries no key');
   });
 
   console.log(`\n${passed} onboarding package tests passed.`);

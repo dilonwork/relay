@@ -70,15 +70,31 @@ function abort(result) {
   throw err;
 }
 
-// S1 (ticket f9f34724): a provisioned role agent joins the
-// Project's default Workspace with a role assignment for each of
-// the Project's workflows — the same state the migration 036
-// backfill produces for pre-existing agents. S2 enforces
-// membership, so provisioning must keep the data model converged.
-async function joinDefaultWorkspace(client, { projectId, workspaceId, userId, roles }) {
-  const workflowIds = await workspaces.projectWorkflowIds(client, projectId);
+// A provisioned role agent joins the Project's default Workspace
+// holding exactly the workflow slots it was provisioned for
+// (ticket 0dec4b81, S3): membership plus one role assignment per
+// (workflow, role) slot. Slots are explicit — an agent provisioned
+// for one workflow never silently gains another workflow's slot,
+// so a multi-workflow Project's Topic Selection PM and Video
+// Production PM stay different agents unless an admin assigns both
+// slots deliberately. (Pre-S3 provisioning assigned every included
+// workflow; the migration 036 backfill state for old agents is
+// converged by the S5 merge for YouTube and by the deploy-time
+// membership audit elsewhere.)
+async function joinWorkspaceWithSlots(client, { workspaceId, userId, slots }) {
   await workspaces.addWorkspaceMember(client, workspaceId, userId);
-  await workspaces.addRoleAssignments(client, { workspaceId, workflowIds, userId, roles });
+  await workspaces.addSlotAssignments(client, { workspaceId, userId, slots });
+}
+
+// The slots one role holds across a Project's included workflows:
+// one per included workflow whose flow uses the role. Used when a
+// single agent is provisioned for a role across the whole Project
+// (type flip, unaddressed pre-provisioning); workflow-addressed
+// provisioning passes its one slot explicitly.
+function slotsForRole(entries, role) {
+  return entries
+    .filter((e) => e.workflow && workflows.flowRolesFromDefinition(e.definition).includes(role))
+    .map((e) => ({ workflowId: e.workflow.id, role }));
 }
 
 // A project chooses its workflow at creation (design doc ch. 19):
@@ -177,10 +193,19 @@ async function createProject(db, { actorId, actorRoles, name, description, type,
           workspaceId: workspace.id,
         });
         if (!created.ok) abort(created);
-        await joinDefaultWorkspace(client, {
-          projectId: project.id, workspaceId: workspace.id, userId: created.user.id, roles: [role],
+        // S3 (ticket 0dec4b81): the agent holds the chosen
+        // workflow's slot only (no slot for the built-in flow,
+        // which has no workflow row). Workflows added to the
+        // Project later provision their own agents — this agent
+        // never silently gains their slots.
+        await joinWorkspaceWithSlots(client, {
+          workspaceId: workspace.id,
+          userId: created.user.id,
+          slots: cleanWorkflowId ? [{ workflowId: cleanWorkflowId, role }] : [],
         });
-        const doc = await onboarding.buildOnboardingDocument(client, { projectId: project.id, role });
+        const doc = await onboarding.buildOnboardingDocument(client, {
+          projectId: project.id, role, workflowId: cleanWorkflowId || undefined,
+        });
         if (!doc.ok) abort(doc);
         agents.push({
           user: created.user,
@@ -271,26 +296,60 @@ async function updateProjectType(db, { actorId, actorRoles, projectId, type, ori
       if (type === 'internal') {
         return { ok: true, status: 200, project: updated, agents: [] };
       }
-      const definition = updated.workflow_id
-        ? await workflows.getWorkflowDefinition(client, updated.workflow_id)
-        : workflows.builtinDefinition();
-      const roles = workflows.flowRolesFromDefinition(definition || workflows.builtinDefinition());
+      // S3 (ticket 0dec4b81): provisioning covers EVERY included
+      // workflow (owned plus chosen), slot by slot — a slot is a
+      // (workflow, role) pair in the default Workspace. A slot is
+      // filled when an active agent holds its assignment; the
+      // chosen workflow's slot (and the built-in flow's roles) is
+      // also filled by any active agent holding the role, the
+      // pre-S3 rule, so a legacy agent is never duplicated. An
+      // agent filling a chosen slot that way gains the assignment
+      // (convergence, no key re-issue); other workflows' slots are
+      // never granted to an existing agent by the flip — a missing
+      // slot provisions its own agent, keeping per-workflow agents
+      // separate.
+      const workspace = await workspaces.ensureDefaultWorkspace(client, {
+        projectId: updated.id, createdBy: actorId,
+      });
+      const entries = await workflows.includedDefinitions(client, updated.id, workspace.id);
+      const effectiveEntries = entries.length > 0
+        ? entries
+        : [{ workflow: null, definition: workflows.builtinDefinition(), version: null }];
       const { rows: existingRows } = await client.query(
         'SELECT * FROM users WHERE project_id = $1 AND kind = $2',
         [updated.id, 'agent']
       );
-      const missing = roles.filter((role) => !existingRows.some(
-        (u) => u.is_active && (u.roles || []).includes(role)
-      ));
-      if (missing.length === 0) {
+      const activeAgents = existingRows.filter((u) => u.is_active);
+      const { rows: assignmentRows } = await client.query(
+        'SELECT * FROM workspace_role_assignments WHERE workspace_id = $1',
+        [workspace.id]
+      );
+      const slotHeld = (workflowId, role) => assignmentRows.some(
+        (a) => a.workflow_id === workflowId && a.role === role
+          && activeAgents.some((u) => u.id === a.user_id)
+      );
+      const missingSlots = [];
+      for (const entry of effectiveEntries) {
+        const isChosen = !entry.workflow || entry.workflow.id === updated.workflow_id;
+        for (const role of workflows.flowRolesFromDefinition(entry.definition)) {
+          if (entry.workflow && slotHeld(entry.workflow.id, role)) continue;
+          const roleAgent = activeAgents.find((u) => (u.roles || []).includes(role));
+          if (isChosen && roleAgent) {
+            if (entry.workflow) {
+              await joinWorkspaceWithSlots(client, {
+                workspaceId: workspace.id,
+                userId: roleAgent.id,
+                slots: [{ workflowId: entry.workflow.id, role }],
+              });
+            }
+            continue;
+          }
+          missingSlots.push({ workflowId: entry.workflow ? entry.workflow.id : null, role });
+        }
+      }
+      if (missingSlots.length === 0) {
         return { ok: true, status: 200, project: updated, agents: [] };
       }
-      // S1 (ticket f9f34724): provisioned role agents join the
-      // Project's default Workspace (created here when a pre-S1
-      // Project has none yet) and their keys are scoped to it.
-      const workspace = await workspaces.ensureDefaultWorkspace(client, {
-        projectId: updated.id, createdBy: actorId,
-      });
       // The project prompt bundle is built once per project and
       // shared by every role agent (it is project-level, not
       // role-level); each agent's package carries the same bundle.
@@ -298,7 +357,8 @@ async function updateProjectType(db, { actorId, actorRoles, projectId, type, ori
       if (!bundle.ok) abort(bundle);
       const slug = slugifyProjectName(updated.name);
       const agents = [];
-      for (const role of missing) {
+      for (const slot of missingSlots) {
+        const role = slot.role;
         const base = `${slug}-${role}`;
         const username = await uniqueAgentUsername(client, base);
         if (!username) {
@@ -317,14 +377,19 @@ async function updateProjectType(db, { actorId, actorRoles, projectId, type, ori
           workspaceId: workspace.id,
         });
         if (!created.ok) abort(created);
-        await joinDefaultWorkspace(client, {
-          projectId: updated.id, workspaceId: workspace.id, userId: created.user.id, roles: [role],
+        await joinWorkspaceWithSlots(client, {
+          workspaceId: workspace.id,
+          userId: created.user.id,
+          slots: slot.workflowId ? [{ workflowId: slot.workflowId, role }] : [],
         });
-        const doc = await onboarding.buildOnboardingDocument(client, { projectId: updated.id, role });
+        const doc = await onboarding.buildOnboardingDocument(client, {
+          projectId: updated.id, role, workflowId: slot.workflowId || undefined,
+        });
         if (!doc.ok) abort(doc);
         agents.push({
           user: created.user,
           key: created.key,
+          workflow_id: slot.workflowId,
           onboarding: {
             markdown: doc.document.markdown,
             generated_at: doc.document.generated_at,
@@ -397,7 +462,7 @@ async function updateProjectOnboardingMode(db, { actorId, actorRoles, projectId,
 // dead — so provisioning proceeds and the username takes a numeric
 // suffix when the plain form is taken, exactly like the type flip.
 // The response carries the account and NO key property at all.
-async function preprovisionProjectAgent(db, { actorId, actorRoles, projectId, role, actor }) {
+async function preprovisionProjectAgent(db, { actorId, actorRoles, projectId, role, actor, workflowId }) {
   if (!actorRoles || !actorRoles.includes('admin')) {
     return { ok: false, status: 403, error: 'wrong_role', message: 'Only an Admin may pre-provision a project agent.' };
   }
@@ -431,11 +496,46 @@ async function preprovisionProjectAgent(db, { actorId, actorRoles, projectId, ro
         return { ok: false, status: 404, error: 'project_not_found', message: 'Project not found.' };
       }
     }
+    // Workflow-addressed pre-provisioning (ticket 0dec4b81, S3):
+    // the workflow must be included in the Project and use the
+    // role; the duplicate check is then per slot, so a second
+    // workflow's PM can be provisioned while the first workflow's
+    // PM exists. Unaddressed keeps the pre-S3 per-role check and
+    // grants the role's slots across every included workflow.
+    const cleanWorkflowId = workflowId === undefined || workflowId === null || !String(workflowId).trim()
+      ? null
+      : String(workflowId).trim();
+    const workspace = await workspaces.ensureDefaultWorkspace(client, {
+      projectId: project.id, createdBy: actorId,
+    });
+    const entries = await workflows.includedDefinitions(client, project.id, workspace.id);
+    let slots;
+    if (cleanWorkflowId) {
+      const entry = entries.find((e) => e.workflow && e.workflow.id === cleanWorkflowId);
+      if (!entry) {
+        return { ok: false, status: 404, error: 'workflow_not_found', message: 'Workflow not found.' };
+      }
+      if (!workflows.flowRolesFromDefinition(entry.definition).includes(role)) {
+        return { ok: false, status: 404, error: 'agent_not_found', message: `No ${onboarding.roleLabel(role)} agent exists for this project.` };
+      }
+      slots = [{ workflowId: cleanWorkflowId, role }];
+    } else {
+      slots = slotsForRole(entries, role);
+    }
     const { rows: existingRows } = await client.query(
       'SELECT * FROM users WHERE project_id = $1 AND kind = $2',
       [project.id, 'agent']
     );
-    if (existingRows.some((u) => u.is_active && (u.roles || []).includes(role))) {
+    if (cleanWorkflowId) {
+      const { rows: assignmentRows } = await client.query(
+        'SELECT * FROM workspace_role_assignments WHERE workspace_id = $1 AND workflow_id = $2 AND role = $3',
+        [workspace.id, cleanWorkflowId, role]
+      );
+      const held = assignmentRows.some((a) => existingRows.some((u) => u.id === a.user_id && u.is_active));
+      if (held) {
+        return { ok: false, status: 409, error: 'username_taken', message: `A ${onboarding.roleLabel(role)} agent already exists for this workflow.` };
+      }
+    } else if (existingRows.some((u) => u.is_active && (u.roles || []).includes(role))) {
       return { ok: false, status: 409, error: 'username_taken', message: `A ${onboarding.roleLabel(role)} agent already exists for this project.` };
     }
     const slug = slugifyProjectName(project.name);
@@ -456,17 +556,116 @@ async function preprovisionProjectAgent(db, { actorId, actorRoles, projectId, ro
     });
     if (!created.ok) return created;
     // S1 (ticket f9f34724): the pre-provisioned agent joins the
-    // Project's default Workspace with its role assignment now; the
-    // key minted later at binding time is scoped to the default
+    // Project's default Workspace with its slot assignments now;
+    // the key minted later at binding time is scoped to the default
     // Workspace by createApiKey (ticket fdc8d948, S2).
-    const workspace = await workspaces.ensureDefaultWorkspace(client, {
-      projectId: project.id, createdBy: actorId,
+    await joinWorkspaceWithSlots(client, {
+      workspaceId: workspace.id, userId: created.user.id, slots,
     });
-    await joinDefaultWorkspace(client, {
-      projectId: project.id, workspaceId: workspace.id, userId: created.user.id, roles: [role],
-    });
-    return { ok: true, status: 201, user: created.user };
+    return { ok: true, status: 201, user: created.user, workflow_id: cleanWorkflowId };
   });
+}
+
+// Provision the role agents a workflow needs in an external
+// Project (ticket 0dec4b81, S3): when a workflow is created into
+// (or moved into) an external Project, every flow role of that
+// workflow gets an agent holding that workflow's slot in the
+// default Workspace, with a Workspace-scoped key and the workflow's
+// onboarding document — the same package shape project creation
+// returns. Slots already held by an active agent are skipped, so
+// the call is idempotent and never duplicates an agent or re-issues
+// a key. Internal projects provision nothing (their agents are
+// assigned later). The route orchestrates this after workflow
+// creation because minting keys needs the onboarding builders,
+// which workflows.js cannot require without a cycle. Runs in one
+// transaction; a failure aborts it and the caller reports the
+// provisioning error beside the created workflow.
+async function provisionWorkflowAgents(db, { projectId, workflowId, actorId, origin }) {
+  const { rows: projectRows } = await db.query('SELECT * FROM projects WHERE id = $1', [projectId]);
+  const project = projectRows[0];
+  if (!project) {
+    return { ok: false, status: 404, error: 'project_not_found', message: 'Project not found.' };
+  }
+  if (project.type !== 'external') {
+    return { ok: true, status: 200, agents: [] };
+  }
+  try {
+    return await db.withTransaction(async (client) => {
+      const workspace = await workspaces.ensureDefaultWorkspace(client, {
+        projectId: project.id, createdBy: actorId,
+      });
+      const entries = await workflows.includedDefinitions(client, project.id, workspace.id);
+      const entry = entries.find((e) => e.workflow && e.workflow.id === workflowId);
+      if (!entry) {
+        return { ok: false, status: 404, error: 'workflow_not_found', message: 'Workflow not found.' };
+      }
+      const { rows: existingRows } = await client.query(
+        'SELECT * FROM users WHERE project_id = $1 AND kind = $2',
+        [project.id, 'agent']
+      );
+      const activeAgents = existingRows.filter((u) => u.is_active);
+      const { rows: assignmentRows } = await client.query(
+        'SELECT * FROM workspace_role_assignments WHERE workspace_id = $1 AND workflow_id = $2',
+        [workspace.id, workflowId]
+      );
+      const missingRoles = workflows.flowRolesFromDefinition(entry.definition).filter(
+        (role) => !assignmentRows.some(
+          (a) => a.role === role && activeAgents.some((u) => u.id === a.user_id)
+        )
+      );
+      if (missingRoles.length === 0) {
+        return { ok: true, status: 200, agents: [] };
+      }
+      const bundle = await onboarding.buildProjectPromptBundle(client, { projectId: project.id, origin });
+      if (!bundle.ok) abort(bundle);
+      const slug = slugifyProjectName(project.name);
+      const agents = [];
+      for (const role of missingRoles) {
+        const base = `${slug}-${role}`;
+        const username = await uniqueAgentUsername(client, base);
+        if (!username) {
+          abort({ ok: false, status: 409, error: 'username_taken', message: `No free username for role agent ${base}.` });
+        }
+        const created = await auth.createAgentTx(client, {
+          username,
+          displayName: `${project.name} ${onboarding.roleLabel(role)}`,
+          role,
+          projectId: project.id,
+          createdBy: actorId,
+          workspaceId: workspace.id,
+        });
+        if (!created.ok) abort(created);
+        await joinWorkspaceWithSlots(client, {
+          workspaceId: workspace.id,
+          userId: created.user.id,
+          slots: [{ workflowId, role }],
+        });
+        const doc = await onboarding.buildOnboardingDocument(client, {
+          projectId: project.id, role, workflowId,
+        });
+        if (!doc.ok) abort(doc);
+        agents.push({
+          user: created.user,
+          key: created.key,
+          workflow_id: workflowId,
+          onboarding: {
+            markdown: doc.document.markdown,
+            generated_at: doc.document.generated_at,
+            chat_room: doc.chat_room,
+            prompt_bundle: {
+              markdown: bundle.bundle.markdown,
+              generated_at: bundle.bundle.generated_at,
+              base_url: bundle.base_url,
+            },
+          },
+        });
+      }
+      return { ok: true, status: 201, agents };
+    });
+  } catch (err) {
+    if (err.result) return err.result;
+    throw err;
+  }
 }
 
 // Every project with its ticket count and its agent count, oldest
@@ -658,6 +857,7 @@ module.exports = {
   updateProjectType,
   updateProjectOnboardingMode,
   preprovisionProjectAgent,
+  provisionWorkflowAgents,
   listProjects,
   getProject,
   assignTicketProject,

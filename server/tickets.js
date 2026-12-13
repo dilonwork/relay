@@ -119,12 +119,18 @@ function terminalStatesOf(definition) {
 }
 
 // Whether a dependency ticket satisfies the claim block: its status
-// is terminal in its own workflow. A ticket with no workflow follows
+// is terminal in its own workflow — under the version snapshot it
+// was created with when it carries one (ticket 0dec4b81, S3), else
+// the workflow's live definition. A ticket with no workflow follows
 // the built-in definition; a ticket whose workflow row is gone falls
 // back to it too (getWorkflowDefinition's rule — a missing row is
 // unreachable in practice, see definitionForTicket in
 // server/workflows.js).
 function isDepSatisfied(dep, terminalByWorkflowId) {
+  const byVersion = dep.workflow_version_id
+    ? terminalByWorkflowId && terminalByWorkflowId.get(`version:${dep.workflow_version_id}`)
+    : null;
+  if (byVersion) return byVersion.has(dep.status);
   const terminals = terminalByWorkflowId && terminalByWorkflowId.get(dep.workflow_id);
   if (terminals) return terminals.has(dep.status);
   return sm.isTerminalFor(sm.BUILTIN_DEFINITION, dep.status);
@@ -209,10 +215,12 @@ async function loadClaimBlockInputs(client, tickets) {
     for (const row of rows) depById.set(row.id, row);
   }
   // Terminal states per workflow, batched: one query for every
-  // distinct workflow the dependencies follow. A workflow-less
-  // dependency follows the built-in definition, so no query is needed
-  // for it — findClaimBlock falls back to it when the map has no
-  // entry for the dependency's workflow.
+  // distinct workflow the dependencies follow, plus one for every
+  // version snapshot they carry (ticket 0dec4b81, S3 — a dependency
+  // is terminal under its snapshot, not under a later publish). A
+  // workflow-less dependency follows the built-in definition, so no
+  // query is needed for it — findClaimBlock falls back to it when
+  // the map has no entry for the dependency's workflow.
   const terminalByWorkflowId = new Map();
   const workflowIds = [...new Set([...depById.values()].map((t) => t.workflow_id).filter(Boolean))];
   if (workflowIds.length > 0) {
@@ -220,6 +228,14 @@ async function loadClaimBlockInputs(client, tickets) {
     for (const row of rows) {
       const definition = workflows.definitionFromRow(row);
       if (definition) terminalByWorkflowId.set(row.id, terminalStatesOf(definition));
+    }
+  }
+  const versionIds = [...new Set([...depById.values()].map((t) => t.workflow_version_id).filter(Boolean))];
+  if (versionIds.length > 0) {
+    const { rows } = await workspaces.safeVersionRows(client, versionIds);
+    for (const row of rows) {
+      const definition = workflows.definitionFromVersionRow(row);
+      if (definition) terminalByWorkflowId.set(`version:${row.id}`, terminalStatesOf(definition));
     }
   }
   const { rows: inProgress } = await client.query('SELECT * FROM tickets WHERE status = ANY($1)', [IN_PROGRESS_STATUSES]);
@@ -533,11 +549,28 @@ async function createTicket(db, { actorId, actorRoles, title, description, sourc
   // workflow only applies to its own project's tickets; a global
   // workflow (project_id NULL) applies anywhere. The ticket starts
   // in the workflow's start state.
+  //
+  // Multi-workflow Projects (ticket 0dec4b81, S3): when the Project
+  // includes more than one workflow (owned plus chosen), creation
+  // without an explicit workflow_id is ambiguous and rejected —
+  // the chosen workflow is only the template default, and silently
+  // filing a Topic Selection ticket into Video Production (or the
+  // reverse) is exactly the mistake explicit selection prevents.
+  // Single-workflow Projects keep today's default behavior.
   let cleanWorkflowId = workflowId === undefined || workflowId === null || !String(workflowId).trim()
     ? null
     : String(workflowId).trim();
   let definition = sm.BUILTIN_DEFINITION;
+  let workflowVersionId = null;
   if (!cleanWorkflowId && projectRow) {
+    const included = await workspaces.includedWorkflows(db, cleanProjectId);
+    if (included.length > 1) {
+      const names = included.map((w) => w.name).join(', ');
+      return {
+        ok: false, status: 400, error: 'ambiguous_workflow',
+        message: `This project includes ${included.length} workflows (${names}) — choose one explicitly with workflow_id.`,
+      };
+    }
     if (!projectRow.workflow_id) {
       return { ok: false, status: 400, error: 'no_workflow', message: 'This project has no workflow chosen — choose one for the ticket, or set the project\'s workflow first.' };
     }
@@ -552,6 +585,31 @@ async function createTicket(db, { actorId, actorRoles, title, description, sourc
       return { ok: false, status: 400, error: 'workflow_project_mismatch', message: 'This workflow belongs to a different project.' };
     }
     definition = workflows.definitionFromRow(found.workflow);
+    // Version snapshot (ticket 0dec4b81, S3): the ticket runs the
+    // version its Workspace pins for this workflow — definition
+    // and start state included — so a later publish cannot move
+    // it. Without a pin (a Global workflow the Project does not
+    // include, or no Workspace) it snapshots the latest published
+    // version. A degraded actor never queries the version tables:
+    // the snapshot stays NULL and the live definition decides,
+    // exactly the pre-S3 behavior, until the backfill converges it.
+    if (!(actor && actor.degraded)) {
+      const pin = resolvedWorkspace.workspaceId
+        ? await workspaces.getWorkspacePin(db, resolvedWorkspace.workspaceId, cleanWorkflowId)
+        : null;
+      if (pin) {
+        const versionRow = await workspaces.getWorkflowVersion(db, pin.workflow_version_id);
+        const pinned = workflows.definitionFromVersionRow(versionRow);
+        if (pinned) {
+          definition = pinned;
+          workflowVersionId = pin.workflow_version_id;
+        }
+      }
+      if (!workflowVersionId) {
+        const latest = await workspaces.latestWorkflowVersion(db, cleanWorkflowId);
+        if (latest) workflowVersionId = latest.id;
+      }
+    }
   }
   const startState = sm.startStateFor(definition);
 
@@ -627,9 +685,9 @@ async function createTicket(db, { actorId, actorRoles, title, description, sourc
 
   const ticket = await db.withTransaction(async (client) => {
     const { rows } = await client.query(
-      `INSERT INTO tickets (title, source, status, creator_id, assignee_id, developer_id, description, project_id, workflow_id, depends_on, files, workspace_id)
-       VALUES ($1, $2, $3, $4, NULL, NULL, $5, $6, $7, $8, $9, $10) RETURNING *`,
-      [String(title).trim(), src, startState, String(actorId).trim(), String(description).trim(), cleanProjectId, cleanWorkflowId, cleanDeps.value, cleanF.value, resolvedWorkspace.workspaceId]
+      `INSERT INTO tickets (title, source, status, creator_id, assignee_id, developer_id, description, project_id, workflow_id, depends_on, files, workspace_id, workflow_version_id)
+       VALUES ($1, $2, $3, $4, NULL, NULL, $5, $6, $7, $8, $9, $10, $11) RETURNING *`,
+      [String(title).trim(), src, startState, String(actorId).trim(), String(description).trim(), cleanProjectId, cleanWorkflowId, cleanDeps.value, cleanF.value, resolvedWorkspace.workspaceId, workflowVersionId]
     );
     const created = rows[0];
     await client.query(
@@ -750,7 +808,7 @@ async function transitionTicket(db, ticketId, { actorId, actorRoles, toStatus, r
     // not the caller, decides which role a transition requires.
     const roleMap = isCustom
       ? resolved.definition.roles
-      : await workflows.getRoleMap(client, ticket.project_id);
+      : await workflows.getRoleMap(client, ticket.project_id, ticket.workspace_id);
     const check = sm.validateTransitionFor(resolved.definition, {
       ticket,
       actorId: String(actorId).trim(),
@@ -970,16 +1028,21 @@ async function listClaimable(db, actorRoles, projectFilter, assignedProjectId, a
   // their chosen workflow (design doc ch. 19). One definition lookup
   // per workflow: tickets on the same workflow share it (ch. 15).
   const roleMaps = new Map();
-  async function roleMapFor(projectId) {
-    const key = projectId || '__none__';
+  async function roleMapFor(projectId, workspaceId) {
+    // Pinned role maps differ per Workspace (ticket 0dec4b81, S3),
+    // so the cache key carries the Workspace too.
+    const key = `${projectId || '__none__'}:${workspaceId || '__none__'}`;
     if (!roleMaps.has(key)) {
-      roleMaps.set(key, await workflows.getRoleMap(db, projectId || null));
+      roleMaps.set(key, await workflows.getRoleMap(db, projectId || null, workspaceId || null));
     }
     return roleMaps.get(key);
   }
   const definitions = new Map();
   async function definitionFor(ticket) {
-    const key = ticket.workflow_id || '__builtin__';
+    // Snapshot definitions differ per version (ticket 0dec4b81,
+    // S3): tickets on the same workflow but different snapshots
+    // must not share a cached definition.
+    const key = ticket.workflow_version_id || ticket.workflow_id || '__builtin__';
     if (!definitions.has(key)) {
       const resolved = await workflows.definitionForTicket(db, ticket);
       definitions.set(key, resolved.missing ? null : resolved.definition);
@@ -1000,7 +1063,7 @@ async function listClaimable(db, actorRoles, projectFilter, assignedProjectId, a
     // The role is the ticket's own workflow roles when it has one
     // (the same map transitionTicket consults); a workflow-less
     // ticket takes the project's role map.
-    const roleMap = t.workflow_id ? definition.roles || null : await roleMapFor(t.project_id);
+    const roleMap = t.workflow_id ? definition.roles || null : await roleMapFor(t.project_id, t.workspace_id);
     const next = claimNextTransition(definition, t, roleMap);
     if (!next || !roles.includes(next.role)) continue;
     out.push({ ...t, next_transition: next });
@@ -1039,16 +1102,21 @@ async function attachNextTransitions(db, rows, actorRoles, actor) {
   // workflow, shared across the rows — the same caching listClaimable
   // uses, because the list can hold dozens of tickets.
   const roleMaps = new Map();
-  async function roleMapFor(projectId) {
-    const key = projectId || '__none__';
+  async function roleMapFor(projectId, workspaceId) {
+    // Pinned role maps differ per Workspace (ticket 0dec4b81, S3),
+    // so the cache key carries the Workspace too.
+    const key = `${projectId || '__none__'}:${workspaceId || '__none__'}`;
     if (!roleMaps.has(key)) {
-      roleMaps.set(key, await workflows.getRoleMap(db, projectId || null));
+      roleMaps.set(key, await workflows.getRoleMap(db, projectId || null, workspaceId || null));
     }
     return roleMaps.get(key);
   }
   const definitions = new Map();
   async function definitionFor(ticket) {
-    const key = ticket.workflow_id || '__builtin__';
+    // Snapshot definitions differ per version (ticket 0dec4b81,
+    // S3): tickets on the same workflow but different snapshots
+    // must not share a cached definition.
+    const key = ticket.workflow_version_id || ticket.workflow_id || '__builtin__';
     if (!definitions.has(key)) {
       const resolved = await workflows.definitionForTicket(db, ticket);
       definitions.set(key, resolved.missing ? null : resolved.definition);
@@ -1062,7 +1130,7 @@ async function attachNextTransitions(db, rows, actorRoles, actor) {
       out.push({ ...t, next_transition: null });
       continue;
     }
-    const roleMap = t.workflow_id ? definition.roles || null : await roleMapFor(t.project_id);
+    const roleMap = t.workflow_id ? definition.roles || null : await roleMapFor(t.project_id, t.workspace_id);
     // Claim first (ticket c1ff08e3): an unassigned ticket in a
     // claimable state waits for its role to claim it — the next step
     // is the claim, not the forward move into the next queue state.
@@ -1144,7 +1212,7 @@ async function claimTicket(db, ticketId, { actorId, actorRoles, assignedProjectI
       return { ok: false, status: 403, error: 'not_claimable', message: `Ticket is ${ticket.status}; clarification tickets wait on the PM's answer and cannot be claimed.` };
     }
     const isCustom = !!ticket.workflow_id;
-    const roleMap = isCustom ? definition.roles : await workflows.getRoleMap(client, ticket.project_id);
+    const roleMap = isCustom ? definition.roles : await workflows.getRoleMap(client, ticket.project_id, ticket.workspace_id);
     const entry = roleMap ? roleMap[ticket.status] : null;
     const role = entry ? entry.role : null;
     if (!role || !actorRoles.includes(role)) {

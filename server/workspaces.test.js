@@ -30,6 +30,8 @@ class FakeDb {
     this.workspaces = [];
     this.workspaceMembers = [];
     this.workspaceRoleAssignments = [];
+    this.workflowVersions = [];
+    this.workspacePins = [];
     this.seq = 0;
   }
 
@@ -173,6 +175,91 @@ class FakeDb {
     }
     if (sql.startsWith('SELECT id, key_prefix, user_id, workspace_id, revoked_at FROM api_keys')) {
       return { rows: this.apiKeys.map((k) => ({ ...k })) };
+    }
+
+    // S3 (ticket 0dec4b81): included workflows, published versions,
+    // Workspace pins, member users.
+    if (sql.startsWith('SELECT wf.* FROM workflows wf JOIN projects p')) {
+      const p = this.projects.find((x) => x.id === params[0]);
+      if (!p) return { rows: [] };
+      const rows = this.workflows.filter((w) => w.project_id === p.id || w.id === p.workflow_id);
+      return { rows: rows.map((w) => ({ ...w })) };
+    }
+    if (sql.startsWith('INSERT INTO workflow_versions')) {
+      const row = {
+        id: `wv-${++this.seq}`, workflow_id: params[0], version: params[1],
+        definition: JSON.parse(params[2]), published_at: new Date().toISOString(), published_by: params[3],
+      };
+      this.workflowVersions.push(row);
+      return { rows: [{ ...row }] };
+    }
+    if (sql.startsWith('SELECT * FROM workflow_versions WHERE workflow_id = $1 ORDER BY version DESC')) {
+      const rows = this.workflowVersions.filter((v) => v.workflow_id === params[0])
+        .sort((a, b) => b.version - a.version);
+      return { rows: rows.slice(0, 1).map((r) => ({ ...r })) };
+    }
+    if (sql.startsWith('SELECT * FROM workflow_versions WHERE workflow_id = $1 ORDER BY version ASC')) {
+      const rows = this.workflowVersions.filter((v) => v.workflow_id === params[0])
+        .sort((a, b) => a.version - b.version);
+      return { rows: rows.map((r) => ({ ...r })) };
+    }
+    if (sql.startsWith('SELECT * FROM workflow_versions WHERE id = ANY($1)')) {
+      return { rows: this.workflowVersions.filter((v) => params[0].includes(v.id)).map((r) => ({ ...r })) };
+    }
+    if (sql.startsWith('SELECT * FROM workflow_versions WHERE id = $1')) {
+      const v = this.workflowVersions.find((x) => x.id === params[0]);
+      return { rows: v ? [{ ...v }] : [] };
+    }
+    if (sql.startsWith('INSERT INTO workspace_workflow_pins')) {
+      const existing = this.workspacePins.find(
+        (p) => p.workspace_id === params[0] && p.workflow_id === params[1]
+      );
+      if (existing) {
+        if (sql.includes('DO UPDATE')) {
+          existing.workflow_version_id = params[2];
+          existing.updated_at = new Date().toISOString();
+          return { rows: [{ ...existing }] };
+        }
+        return { rows: [] };
+      }
+      const row = {
+        workspace_id: params[0], workflow_id: params[1], workflow_version_id: params[2],
+        created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+      };
+      this.workspacePins.push(row);
+      return { rows: [{ ...row }] };
+    }
+    if (sql.startsWith('SELECT * FROM workspace_workflow_pins WHERE workspace_id = $1 AND workflow_id = $2')) {
+      const pin = this.workspacePins.find(
+        (p) => p.workspace_id === params[0] && p.workflow_id === params[1]
+      );
+      return { rows: pin ? [{ ...pin }] : [] };
+    }
+    if (sql.startsWith('SELECT * FROM workspace_workflow_pins WHERE workspace_id = $1')) {
+      return { rows: this.workspacePins.filter((p) => p.workspace_id === params[0]).map((r) => ({ ...r })) };
+    }
+    if (sql.startsWith('SELECT * FROM workspaces WHERE project_id = $1')) {
+      return { rows: this.workspaces.filter((w) => w.project_id === params[0]).map((w) => ({ ...w })) };
+    }
+    if (sql.startsWith('SELECT u.* FROM users u JOIN workspace_members m')) {
+      const ids = this.workspaceMembers.filter((m) => m.workspace_id === params[0]).map((m) => m.user_id);
+      return { rows: this.users.filter((u) => ids.includes(u.id)).map((u) => ({ ...u })) };
+    }
+
+    if (sql.startsWith('SELECT * FROM workspace_role_assignments WHERE workspace_id = $1 AND workflow_id = $2 AND role = $3')) {
+      return { rows: this.workspaceRoleAssignments.filter(
+        (a) => a.workspace_id === params[0] && a.workflow_id === params[1] && a.role === params[2]
+      ).map((a) => ({ ...a })) };
+    }
+    if (sql.startsWith('SELECT * FROM workspace_role_assignments WHERE workspace_id = $1 AND workflow_id = $2')) {
+      return { rows: this.workspaceRoleAssignments.filter(
+        (a) => a.workspace_id === params[0] && a.workflow_id === params[1]
+      ).map((a) => ({ ...a })) };
+    }
+    if (sql.startsWith('SELECT * FROM workspace_role_assignments WHERE workspace_id = $1')) {
+      return { rows: this.workspaceRoleAssignments.filter(
+        (a) => a.workspace_id === params[0]
+      ).map((a) => ({ ...a })) };
     }
     throw new Error(`FakeDb: unhandled query: ${sql}`);
   }
@@ -553,6 +640,108 @@ async function main() {
     // Legacy creation needs no lookup and is unchanged.
     r = await workspaces.resolveCreationWorkspace(missingTablesDb, degradedKey, { projectId: null, workspaceId: null });
     assert.deepEqual([r.ok, r.workspaceId, r.projectId], [true, null, null]);
+  });
+
+
+  // ---- S3 version pins (ticket 0dec4b81) ------------------------
+  const s3Seed = () => {
+    const db = new FakeDb();
+    db.seedProject('proj-1', 'wf-prod');
+    db.seedWorkflow('wf-topic', 'proj-1');
+    db.seedWorkflow('wf-prod', 'proj-1');
+    db.seedWorkflow('wf-other', 'proj-2');
+    return db;
+  };
+
+  await ok('S3: ensureDefaultWorkspace pins every included workflow; re-ensure never moves a pin after a publish (ticket 0dec4b81)', async () => {
+    const db = s3Seed();
+    const ws = await workspaces.ensureDefaultWorkspace(db, { projectId: 'proj-1', createdBy: 'admin-1' });
+    assert.equal(db.workspacePins.length, 2, 'both included workflows pinned');
+    assert.deepEqual(db.workspacePins.map((p) => p.workflow_id).sort(), ['wf-prod', 'wf-topic']);
+    assert.equal(db.workflowVersions.length, 2, 'version 1 published for each');
+    // Publish v2 of wf-topic; re-ensuring must not move the pin.
+    const topic = db.workflows.find((w) => w.id === 'wf-topic');
+    await workspaces.publishWorkflowVersion(db, {
+      workflowId: 'wf-topic',
+      definition: { states: [], transitions: [], roles: {} },
+      publishedBy: 'admin-1',
+    });
+    assert.equal(db.workflowVersions.filter((v) => v.workflow_id === 'wf-topic').length, 2);
+    await workspaces.ensureDefaultWorkspace(db, { projectId: 'proj-1', createdBy: 'admin-1' });
+    const pin = db.workspacePins.find((p) => p.workflow_id === 'wf-topic');
+    const v1 = db.workflowVersions.find((v) => v.workflow_id === 'wf-topic' && v.version === 1);
+    assert.equal(pin.workflow_version_id, v1.id, 'publishing changes nothing existing');
+    assert.equal(topic.id, 'wf-topic');
+    assert.equal(ws.is_default, true);
+  });
+
+  await ok('S3: upgradeWorkspacePin gates — admin, membership, included workflow, version ownership, degraded (ticket 0dec4b81)', async () => {
+    const db = s3Seed();
+    const ws = await workspaces.ensureDefaultWorkspace(db, { projectId: 'proj-1', createdBy: 'admin-1' });
+    const member = actorCtx({ userId: 'admin-1', memberOf: [ws.id] });
+    const outsider = actorCtx({ userId: 'admin-2', memberOf: ['ws-elsewhere'] });
+    const base = { actorId: 'admin-1', projectId: 'proj-1', workspaceId: ws.id, workflowId: 'wf-topic' };
+    const nonAdmin = await workspaces.upgradeWorkspacePin(db, { ...base, actorRoles: ['pm'], actor: member });
+    assert.deepEqual([nonAdmin.ok, nonAdmin.status, nonAdmin.error], [false, 403, 'wrong_role']);
+    const nonMember = await workspaces.upgradeWorkspacePin(db, { ...base, actorRoles: ['admin'], actor: outsider });
+    assert.deepEqual([nonMember.ok, nonMember.status, nonMember.error], [false, 404, 'workspace_not_found']);
+    const wrongProject = await workspaces.upgradeWorkspacePin(db, {
+      ...base, projectId: 'proj-2', actorRoles: ['admin'], actor: member,
+    });
+    assert.deepEqual([wrongProject.ok, wrongProject.status], [false, 404]);
+    const notIncluded = await workspaces.upgradeWorkspacePin(db, {
+      ...base, workflowId: 'wf-other', actorRoles: ['admin'], actor: member,
+    });
+    assert.deepEqual([notIncluded.ok, notIncluded.status, notIncluded.error], [false, 404, 'workflow_not_found']);
+    const prodVersion = db.workflowVersions.find((v) => v.workflow_id === 'wf-prod');
+    const mismatch = await workspaces.upgradeWorkspacePin(db, {
+      ...base, workflowVersionId: prodVersion.id, actorRoles: ['admin'], actor: member,
+    });
+    assert.deepEqual([mismatch.ok, mismatch.status, mismatch.error], [false, 400, 'unknown_workflow_version']);
+    const degraded = await workspaces.upgradeWorkspacePin(db, {
+      ...base, actorRoles: ['admin'], actor: actorCtx({ userId: 'admin-1', memberOf: [ws.id], degraded: true }),
+    });
+    assert.deepEqual([degraded.ok, degraded.status, degraded.error], [false, 404, 'workspace_not_found']);
+  });
+
+  await ok('S3: explicit upgrade moves the pin to latest, assigns human members, leaves agent slots alone (ticket 0dec4b81)', async () => {
+    const db = s3Seed();
+    db.seedUser('human-pm', { kind: 'human', roles: ['pm'] });
+    db.seedUser('agent-pm', { kind: 'agent', roles: ['pm'], projectId: 'proj-1' });
+    const ws = await workspaces.ensureDefaultWorkspace(db, { projectId: 'proj-1', createdBy: 'admin-1' });
+    db.workspaceMembers.push(
+      { workspace_id: ws.id, user_id: 'human-pm' },
+      { workspace_id: ws.id, user_id: 'agent-pm' },
+    );
+    await workspaces.publishWorkflowVersion(db, {
+      workflowId: 'wf-topic',
+      definition: { states: [], transitions: [], roles: {} },
+      publishedBy: 'admin-1',
+    });
+    const member = actorCtx({ userId: 'admin-1', memberOf: [ws.id] });
+    const upgraded = await workspaces.upgradeWorkspacePin(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: 'proj-1',
+      workspaceId: ws.id, workflowId: 'wf-topic', actor: member,
+    });
+    assert.equal(upgraded.ok, true, JSON.stringify(upgraded));
+    assert.equal(upgraded.pin.version, 2);
+    const listed = await workspaces.listWorkspacePins(db, {
+      projectId: 'proj-1', workspaceId: ws.id, actor: member,
+    });
+    assert.equal(listed.ok, true, JSON.stringify(listed));
+    const byWorkflow = Object.fromEntries(listed.pins.map((p) => [p.workflow_id, p.version]));
+    assert.deepEqual(byWorkflow, { 'wf-topic': 2, 'wf-prod': 1 });
+    assert.ok(db.workspaceRoleAssignments.some(
+      (a) => a.user_id === 'human-pm' && a.workflow_id === 'wf-topic' && a.role === 'pm'
+    ), 'human member gains the upgraded workflow slot');
+    assert.equal(
+      db.workspaceRoleAssignments.filter((a) => a.user_id === 'agent-pm').length, 0,
+      'agent slots stay explicit',
+    );
+    const deniedList = await workspaces.listWorkspacePins(db, {
+      projectId: 'proj-1', workspaceId: ws.id, actor: actorCtx({ memberOf: ['ws-elsewhere'] }),
+    });
+    assert.deepEqual([deniedList.ok, deniedList.status], [false, 404]);
   });
 
   console.log(`\n${passed} workspace service tests passed.`);

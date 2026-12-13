@@ -1,7 +1,9 @@
 // Relay Workspace service: default Workspace provisioning, membership
 // and workflow-scoped role queries, actor context, backfill
-// verification, and the S2 enforcement predicates (ticket f9f34724
-// S1, ticket fdc8d948 S2 of the Workspace split, design doc ch. 45).
+// verification, the S2 enforcement predicates, and the S3 workflow
+// version / Workspace pin data layer (ticket f9f34724 S1, ticket
+// fdc8d948 S2, ticket 0dec4b81 S3 of the Workspace split, design
+// doc ch. 45-47).
 //
 // A Project is the flow template; a Workspace under it is the
 // tenant/team instance that owns members, tickets, documents and
@@ -48,6 +50,207 @@ async function projectWorkflowIds(db, projectId) {
   return rows.map((r) => r.id);
 }
 
+// The workflows included in a Project, as full rows: the workflows
+// it owns plus its chosen workflow (projects.workflow_id, which may
+// be a Global workflow), oldest first. The same set projectWorkflowIds
+// returns ids for, and the set S3 provisioning, pinning, onboarding
+// and ambiguous-creation checks all share — a Project with more than
+// one included workflow is a multi-workflow Project.
+async function includedWorkflows(db, projectId) {
+  if (!projectId) return [];
+  const { rows } = await db.query(
+    `SELECT wf.* FROM workflows wf
+     JOIN projects p ON p.id = $1
+     WHERE wf.project_id = p.id OR wf.id = p.workflow_id
+     ORDER BY wf.created_at ASC, wf.id ASC`,
+    [projectId]
+  );
+  return rows;
+}
+
+// --- Workflow versions and Workspace pins (ticket 0dec4b81, S3) ---
+//
+// Locked decision 5: editing/publishing a workflow creates a new
+// version, never mutates a pinned definition; each Workspace pins
+// one version per included workflow; each ticket snapshots the
+// version it was created under. The version/pin tables arrive with
+// migration 037, which runs on startup but is not awaited before
+// listen (the S1 migration window), so every read here answers
+// "none" and every provisioning write is skipped when the tables do
+// not exist yet — callers fall back to the workflow row's live
+// definition and the 037 backfill converges pins/snapshots at the
+// next startup. Auth and duty paths never 500 over a missing
+// version table, the same degraded rule as ch. 46.
+function isMissingTableError(err) {
+  return !!err && (err.code === '42P01' || /relation "[^"]+" does not exist/.test(err.message || ''));
+}
+
+async function safeVersionQuery(fn) {
+  try {
+    return await fn();
+  } catch (err) {
+    if (isMissingTableError(err)) return null;
+    throw err;
+  }
+}
+
+function parseJsonValue(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'string') {
+    try {
+      return JSON.parse(value);
+    } catch {
+      return null;
+    }
+  }
+  return value;
+}
+
+// The definition snapshot a workflow row carries right now, in the
+// shape workflow_versions.definition stores.
+function definitionSnapshotFromRow(row) {
+  return {
+    states: parseJsonValue(row.states) || [],
+    transitions: parseJsonValue(row.transitions) || [],
+    roles: parseJsonValue(row.roles) || {},
+  };
+}
+
+async function getWorkflowVersion(db, versionId) {
+  if (!versionId) return null;
+  return safeVersionQuery(async () => {
+    const { rows } = await db.query('SELECT * FROM workflow_versions WHERE id = $1', [versionId]);
+    return rows[0] || null;
+  });
+}
+
+async function latestWorkflowVersion(db, workflowId) {
+  if (!workflowId) return null;
+  return safeVersionQuery(async () => {
+    const { rows } = await db.query(
+      'SELECT * FROM workflow_versions WHERE workflow_id = $1 ORDER BY version DESC LIMIT 1',
+      [workflowId]
+    );
+    return rows[0] || null;
+  });
+}
+
+// Version rows by id, batched (claim-block terminal states);
+// empty in the migration window.
+async function safeVersionRows(db, versionIds) {
+  const rows = await safeVersionQuery(async () => {
+    const result = await db.query('SELECT * FROM workflow_versions WHERE id = ANY($1)', [versionIds]);
+    return result.rows;
+  });
+  return { rows: rows || [] };
+}
+
+async function listWorkflowVersionRows(db, workflowId) {
+  return safeVersionQuery(async () => {
+    const { rows } = await db.query(
+      'SELECT * FROM workflow_versions WHERE workflow_id = $1 ORDER BY version ASC',
+      [workflowId]
+    );
+    return rows;
+  }) || [];
+}
+
+// Publish a new version of a workflow: the next version number with
+// the given definition snapshot. Returns the version row, or null
+// when the version tables do not exist yet (migration window; the
+// 037 backfill publishes version 1 from the live definition at the
+// next startup).
+async function publishWorkflowVersion(db, { workflowId, definition, publishedBy }) {
+  return safeVersionQuery(async () => {
+    const latest = await latestWorkflowVersion(db, workflowId);
+    const version = latest ? Number(latest.version) + 1 : 1;
+    const { rows } = await db.query(
+      `INSERT INTO workflow_versions (workflow_id, version, definition, published_by)
+       VALUES ($1, $2, $3, $4) RETURNING *`,
+      [workflowId, version, JSON.stringify(definition), publishedBy || null]
+    );
+    return rows[0] || null;
+  });
+}
+
+// The latest version of a workflow, publishing version 1 from the
+// row's current definition when none exists yet (a workflow created
+// before migration 037 whose backfill has not run).
+async function ensureWorkflowVersion(db, workflowRow, publishedBy) {
+  const latest = await latestWorkflowVersion(db, workflowRow.id);
+  if (latest) return latest;
+  return publishWorkflowVersion(db, {
+    workflowId: workflowRow.id,
+    definition: definitionSnapshotFromRow(workflowRow),
+    publishedBy: publishedBy || 'system',
+  });
+}
+
+async function getWorkspacePin(db, workspaceId, workflowId) {
+  if (!workspaceId || !workflowId) return null;
+  return safeVersionQuery(async () => {
+    const { rows } = await db.query(
+      'SELECT * FROM workspace_workflow_pins WHERE workspace_id = $1 AND workflow_id = $2',
+      [workspaceId, workflowId]
+    );
+    return rows[0] || null;
+  });
+}
+
+async function listWorkspacePinRows(db, workspaceId) {
+  return safeVersionQuery(async () => {
+    const { rows } = await db.query(
+      'SELECT * FROM workspace_workflow_pins WHERE workspace_id = $1 ORDER BY workflow_id ASC',
+      [workspaceId]
+    );
+    return rows;
+  }) || [];
+}
+
+// Pin a Workspace to a version only when it has no pin for the
+// workflow yet — provisioning never moves an existing pin; moving
+// one is the explicit upgrade below.
+async function ensureWorkspacePin(db, { workspaceId, workflowId, workflowVersionId }) {
+  if (!workspaceId || !workflowId || !workflowVersionId) return null;
+  return safeVersionQuery(async () => {
+    const { rows } = await db.query(
+      `INSERT INTO workspace_workflow_pins (workspace_id, workflow_id, workflow_version_id)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (workspace_id, workflow_id) DO NOTHING RETURNING *`,
+      [workspaceId, workflowId, workflowVersionId]
+    );
+    return rows[0] || getWorkspacePin(db, workspaceId, workflowId);
+  });
+}
+
+async function setWorkspacePin(db, { workspaceId, workflowId, workflowVersionId }) {
+  return safeVersionQuery(async () => {
+    const { rows } = await db.query(
+      `INSERT INTO workspace_workflow_pins (workspace_id, workflow_id, workflow_version_id)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (workspace_id, workflow_id)
+       DO UPDATE SET workflow_version_id = EXCLUDED.workflow_version_id, updated_at = CURRENT_TIMESTAMP
+       RETURNING *`,
+      [workspaceId, workflowId, workflowVersionId]
+    );
+    return rows[0] || null;
+  });
+}
+
+// Every member of a Workspace, as user rows (for provisioning role
+// assignments when a workflow joins the Workspace or its pin is
+// upgraded to a version with new roles).
+async function workspaceMemberUsers(db, workspaceId) {
+  const { rows } = await db.query(
+    `SELECT u.* FROM users u
+     JOIN workspace_members m ON m.user_id = u.id
+     WHERE m.workspace_id = $1
+     ORDER BY u.created_at ASC, u.id ASC`,
+    [workspaceId]
+  );
+  return rows;
+}
+
 async function addWorkspaceMember(db, workspaceId, userId) {
   if (!workspaceId || !userId) return;
   await db.query(
@@ -70,6 +273,56 @@ async function addRoleAssignments(db, { workspaceId, workflowIds, userId, roles 
       );
     }
   }
+}
+
+// Explicit slot assignments (ticket 0dec4b81, S3): one assignment
+// per (workflow, role) slot the caller names, nothing more. A role
+// agent provisioned for one workflow of a multi-workflow Project
+// holds that workflow's slot only — holding the same role in a
+// second workflow takes its own explicit assignment, so the Topic
+// Selection PM never silently becomes the Video Production PM.
+async function addSlotAssignments(db, { workspaceId, userId, slots }) {
+  for (const slot of slots || []) {
+    if (!slot || !slot.workflowId || !WORKFLOW_ROLES.includes(slot.role)) continue;
+    await db.query(
+      `INSERT INTO workspace_role_assignments (workspace_id, workflow_id, user_id, role)
+       VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`,
+      [workspaceId, slot.workflowId, userId, slot.role]
+    );
+  }
+}
+
+// Provision one included workflow into one Workspace (ticket
+// 0dec4b81, S3): ensure the workflow has a published version, pin
+// the Workspace to the latest version when it has no pin yet (an
+// existing pin never moves here — upgrades are explicit), and give
+// every current HUMAN member role assignments for their own
+// workflow roles in this workflow, retiring the S2
+// unprovisioned-workflow fallback for the pair. Agent members get
+// no automatic slot in the new workflow: one agent holds multiple
+// workflow slots only by explicit assignment (external role agents
+// are provisioned per slot; internal duty agents are assigned
+// explicitly), so a Production PM agent never silently gains the
+// Topic Selection PM slot. Members who join later are provisioned
+// by their own join path. Safe in the migration window:
+// version/pin writes skip when the tables are missing, assignments
+// still land.
+async function provisionWorkspaceWorkflow(db, { workspace, workflow, publishedBy }) {
+  const version = await ensureWorkflowVersion(db, workflow, publishedBy);
+  let pin = null;
+  if (version) {
+    pin = await ensureWorkspacePin(db, {
+      workspaceId: workspace.id, workflowId: workflow.id, workflowVersionId: version.id,
+    });
+  }
+  const members = await workspaceMemberUsers(db, workspace.id);
+  for (const member of members) {
+    if (member.kind !== 'human') continue;
+    await addRoleAssignments(db, {
+      workspaceId: workspace.id, workflowIds: [workflow.id], userId: member.id, roles: member.roles,
+    });
+  }
+  return pin;
 }
 
 // Human admins are members of every default Workspace (locked
@@ -96,24 +349,41 @@ async function addHumanAdmins(db, workspace, workflowIds) {
 // user is skipped rather than failing the creation).
 async function ensureDefaultWorkspace(db, { projectId, createdBy }) {
   const existing = await defaultWorkspaceForProject(db, projectId);
-  if (existing) return existing;
-  const { rows } = await db.query(
-    `INSERT INTO workspaces (project_id, name, is_default, created_by)
-     VALUES ($1, 'Default', TRUE, $2) ON CONFLICT DO NOTHING RETURNING *`,
-    [projectId, createdBy || null]
-  );
-  // ON CONFLICT DO NOTHING returns no row when a concurrent creator
-  // won the race; the default exists either way, so re-read it.
-  const workspace = rows[0] || (await defaultWorkspaceForProject(db, projectId));
-  const workflowIds = await projectWorkflowIds(db, projectId);
-  await addHumanAdmins(db, workspace, workflowIds);
-  if (createdBy) {
-    const { rows: creatorRows } = await db.query('SELECT * FROM users WHERE id = $1', [createdBy]);
-    const creator = creatorRows[0];
-    if (creator) {
-      await addWorkspaceMember(db, workspace.id, creator.id);
-      await addRoleAssignments(db, {
-        workspaceId: workspace.id, workflowIds, userId: creator.id, roles: creator.roles,
+  let workspace = existing;
+  if (!workspace) {
+    const { rows } = await db.query(
+      `INSERT INTO workspaces (project_id, name, is_default, created_by)
+       VALUES ($1, 'Default', TRUE, $2) ON CONFLICT DO NOTHING RETURNING *`,
+      [projectId, createdBy || null]
+    );
+    // ON CONFLICT DO NOTHING returns no row when a concurrent creator
+    // won the race; the default exists either way, so re-read it.
+    workspace = rows[0] || (await defaultWorkspaceForProject(db, projectId));
+    const workflowIds = await projectWorkflowIds(db, projectId);
+    await addHumanAdmins(db, workspace, workflowIds);
+    if (createdBy) {
+      const { rows: creatorRows } = await db.query('SELECT * FROM users WHERE id = $1', [createdBy]);
+      const creator = creatorRows[0];
+      if (creator) {
+        await addWorkspaceMember(db, workspace.id, creator.id);
+        await addRoleAssignments(db, {
+          workspaceId: workspace.id, workflowIds, userId: creator.id, roles: creator.roles,
+        });
+      }
+    }
+  }
+  // S3 (ticket 0dec4b81): pin the default Workspace to the latest
+  // version of every included workflow it has no pin for yet —
+  // on creation and on every later ensure, so a workflow included
+  // after the Workspace existed is pinned at its then-latest
+  // version. Existing pins never move here; upgrades are explicit.
+  // Version/pin writes skip in the migration window (037 not run).
+  const included = await includedWorkflows(db, projectId);
+  for (const workflow of included) {
+    const version = await ensureWorkflowVersion(db, workflow, createdBy);
+    if (version) {
+      await ensureWorkspacePin(db, {
+        workspaceId: workspace.id, workflowId: workflow.id, workflowVersionId: version.id,
       });
     }
   }
@@ -395,6 +665,105 @@ async function resolveCreationWorkspace(db, actor, { projectId, workspaceId }) {
   return { ok: true, workspaceId: workspace.id, projectId: cleanProjectId };
 }
 
+// --- Pin listing and explicit upgrade (ticket 0dec4b81, S3) ---
+//
+// Publishing a version changes nothing existing; moving a
+// Workspace pin is the explicit upgrade, and it affects new
+// tickets only — in-flight tickets keep their snapshot. Template
+// management is Admin work, and the Workspace gate is S2's: a
+// Workspace the actor cannot see (or that belongs to another
+// Project) answers the same 404 as a nonexistent one, no admin
+// break-glass (decision 3). A degraded actor fails closed with
+// that 404 — pin management is not a duty path.
+async function resolvePinWorkspace(db, actor, projectId, workspaceId) {
+  const notFound = { ok: false, status: 404, error: 'workspace_not_found', message: 'Workspace not found.' };
+  if (actor && actor.degraded) return notFound;
+  const workspace = await getWorkspace(db, workspaceId);
+  if (!workspace || workspace.project_id !== projectId) return notFound;
+  if (actor && !visibleWorkspaceIds(actor).has(workspace.id)) return notFound;
+  return { ok: true, workspace };
+}
+
+async function listWorkspacePins(db, { projectId, workspaceId, actor }) {
+  const resolved = await resolvePinWorkspace(db, actor, projectId, workspaceId);
+  if (!resolved.ok) return resolved;
+  const pins = await listWorkspacePinRows(db, workspaceId);
+  const out = [];
+  for (const pin of pins) {
+    const version = await getWorkflowVersion(db, pin.workflow_version_id);
+    out.push({
+      workspace_id: pin.workspace_id,
+      workflow_id: pin.workflow_id,
+      workflow_version_id: pin.workflow_version_id,
+      version: version ? Number(version.version) : null,
+    });
+  }
+  return { ok: true, status: 200, pins: out };
+}
+
+async function upgradeWorkspacePin(db, { actorId, actorRoles, projectId, workspaceId, workflowId, workflowVersionId, actor }) {
+  if (!Array.isArray(actorRoles) || !actorRoles.includes('admin')) {
+    return { ok: false, status: 403, error: 'wrong_role', message: 'Only an Admin may upgrade a Workspace workflow pin.' };
+  }
+  if (!actorId || !String(actorId).trim()) {
+    return { ok: false, status: 400, error: 'bad_request', message: 'actor_id is required.' };
+  }
+  const resolved = await resolvePinWorkspace(db, actor, projectId, workspaceId);
+  if (!resolved.ok) return resolved;
+  const cleanWorkflowId = workflowId === undefined || workflowId === null || !String(workflowId).trim()
+    ? null
+    : String(workflowId).trim();
+  if (!cleanWorkflowId) {
+    return { ok: false, status: 400, error: 'bad_request', message: 'workflow_id is required.' };
+  }
+  const included = await includedWorkflows(db, projectId);
+  const workflow = included.find((w) => w.id === cleanWorkflowId);
+  if (!workflow) {
+    return { ok: false, status: 404, error: 'workflow_not_found', message: 'Workflow not found.' };
+  }
+  let version = null;
+  const cleanVersionId = workflowVersionId === undefined || workflowVersionId === null || !String(workflowVersionId).trim()
+    ? null
+    : String(workflowVersionId).trim();
+  if (cleanVersionId) {
+    version = await getWorkflowVersion(db, cleanVersionId);
+    if (!version || version.workflow_id !== cleanWorkflowId) {
+      return { ok: false, status: 400, error: 'unknown_workflow_version', message: 'That version does not belong to this workflow.' };
+    }
+  } else {
+    version = await ensureWorkflowVersion(db, workflow, actorId);
+    if (!version) {
+      return { ok: false, status: 404, error: 'workspace_not_found', message: 'Workspace not found.' };
+    }
+  }
+  const pin = await setWorkspacePin(db, {
+    workspaceId, workflowId: cleanWorkflowId, workflowVersionId: version.id,
+  });
+  if (!pin) {
+    return { ok: false, status: 404, error: 'workspace_not_found', message: 'Workspace not found.' };
+  }
+  // Human members gain assignments for their own workflow roles in
+  // the upgraded workflow (a new version may add roles); agent
+  // slots stay explicit, exactly as in provisionWorkspaceWorkflow.
+  const members = await workspaceMemberUsers(db, workspaceId);
+  for (const member of members) {
+    if (member.kind !== 'human') continue;
+    await addRoleAssignments(db, {
+      workspaceId, workflowIds: [cleanWorkflowId], userId: member.id, roles: member.roles,
+    });
+  }
+  return {
+    ok: true,
+    status: 200,
+    pin: {
+      workspace_id: pin.workspace_id,
+      workflow_id: pin.workflow_id,
+      workflow_version_id: pin.workflow_version_id,
+      version: Number(version.version),
+    },
+  };
+}
+
 // --- Backfill verification ---
 //
 // Counts before/after per Project, zero rows lost or
@@ -488,9 +857,27 @@ module.exports = {
   defaultWorkspaceForProject,
   getWorkspace,
   projectWorkflowIds,
+  includedWorkflows,
+  isMissingTableError,
+  definitionSnapshotFromRow,
+  getWorkflowVersion,
+  safeVersionRows,
+  latestWorkflowVersion,
+  listWorkflowVersionRows,
+  publishWorkflowVersion,
+  ensureWorkflowVersion,
+  getWorkspacePin,
+  listWorkspacePinRows,
+  ensureWorkspacePin,
+  setWorkspacePin,
+  workspaceMemberUsers,
   addWorkspaceMember,
   addRoleAssignments,
+  addSlotAssignments,
+  provisionWorkspaceWorkflow,
   ensureDefaultWorkspace,
+  listWorkspacePins,
+  upgradeWorkspacePin,
   actorWorkspaces,
   actorRoleAssignments,
   isWorkspaceMember,

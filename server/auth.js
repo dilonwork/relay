@@ -263,7 +263,7 @@ async function createAgentTx(client, { username, displayName, role, roles, proje
 // the readable error. The full key is returned exactly once, here.
 // actorId (ticket 46af7899): the acting admin, recorded as the new
 // key's created_by; omitted, the key is recorded without an issuer.
-async function createAgent(db, { username, displayName, role, roles, projectId, actorId }) {
+async function createAgent(db, { username, displayName, role, roles, projectId, actorId, workflowId }) {
   // Accept either the legacy single `role` or the `roles` array (Admin
   // create-agent form). At least one workflow role is required.
   const roleList = Array.isArray(roles) ? roles : (role !== undefined && role !== null ? [role] : []);
@@ -281,8 +281,9 @@ async function createAgent(db, { username, displayName, role, roles, projectId, 
   }
   return db.withTransaction(async (client) => {
     // S1 (ticket f9f34724): an agent created into a Project joins
-    // its default Workspace with role assignments for the Project's
-    // workflows, and its first key is scoped to that Workspace —
+    // its default Workspace with role assignments (slot scope
+    // below, ticket 0dec4b81), and its first key is scoped to that
+    // Workspace —
     // the same state the migration 036 backfill produces for
     // pre-existing agents. A Project with no default Workspace yet
     // (backfill not run) provisions one here.
@@ -297,10 +298,29 @@ async function createAgent(db, { username, displayName, role, roles, projectId, 
       username, displayName, roles: roleList, projectId: cleanProjectId, createdBy: actorId, workspaceId,
     });
     if (!created.ok || !workspaceId) return created;
-    const workflowIds = await workspaces.projectWorkflowIds(client, cleanProjectId);
+    // Slot scope (ticket 0dec4b81, S3): an explicitly named
+    // workflow, else the Project's chosen workflow, else the sole
+    // included workflow. A multi-workflow Project with no chosen
+    // workflow grants membership only — slots are assigned
+    // explicitly, so creating a PM never silently makes it every
+    // workflow's PM.
+    const { rows: projectRows } = await client.query('SELECT * FROM projects WHERE id = $1', [cleanProjectId]);
+    const chosenId = projectRows[0] && projectRows[0].workflow_id;
+    const included = await workspaces.includedWorkflows(client, cleanProjectId);
+    const cleanWorkflowId = workflowId === undefined || workflowId === null || !String(workflowId).trim()
+      ? null
+      : String(workflowId).trim();
+    let slotWorkflowIds = [];
+    if (cleanWorkflowId && included.some((w) => w.id === cleanWorkflowId)) {
+      slotWorkflowIds = [cleanWorkflowId];
+    } else if (chosenId) {
+      slotWorkflowIds = [chosenId];
+    } else if (included.length === 1) {
+      slotWorkflowIds = [included[0].id];
+    }
     await workspaces.addWorkspaceMember(client, workspaceId, created.user.id);
     await workspaces.addRoleAssignments(client, {
-      workspaceId, workflowIds, userId: created.user.id, roles: roleList,
+      workspaceId, workflowIds: slotWorkflowIds, userId: created.user.id, roles: roleList,
     });
     return created;
   });

@@ -66,6 +66,7 @@ Tickets carry project development work through a pipeline: the PM creates a requ
 44. YouTube Video Production Project: Dedicated Workflow
 45. Workspaces: Schema, Default Backfill, Membership, Workflow-Scoped Roles, Scoped Keys (S1)
 46. Workspace Enforcement: Visibility and Workflow-Scoped Roles on Every Endpoint (S2)
+47. Multi-Workflow Provisioning, Explicit Workflow Selection, Version Pinning and Upgrades (S3)
 - Appendix A State Code Reference
 - Appendix B Ticket Lifecycle Example
 
@@ -2521,9 +2522,11 @@ provision, and each is deliberate:
 - Workflow never provisioned into the Workspace (no assignment
   rows at all for the pair — e.g. a global Prototype workflow used
   inside a Project, whose assignments the S1 backfill did not
-  cover): membership plus account role decide. Once S3/S4 provision
-  assignments for the pair, the scoped gate bites. Visibility and
-  the 404 rule apply regardless of fallback.
+  cover): membership plus account role decide. S3 (ch. 47)
+  provisions assignments for every included workflow, so the
+  scoped gate bites there; the fallback remains only for workflows
+  a Project does not include. Visibility and the 404 rule apply
+  regardless of fallback.
 
 ### Creation resolution (decision 1)
 
@@ -2665,8 +2668,7 @@ working.
 
 ### Known gaps deferred
 
-- S3: multi-workflow provisioning (assignments for every workflow a
-  Workspace uses, retiring the unprovisioned fallback) and version
+- S3 (delivered, ch. 47): multi-workflow provisioning and version
   pinning.
 - S4: Workspace/membership management UI/API; until then membership
   changes are database operations, and the S1 backfill re-adding
@@ -2676,3 +2678,170 @@ working.
 - Guest accounts: S1 backfilled project-assigned users into default
   Workspaces; whether the read-only guest account should keep that
   reach is a product decision, not changed here.
+
+## 47. Multi-Workflow Provisioning, Explicit Workflow Selection, Version Pinning and Upgrades (S3)
+
+Ticket 0dec4b81, S3 of the Workspace chain (S1 ch. 45, S2 ch. 46).
+A Project may include several workflows — the ones it owns plus its
+chosen workflow — and every Workspace of the Project is provisioned
+for all of them: a version pin per included workflow, membership,
+workflow-scoped role assignments (slots), scoped keys and
+onboarding. Definitions are versioned; publishing changes nothing
+existing, and only an explicit Workspace pin upgrade moves new
+tickets to a newer version. Leader decision 5 is implemented as
+locked.
+
+### Versions, pins, snapshots (migration 037)
+
+- `workflow_versions(id, workflow_id, version, definition,
+  published_at, published_by)`, unique per (workflow, version).
+  The definition is the full `{states, transitions, roles}`
+  snapshot. Creation publishes version 1; a definition edit
+  publishes the next version; a name-only or move-only edit
+  publishes nothing. The workflow row always carries the latest
+  definition (the template).
+- `workspace_workflow_pins(workspace_id, workflow_id,
+  workflow_version_id)`, one pin per Workspace per workflow.
+- `tickets.workflow_version_id`: the version the ticket was
+  created under. `definitionForTicket` resolves the snapshot
+  first, so transitions, claim gates, queue next-steps, monitor
+  stall checks and claim-block terminal states all run the
+  snapshot, never a later publish. The role map for built-in-flow
+  tickets comes from the Workspace's pinned chosen workflow.
+- Migration 037 is ensure-style and idempotent like 036: version 1
+  from the current definition where none exists, pins for every
+  Workspace/included-workflow pair `ON CONFLICT DO NOTHING` (an
+  existing pin never moves on re-run), ticket snapshots from the
+  Workspace pin, then the latest version for the rest.
+  `ensureDefaultWorkspace` also pins every included workflow on
+  every ensure, so provisioning converges without a restart.
+- Migration window: version/pin reads degrade to the live workflow
+  row when the tables are missing, provisioning writes skip, a
+  degraded actor creates tickets with a NULL snapshot (pre-S3
+  behavior), and the 037 backfill converges everything later.
+  Auth never fails; pin management fails closed with 404.
+
+### Explicit selection
+
+Creating a ticket in a multi-workflow Project without
+`workflow_id` is rejected `400 ambiguous_workflow`, naming the
+included workflows — the chosen workflow is the template default
+only and must not silently file a Topic Selection ticket into
+Video Production. Single-workflow Projects keep the chosen
+default; a Project with no chosen workflow still answers
+`no_workflow`; an explicit Global workflow is still allowed
+anywhere, another Project's workflow still mismatches. The New
+Ticket form mirrors this: multi-workflow Projects list only the
+included workflows, require a selection, and disable submit until
+one is chosen. `setActiveWorkflow` (the chosen workflow) is
+redefined as the template default for new Workspaces and
+single-workflow creation; changing it provisions the newly chosen
+workflow into the default Workspace (pin if unpinned, human
+assignments) and never re-points existing pins or tickets.
+Removing a state in a new version is allowed when the tickets in
+it carry snapshots (they keep running the old version); only
+snapshot-less tickets block with `state_in_use`.
+
+### Provisioning coverage
+
+Slots are explicit: an agent holds exactly the (workflow, role)
+slots it was provisioned for, and no path silently grants another
+workflow's slot.
+
+- Workflow created into (or moved into) a Project: version 1
+  published, pinned in every Workspace of the Project, human
+  members gain assignments for their own roles. For an external
+  Project the route then provisions role agents for the workflow's
+  missing slots (`projects.provisionWorkflowAgents`), each with a
+  Workspace-scoped key shown once and the workflow's onboarding
+  document; only a signed-in session mints agents (the S2
+  API-key rule), and a provisioning failure is reported beside the
+  created workflow, never uncreating it. Moving a workflow out
+  leaves inert pins behind; ticket snapshots are untouched.
+- External Project creation: agents hold the chosen workflow's
+  slot only. Type flip to external provisions every missing slot
+  across all included workflows (the chosen slot is also filled by
+  a legacy role-holding agent, who gains the assignment; other
+  workflows' slots always get their own agent). Re-flips provision
+  nothing.
+- Pre-provisioning accepts `workflow_id`: the duplicate check is
+  per slot, so a second workflow's PM can be provisioned while
+  the first exists. Unaddressed pre-provisioning grants the role's
+  slots across included workflows.
+- Admin agent creation accepts `workflow_id`; unaddressed it
+  grants the chosen workflow's slot (or the sole included
+  workflow's), never every workflow's.
+- S2's unprovisioned-workflow scoped-role fallback is retired for
+  included workflows (assignments now exist); it remains for
+  workflows a Project does not include, e.g. a Global Prototype
+  flow used inside a Project.
+
+### Onboarding per workflow
+
+Documents are addressed by `?workflow_id=` (and `?workspace_id=`
+for the admin package/rotation): the addressed workflow must be
+included, the role gate is that workflow's flow roles, the chat
+room names the workflow in multi-workflow Projects ("YouTube
+Topic Selection PM"), and the package names the agent holding
+that workflow's slot rather than the oldest agent with the role.
+Rotation keeps the rotated key's Workspace scope. The bundle
+carries one `## Workflow:` section per included workflow; a
+single-workflow bundle is byte-identical to before. Definitions
+come from the addressed Workspace's pins, so a publish does not
+rewrite what agents were onboarded with: the version fingerprint
+covers every included workflow's pinned definition, moves only on
+pin upgrade (agents then re-fetch), and hashes single-workflow
+Projects exactly as before S3. The onboarding panel gains a
+workflow selector for multi-workflow Projects.
+
+### Pin upgrade API
+
+`GET /api/workflows/:id/versions` lists published versions under
+the workflow's visibility rule.
+`GET /api/projects/:id/workspaces/:workspaceId/workflow-pins`
+lists a Workspace's pins; `POST` on the same path is the explicit
+upgrade (Admin + membership; non-visible Workspace 404, workflow
+not included 404, version of another workflow 400
+`unknown_workflow_version`, omitted version means latest).
+Upgrading assigns human members their slots in the upgraded
+workflow and affects new tickets only. `GET /api/meta/transitions`
+accepts `?workflow_version_id=` for a ticket's snapshot table.
+Management UI for pins/memberships is S4.
+
+### Tests
+
+24 new tests (806 -> 830): `workflows.test.js` +6 (publish on
+create/definition-edit, name-only no-publish, snapshot resolution,
+state-removal guard split, create-into-Project pinning with
+human-only assignments, setActive pin stability, versions
+visibility), `workspaces.test.js` +3 (pin-all-included and
+re-ensure stability, upgrade gates, upgrade + list + assignments),
+`tickets.test.js` +4 (ambiguous rejection and pin snapshot,
+single-workflow default, the publish/upgrade headline acceptance,
+claim-block terminal from snapshot), `onboarding.test.js` +4
+(per-workflow document, multi-section bundle, fingerprint
+publish-vs-upgrade, slot-agent package and own addressing),
+`projects.test.js` +4 (added-workflow provisioning with scoped
+keys and no cross-grant, internal no-op, multi-workflow flip,
+per-slot pre-provisioning), `migrations.test.js` +2 (037 schema
+and idempotent backfill), `newTicketRedesign.test.js` +1
+(included-workflow helpers). Existing fakes gained
+version/pin tables and handlers; two source-shape assertions
+follow the panel/api changes. No assertion was weakened: the
+pre-S3 live-edit onboarding tests seed no Workspace pin, so they
+still exercise the live-definition fallback, and pinned behavior
+is covered by the new tests.
+
+### Known gaps deferred
+
+- S4: Workspace/membership/pin management UI; membership removal
+  durability against the startup backfill; onboarding fingerprint
+  for non-default Workspaces (the version is computed from the
+  default Workspace's pins).
+- S5: YouTube merge migration — one Project, Topic Selection and
+  Video Production workflows, explicit per-workflow assignments
+  for the existing separate agents (pre-S3 backfill assignments
+  may span workflows until then), merged/archived Project rejects
+  new tickets. The interim handoff-creation refusal from S2
+  retires there.
+- Guest-account reach: unchanged, still Dylan's decision.

@@ -11,6 +11,7 @@ const monitor = require('./monitor');
 const projects = require('./projects');
 const onboarding = require('./onboarding');
 const workflows = require('./workflows');
+const workspaces = require('./workspaces');
 const auth = require('./auth');
 const admin = require('./admin');
 
@@ -95,7 +96,25 @@ app.get('/api/auth/me', (req, res) => {
 app.get('/api/meta/transitions', async (req, res) => {
   try {
     const workflowId = req.query.workflow_id ? String(req.query.workflow_id).trim() : '';
-    if (!workflowId) return res.json(legalTransitions());
+    const workflowVersionId = req.query.workflow_version_id ? String(req.query.workflow_version_id).trim() : '';
+    if (!workflowId && !workflowVersionId) return res.json(legalTransitions());
+    // A ticket's snapshot table (ticket 0dec4b81, S3):
+    // ?workflow_version_id= returns the published version's table,
+    // under the same visibility rule as its workflow.
+    if (workflowVersionId) {
+      const versionRow = await workspaces.getWorkflowVersion(db, workflowVersionId);
+      if (!versionRow || (workflowId && versionRow.workflow_id !== workflowId)) {
+        return res.status(404).json({ error: 'workflow_not_found', message: 'Workflow not found.' });
+      }
+      const owner = await workflows.getWorkflow(db, versionRow.workflow_id, {
+        assignedProjectId: req.user.project_id,
+        actor: req.actor,
+      });
+      if (!owner.ok) return res.status(404).json({ error: 'workflow_not_found', message: 'Workflow not found.' });
+      const snapshot = workflows.definitionFromVersionRow(versionRow);
+      if (!snapshot) return res.status(404).json({ error: 'workflow_not_found', message: 'Workflow not found.' });
+      return res.json(legalTransitionsFor(snapshot));
+    }
     // Workspace visibility (ticket fdc8d948, S2): a workflow of a
     // Project whose Workspaces the caller does not belong to
     // answers exactly like a nonexistent workflow.
@@ -527,6 +546,9 @@ app.post('/api/admin/projects/:id/agents', async (req, res) => {
       actorRoles: req.user.roles,
       projectId: req.params.id,
       role: req.body ? req.body.role : undefined,
+      // Workflow-addressed pre-provisioning (ticket 0dec4b81, S3):
+      // provision this workflow's slot for the role.
+      workflowId: req.body ? req.body.workflow_id : undefined,
       actor: req.actor,
     });
     if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
@@ -623,6 +645,33 @@ app.get('/api/workflows/:id', async (req, res) => {
   }
 });
 
+// Multi-workflow provisioning (ticket 0dec4b81, S3): a workflow
+// created into (or moved into) an external Project provisions its
+// role agents with Workspace-scoped keys, returned beside the
+// workflow with each key shown exactly once — the project-creation
+// handoff shape. Only a signed-in session mints agents: an API key
+// is scoped to one Workspace and must not mint fresh keys outside
+// its scope (the S2 project-creation ruling); pins and human
+// assignments still happen in the service either way. A
+// provisioning failure does not uncreate the workflow — it is
+// reported beside it so the admin can provision by hand.
+async function provisionWorkflowAgentsFor(req, workflow) {
+  if (!workflow.project_id) return {};
+  if (!req.actor || req.actor.auth_type !== 'session') return {};
+  try {
+    const provisioned = await projects.provisionWorkflowAgents(db, {
+      projectId: workflow.project_id,
+      workflowId: workflow.id,
+      actorId: req.user.id,
+      origin: `${req.protocol}://${req.get('host')}`,
+    });
+    if (!provisioned.ok) return { agents: [], provisioning_error: provisioned.message || provisioned.error };
+    return provisioned.agents.length > 0 ? { agents: provisioned.agents } : {};
+  } catch (err) {
+    return { agents: [], provisioning_error: err.message };
+  }
+}
+
 app.post('/api/workflows', async (req, res) => {
   try {
     const result = await workflows.createWorkflow(db, {
@@ -636,7 +685,8 @@ app.post('/api/workflows', async (req, res) => {
       actor: req.actor,
     });
     if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
-    res.status(201).json(result.workflow);
+    const extra = await provisionWorkflowAgentsFor(req, result.workflow);
+    res.status(201).json({ ...result.workflow, ...extra });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -656,7 +706,67 @@ app.patch('/api/workflows/:id', async (req, res) => {
       actor: req.actor,
     });
     if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
-    res.json(result.workflow);
+    // Moving a workflow into an external Project provisions its
+    // role agents the same way creating it there does (ticket
+    // 0dec4b81, S3); an in-place edit provisions nothing new
+    // (every slot is already held, so the call is a no-op).
+    const extra = req.body && req.body.project_id !== undefined
+      ? await provisionWorkflowAgentsFor(req, result.workflow)
+      : {};
+    res.json({ ...result.workflow, ...extra });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// The published versions of one workflow (ticket 0dec4b81, S3),
+// oldest first, under the workflow's own visibility rule. The pin
+// upgrade caller picks a version id from this list.
+app.get('/api/workflows/:id/versions', async (req, res) => {
+  try {
+    const result = await workflows.listWorkflowVersions(db, req.params.id, {
+      assignedProjectId: req.user.project_id,
+      actor: req.actor,
+    });
+    if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
+    res.json({ versions: result.versions });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Workspace workflow pins (ticket 0dec4b81, S3): read the version
+// each included workflow is pinned at in one Workspace, and the
+// explicit upgrade that moves a pin (Admin + membership; affects
+// new tickets only, never in-flight ones). A Workspace the caller
+// cannot see answers the same 404 as a nonexistent one.
+app.get('/api/projects/:id/workspaces/:workspaceId/workflow-pins', async (req, res) => {
+  try {
+    const result = await workspaces.listWorkspacePins(db, {
+      projectId: req.params.id,
+      workspaceId: req.params.workspaceId,
+      actor: req.actor,
+    });
+    if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
+    res.json({ pins: result.pins });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/projects/:id/workspaces/:workspaceId/workflow-pins', async (req, res) => {
+  try {
+    const result = await workspaces.upgradeWorkspacePin(db, {
+      actorId: req.user.id,
+      actorRoles: req.user.roles,
+      projectId: req.params.id,
+      workspaceId: req.params.workspaceId,
+      workflowId: req.body ? req.body.workflow_id : undefined,
+      workflowVersionId: req.body ? req.body.workflow_version_id : undefined,
+      actor: req.actor,
+    });
+    if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
+    res.json({ pin: result.pin });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -903,6 +1013,8 @@ app.post('/api/admin/users/agents', async (req, res) => {
       role: req.body ? req.body.role : undefined,
       roles: req.body ? req.body.roles : undefined,
       projectId: req.body ? req.body.project_id : undefined,
+      // Workflow slot scope (ticket 0dec4b81, S3).
+      workflowId: req.body ? req.body.workflow_id : undefined,
       // Ticket 46af7899: the acting admin is recorded as the new
       // key's created_by (who issued it).
       actorId: req.user.id,
@@ -1042,6 +1154,9 @@ app.get('/api/projects/:id/onboarding/:role', async (req, res) => {
       actorContext: req.actor,
       projectId: req.params.id,
       role: req.params.role,
+      // Workflow-addressed document (ticket 0dec4b81, S3): one
+      // included workflow's onboarding for the role.
+      workflowId: req.query.workflow_id ? String(req.query.workflow_id).trim() : undefined,
       // The origin the request came in on: the prompt bundle prints
       // it as the platform's base URL (PUBLIC_URL env wins when it
       // is set; see server/publicUrl.js).
@@ -1070,6 +1185,9 @@ app.get('/api/admin/projects/:id/onboarding/:role', async (req, res) => {
       projectId: req.params.id,
       role: req.params.role,
       actor: req.actor,
+      // Workflow/Workspace-addressed package (ticket 0dec4b81, S3).
+      workflowId: req.query.workflow_id ? String(req.query.workflow_id).trim() : undefined,
+      workspaceId: req.query.workspace_id ? String(req.query.workspace_id).trim() : undefined,
       // The origin the request came in on: the prompt bundle prints
       // it as the platform's base URL (PUBLIC_URL env wins when it
       // is set; see server/publicUrl.js).
@@ -1098,6 +1216,10 @@ app.post('/api/admin/projects/:id/onboarding/:role/rotate-key', async (req, res)
       projectId: req.params.id,
       role: req.params.role,
       actor: req.actor,
+      // Workflow/Workspace-addressed rotation (ticket 0dec4b81, S3):
+      // rotate that workflow's slot agent's key, keeping its scope.
+      workflowId: req.query.workflow_id ? String(req.query.workflow_id).trim() : undefined,
+      workspaceId: req.query.workspace_id ? String(req.query.workspace_id).trim() : undefined,
       // Ticket 46af7899: the acting admin is recorded as the new
       // key's created_by (who rotated it).
       actorId: req.user.id,
