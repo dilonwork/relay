@@ -26,6 +26,7 @@
 // project itself. The project prompt bundle (ticket 883eee58) is
 // built once per project and shared by every role agent: it is
 // project-level, not role-level.
+const crypto = require('node:crypto');
 const auth = require('./auth');
 const onboarding = require('./onboarding');
 const workflows = require('./workflows');
@@ -47,13 +48,49 @@ function slugifyProjectName(name) {
   return slug || 'project';
 }
 
+// Generated agent usernames are capped at 60 characters (ticket
+// 68d55f2d): the username rule allows 64, but the agent's first
+// key is named "<username> key", so 60 leaves room for that
+// suffix inside the 64-char key-name limit. Composed slugs
+// (project + workspace + workflow + role) can exceed this with
+// long names — the live failure composed 66 chars and the key
+// mint failed the whole provisioning package.
+const MAX_GENERATED_USERNAME_LENGTH = 60;
+
+// Deterministically fit a composed username base into maxLength:
+// short bases pass through unchanged (existing provisioning
+// keeps its names); a long base keeps a readable head and its
+// role tail, joined by a short hash of the full base so two
+// bases that share a head still differ and re-running the same
+// provisioning reproduces the same username.
+function fitAgentUsernameBase(base, maxLength) {
+  if (base.length <= maxLength) return base;
+  const hash = crypto.createHash('sha256').update(base).digest('hex').slice(0, 6);
+  const cut = base.lastIndexOf('-');
+  const tail = cut > 0 ? base.slice(cut + 1) : '';
+  // Role tails are short by construction; a pathological tail
+  // (no hyphen, or one giant segment) falls back to head + hash.
+  if (!tail || tail.length > 24) {
+    const head = base.slice(0, maxLength - hash.length - 1).replace(/-+$/, '');
+    return `${head}-${hash}`;
+  }
+  const headBudget = maxLength - tail.length - hash.length - 2;
+  const head = base.slice(0, headBudget).replace(/-+$/, '');
+  return `${head}-${hash}-${tail}`;
+}
+
 // A free username for a role agent: <slug>-<role>, with a numeric
 // suffix when the plain form is taken (two different project names
 // can slug to the same string). Returns null when all ten tries are
 // taken — the caller aborts the creation rather than guessing.
+// The base is fitted centrally here so every provisioning path
+// (external createProject agents, type flip, pre-provisioning,
+// provisionWorkflowAgents, provisionWorkspaceSlots) inherits the
+// cap, with room reserved for the -2..-10 collision suffixes.
 async function uniqueAgentUsername(db, base) {
   for (let i = 1; i <= 10; i++) {
-    const candidate = i === 1 ? base : `${base}-${i}`;
+    const suffix = i === 1 ? '' : `-${i}`;
+    const candidate = fitAgentUsernameBase(base, MAX_GENERATED_USERNAME_LENGTH - suffix.length) + suffix;
     const existing = await auth.findUserByUsername(db, candidate);
     if (!existing) return candidate;
   }
@@ -1349,7 +1386,7 @@ async function issueWorkspaceKey(db, { actorId, actorRoles, projectId, workspace
   return auth.createApiKey(db, {
     userId: user.id,
     name: name === undefined || name === null || !String(name).trim()
-      ? `${user.username} key`
+      ? auth.defaultApiKeyName(user.username)
       : String(name).trim(),
     createdBy: actorId,
     workspaceId: workspace.id,
@@ -1616,6 +1653,8 @@ module.exports = {
   PROJECT_TYPES,
   ONBOARDING_MODES,
   slugifyProjectName,
+  fitAgentUsernameBase,
+  MAX_GENERATED_USERNAME_LENGTH,
   createProject,
   updateProjectType,
   updateProjectOnboardingMode,

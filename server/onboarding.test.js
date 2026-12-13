@@ -997,7 +997,7 @@ async function main() {
     assert.equal(db.apiKeys.filter((k) => k.user_id === agent.user.id).length, 1, 'no fresh key row was written');
   });
 
-  await ok('rotation is atomic on the return path: a key name over the 64-character limit returns 400 and the old key stays alive', async () => {
+  await ok('rotation is atomic on the return path, and a long username rotates with a fitted key name (ticket 68d55f2d)', async () => {
     const db = new FakeDb();
     const project = db.seedProject('Acme Support', 'external');
     const agent = await auth.createAgent(db, {
@@ -1005,27 +1005,40 @@ async function main() {
     });
     assert.equal(agent.ok, true, JSON.stringify(agent));
     const oldFullKey = agent.key;
-    // A 61-character username makes the rotation's key name
-    // `${username} key` 65 characters — over the 64-character limit
-    // — so key creation returns 400 AFTER the revoke has run. The
-    // agent predates the limit (its key was issued under a shorter
-    // name); the rotation must return the 400 without leaving it
-    // keyless. Unlike the test above, this pins the RETURN path: the
-    // failure is a returned error object, not a throw.
-    db.users.find((u) => u.id === agent.user.id).username = 'a'.repeat(61);
-    const rotated = await onboarding.rotateOnboardingKey(db, { projectId: project.id, role: 'engineer' });
-    assert.equal(rotated.ok, false);
-    assert.equal(rotated.status, 400);
-    assert.equal(rotated.error, 'bad_request');
-    assert.equal('key' in rotated, false, 'no key of any kind');
-    // The failed rotation changed nothing: the old key still works,
-    // it is still the only live key, and no fresh key row exists.
+    // Return-path atomicity: key creation answering an error
+    // object (not throwing) AFTER the revoke has run must still
+    // abort the transaction, leaving the old key alive.
+    const realCreate = auth.createApiKey;
+    auth.createApiKey = async () => ({
+      ok: false, status: 400, error: 'bad_request', message: 'injected return-path failure',
+    });
+    let failed;
+    try {
+      failed = await onboarding.rotateOnboardingKey(db, { projectId: project.id, role: 'engineer' });
+    } finally {
+      auth.createApiKey = realCreate;
+    }
+    assert.equal(failed.ok, false);
+    assert.equal(failed.status, 400);
+    assert.equal('key' in failed, false, 'no key of any kind');
     const who = await auth.authenticateApiKey(db, oldFullKey);
     assert.ok(who, 'the old key still authenticates after the failed rotation');
-    const live = db.apiKeys.filter((k) => k.user_id === agent.user.id && !k.revoked_at);
-    assert.equal(live.length, 1, 'still exactly one live key');
-    assert.equal(live[0].key_prefix, auth.apiKeyPrefix(oldFullKey), 'it is the old key, not a fresh one');
     assert.equal(db.apiKeys.filter((k) => k.user_id === agent.user.id).length, 1, 'no fresh key row was written');
+    // A 61-character username once made the rotation's key name
+    // `${username} key` 65 characters and rotation impossible
+    // (the agent predates the limit; its key was issued under a
+    // shorter name). The generated name is now fitted
+    // (auth.defaultApiKeyName), so rotation succeeds.
+    db.users.find((u) => u.id === agent.user.id).username = 'a'.repeat(61);
+    const rotated = await onboarding.rotateOnboardingKey(db, { projectId: project.id, role: 'engineer' });
+    assert.equal(rotated.ok, true, JSON.stringify(rotated));
+    assert.ok(rotated.key.name.length <= 64, `rotated key name ${rotated.key.name} fits the limit`);
+    assert.equal(rotated.key.name, auth.defaultApiKeyName('a'.repeat(61)));
+    assert.equal(await auth.authenticateApiKey(db, oldFullKey), null, 'the old key is revoked');
+    const whoNew = await auth.authenticateApiKey(db, rotated.key.key);
+    assert.ok(whoNew, 'the fresh key authenticates');
+    const live = db.apiKeys.filter((k) => k.user_id === agent.user.id && !k.revoked_at);
+    assert.equal(live.length, 1, 'exactly one live key after rotation');
   });
 
   await ok('rotation for a workflow-outside role returns 404 and leaves the old key alone', async () => {

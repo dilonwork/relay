@@ -897,6 +897,38 @@ async function main() {
     assert.equal(await auth.countUsers(db), 1);
   });
 
+  await ok('generated key names always fit 64 chars; manual over-long names still 400 (ticket 68d55f2d)', async () => {
+    // Short usernames keep the plain "<username> key" name.
+    assert.equal(auth.defaultApiKeyName('worker-1'), 'worker-1 key');
+    assert.equal(auth.defaultApiKeyName('a'.repeat(60)), `${'a'.repeat(60)} key`);
+    // Long usernames are fitted deterministically with a hash.
+    const longA = 'youtube-onboarding-verify-20261213-video-production-video_producer';
+    const longB = 'youtube-onboarding-verify-20261213-video-production-video_producex';
+    const fittedA = auth.defaultApiKeyName(longA);
+    assert.ok(fittedA.length <= 64, `fitted key name ${fittedA} fits`);
+    assert.ok(fittedA.endsWith(' key'));
+    assert.equal(auth.defaultApiKeyName(longA), fittedA, 'deterministic');
+    assert.notEqual(auth.defaultApiKeyName(longB), fittedA, 'distinct long usernames, distinct key names');
+    // A manually created agent with a maximum-length username
+    // still gets its first key (the derived name is fitted).
+    const db = new FakeDb();
+    const username = 'a'.repeat(64);
+    const created = await auth.createAgent(db, {
+      username, displayName: 'Long Name Agent', role: 'engineer',
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    assert.ok(db.apiKeys[0].name.length <= 64, 'first key name fits');
+    assert.equal(db.apiKeys[0].name, auth.defaultApiKeyName(username));
+    // A user-supplied over-long key name keeps the clean 400 —
+    // only generated names are auto-fitted.
+    const manual = await auth.createApiKey(db, {
+      userId: created.user.id, name: 'x'.repeat(65),
+    });
+    assert.equal(manual.ok, false);
+    assert.equal(manual.status, 400);
+    assert.match(manual.message, /at most 64 characters/);
+  });
+
   await ok('createAgent accepts a roles array and stores all of them (ticket bc283a0b)', async () => {
     const db = new FakeDb();
     const created = await auth.createAgent(db, {

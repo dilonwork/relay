@@ -895,7 +895,7 @@ async function rotateOnboardingKey(db, { projectId, role, actorId, actor, workfl
         || (activeKeys[0] && activeKeys[0].workspace_id)
         || undefined;
       const created = await auth.createApiKey(client, {
-        userId: agent.id, name: `${agent.username} key`, createdBy: actorId, workspaceId: scopeWorkspaceId,
+        userId: agent.id, name: auth.defaultApiKeyName(agent.username), createdBy: actorId, workspaceId: scopeWorkspaceId,
       });
       // A failed create must abort, not return: returning would
       // commit the revoke above and leave the agent keyless.
