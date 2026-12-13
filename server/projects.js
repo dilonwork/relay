@@ -1376,6 +1376,242 @@ async function revokeWorkspaceKey(db, { actorRoles, projectId, workspaceId, keyI
   return auth.revokeApiKey(db, key.id);
 }
 
+// --- One-click slot provisioning (ticket 9f8086c9) ---
+//
+// S4 let a joiner create their Workspace, but staffing it was
+// manual: agent accounts had to pre-exist and the manager added
+// members, assigned slots and issued keys one by one. This action
+// provisions every unfilled role slot of the Workspace in one
+// click, so the manager can hand the shown-once package (agent
+// usernames, Workspace-scoped keys, per-slot onboarding documents)
+// to their PM agent. Key issuance stays session-only by design —
+// an API key cannot mint keys, so a partner PM agent cannot
+// self-provision; the partner human clicks once.
+//
+// Semantics:
+// - Same gate posture as every S4 management mutation: visibility
+//   404 first (foreign/non-member, decision 3/4), then
+//   session_required for an API key, then wrong_role for a plain
+//   member. Only a session manager provisions.
+// - Slots come from the definitions the Workspace pins (S3), for
+//   every included workflow. A slot held by an active agent member
+//   is skipped — idempotent, never a duplicate agent, never a
+//   re-issued key (mirroring provisionWorkflowAgents). A slot held
+//   only by a human (the creator's own-role staffing) or by a
+//   deactivated agent is unfilled: the package is for agents, and
+//   the human manager still needs a PM agent with a key.
+// - One transaction for the whole package: a failure anywhere
+//   (no free username, document build) aborts everything, so no
+//   half-provisioned slot can exist with a lost key. Keys exist
+//   in plaintext only in this response (and the composed package
+//   markdown inside it); the database keeps hash + prefix.
+// - Onboarding documents are an external-Project surface
+//   (buildOnboardingDocument refuses internal Projects), so an
+//   internal Workspace provisions agents, membership, slots and
+//   keys with onboarding: null per slot. The downloadable package
+//   markdown is composed here so its format is one tested shape.
+
+function composeProvisioningPackage({ project, workspace, provisioned, skipped, generatedAt }) {
+  const lines = [
+    `# Workspace onboarding package — ${project.name} / ${workspace.name}`,
+    '',
+    `- **Project:** ${project.name}`,
+    `- **Workspace:** ${workspace.name}${workspace.is_default ? ' (default)' : ''}`,
+    `- **Generated:** ${generatedAt}`,
+    '',
+    'This package is shown once. Each API key below is scoped to this',
+    'Workspace only; store each key in its agent\'s key file immediately',
+    'and never repeat, quote, or log a key anywhere else.',
+    '',
+    '## Provisioned agents',
+    '',
+  ];
+  if (provisioned.length === 0) {
+    lines.push('No new agents were provisioned; every slot already has an active agent.', '');
+  }
+  for (const slot of provisioned) {
+    lines.push(
+      `### ${slot.workflow_name} — ${onboarding.roleLabel(slot.role)}`,
+      '',
+      `- **Username:** ${slot.username}`,
+      `- **Workflow:** ${slot.workflow_name}`,
+      `- **Role:** ${slot.role}`,
+      `- **API key (shown once):** ${slot.key}`,
+      ''
+    );
+    if (slot.onboarding) {
+      lines.push(slot.onboarding.markdown, '');
+    }
+  }
+  if (skipped.length > 0) {
+    lines.push('## Slots already staffed (skipped)', '');
+    for (const slot of skipped) {
+      lines.push(`- ${slot.workflow_name} — ${onboarding.roleLabel(slot.role)}: held by ${slot.held_by}`);
+    }
+    lines.push('');
+  }
+  const bundle = provisioned.find((s) => s.onboarding && s.onboarding.prompt_bundle);
+  if (bundle) {
+    lines.push('## Project prompt bundle', '', bundle.onboarding.prompt_bundle.markdown, '');
+  }
+  return lines.join('\n');
+}
+
+async function provisionWorkspaceSlots(db, { actorId, actorRoles, projectId, workspaceId, origin, actor }) {
+  const workspace = await resolveManagedWorkspace(db, { projectId, workspaceId, actor });
+  if (!workspace) return workspaceNotFound();
+  const gate = requireWorkspaceManager(actor, actorRoles, workspace.id);
+  if (gate) return gate;
+  const project = await getProject(db, projectId);
+  if (!project) {
+    return { ok: false, status: 404, error: 'project_not_found', message: 'Project not found.' };
+  }
+  // A merged/archived template provisions nothing (locked
+  // decision 7, S5): its Workspaces accept no tickets, so new
+  // agents there could never work. Provision under the canonical
+  // Project instead.
+  if (project.archived_at) {
+    return {
+      ok: false, status: 409, error: 'project_archived',
+      message: `Project ${project.name} is merged/archived and provisions no agents${project.merged_into_project_id ? `; provision under the canonical project (${project.merged_into_project_id}) instead` : ''}.`,
+    };
+  }
+  try {
+    return await db.withTransaction(async (client) => {
+      const entries = await workflows.includedDefinitions(client, project.id, workspace.id);
+      const { rows: assignmentRows } = await client.query(
+        'SELECT * FROM workspace_role_assignments WHERE workspace_id = $1',
+        [workspace.id]
+      );
+      const memberUsers = await workspaces.workspaceMemberUsers(client, workspace.id);
+      const memberById = new Map(memberUsers.map((u) => [u.id, u]));
+      // The active agent holding a slot, if any. Human holders do
+      // not fill a slot for provisioning (see header), and neither
+      // does a deactivated agent.
+      const activeAgentHolder = (workflowId, role) => {
+        for (const a of assignmentRows) {
+          if (a.workflow_id !== workflowId || a.role !== role) continue;
+          const holder = memberById.get(a.user_id);
+          if (holder && (holder.kind || 'human') === 'agent' && holder.is_active !== false) {
+            return holder;
+          }
+        }
+        return null;
+      };
+      const plan = [];
+      const skipped = [];
+      for (const entry of entries) {
+        if (!entry.workflow) continue;
+        for (const role of workflows.flowRolesFromDefinition(entry.definition)) {
+          const holder = activeAgentHolder(entry.workflow.id, role);
+          if (holder) {
+            skipped.push({
+              workflow_id: entry.workflow.id,
+              workflow_name: entry.workflow.name,
+              role,
+              held_by: holder.username,
+            });
+          } else {
+            plan.push({ entry, role });
+          }
+        }
+      }
+      const generatedAt = new Date().toISOString();
+      if (plan.length === 0) {
+        return {
+          ok: true, status: 200,
+          workspace: publicWorkspace(workspace, actor, actorRoles),
+          provisioned: [],
+          skipped,
+          package_markdown: composeProvisioningPackage({
+            project, workspace, provisioned: [], skipped, generatedAt,
+          }),
+          generated_at: generatedAt,
+        };
+      }
+      const external = project.type === 'external';
+      let bundle = null;
+      if (external) {
+        bundle = await onboarding.buildProjectPromptBundle(client, {
+          projectId: project.id, origin, workspaceId: workspace.id,
+        });
+        if (!bundle.ok) abort(bundle);
+      }
+      const multiWorkflow = entries.filter((e) => e.workflow).length > 1;
+      const projectSlug = slugifyProjectName(project.name);
+      const workspaceSlug = workspace.is_default ? null : slugifyProjectName(workspace.name);
+      const provisioned = [];
+      for (const { entry, role } of plan) {
+        const parts = [projectSlug];
+        if (workspaceSlug) parts.push(workspaceSlug);
+        if (multiWorkflow) parts.push(slugifyProjectName(entry.workflow.name));
+        parts.push(role);
+        const username = await uniqueAgentUsername(client, parts.join('-'));
+        if (!username) {
+          abort({ ok: false, status: 409, error: 'username_taken', message: `No free username for role agent ${parts.join('-')}.` });
+        }
+        const displayName = multiWorkflow
+          ? `${project.name} ${entry.workflow.name} ${onboarding.roleLabel(role)}`
+          : `${project.name} ${onboarding.roleLabel(role)}`;
+        const created = await auth.createAgentTx(client, {
+          username,
+          displayName: workspace.is_default ? displayName : `${displayName} (${workspace.name})`,
+          role,
+          projectId: project.id,
+          createdBy: actorId,
+          workspaceId: workspace.id,
+        });
+        if (!created.ok) abort(created);
+        await joinWorkspaceWithSlots(client, {
+          workspaceId: workspace.id,
+          userId: created.user.id,
+          slots: [{ workflowId: entry.workflow.id, role }],
+        });
+        let slotOnboarding = null;
+        if (external) {
+          const doc = await onboarding.buildOnboardingDocument(client, {
+            projectId: project.id, role, workflowId: entry.workflow.id, workspaceId: workspace.id,
+          });
+          if (!doc.ok) abort(doc);
+          slotOnboarding = {
+            markdown: doc.document.markdown,
+            generated_at: doc.document.generated_at,
+            chat_room: doc.chat_room,
+            prompt_bundle: {
+              markdown: bundle.bundle.markdown,
+              generated_at: bundle.bundle.generated_at,
+              base_url: bundle.base_url,
+            },
+          };
+        }
+        provisioned.push({
+          user_id: created.user.id,
+          username: created.user.username,
+          display_name: created.user.display_name,
+          workflow_id: entry.workflow.id,
+          workflow_name: entry.workflow.name,
+          role,
+          key: created.key,
+          onboarding: slotOnboarding,
+        });
+      }
+      return {
+        ok: true, status: 201,
+        workspace: publicWorkspace(workspace, actor, actorRoles),
+        provisioned,
+        skipped,
+        package_markdown: composeProvisioningPackage({
+          project, workspace, provisioned, skipped, generatedAt,
+        }),
+        generated_at: generatedAt,
+      };
+    });
+  } catch (err) {
+    if (err.result) return err.result;
+    throw err;
+  }
+}
+
 module.exports = {
   PROJECT_TYPES,
   ONBOARDING_MODES,
@@ -1398,4 +1634,5 @@ module.exports = {
   unassignWorkspaceRole,
   issueWorkspaceKey,
   revokeWorkspaceKey,
+  provisionWorkspaceSlots,
 };

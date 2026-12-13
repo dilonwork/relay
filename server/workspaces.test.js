@@ -49,8 +49,14 @@ class FakeDb {
     return sql.replace(/\s+/g, ' ').trim();
   }
 
-  seedProject(id, workflowId = null) {
-    const p = { id, name: id, workflow_id: workflowId, created_at: new Date().toISOString() };
+  seedProject(id, workflowId = null, opts = {}) {
+    const p = {
+      id, name: opts.name || id, description: opts.description || '',
+      type: opts.type || 'internal', workflow_id: workflowId,
+      archived_at: opts.archived_at || null,
+      merged_into_project_id: opts.merged_into_project_id || null,
+      created_at: new Date().toISOString(),
+    };
     this.projects.push(p);
     return p;
   }
@@ -62,7 +68,11 @@ class FakeDb {
   }
 
   seedUser(id, { kind = 'agent', roles = [], projectId = null } = {}) {
-    const u = { id, username: id, kind, roles: [...roles], project_id: projectId, is_active: true };
+    const u = {
+      id, username: id, display_name: id, kind, roles: [...roles],
+      project_id: projectId, is_active: true,
+      created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+    };
     this.users.push(u);
     return u;
   }
@@ -133,6 +143,26 @@ class FakeDb {
     if (sql.startsWith('SELECT * FROM users WHERE id = $1')) {
       const u = this.users.find((x) => x.id === params[0]);
       return { rows: u ? [{ ...u, roles: [...u.roles] }] : [] };
+    }
+    // One-click provisioning (ticket 9f8086c9): agent creation.
+    if (sql.startsWith('SELECT * FROM users WHERE LOWER(username) = LOWER($1)')) {
+      const u = this.users.find((x) => x.username.toLowerCase() === String(params[0]).toLowerCase());
+      return { rows: u ? [{ ...u, roles: [...u.roles] }] : [] };
+    }
+    if (sql.startsWith('INSERT INTO users')) {
+      if (this.users.some((x) => x.username.toLowerCase() === String(params[0]).toLowerCase())) {
+        const err = new Error('duplicate key value violates unique constraint');
+        err.code = '23505';
+        throw err;
+      }
+      const u = {
+        id: `user-${++this.seq}`, username: params[0], password_hash: params[1],
+        display_name: params[2], roles: [...params[3]], kind: params[4],
+        project_id: params[5], is_active: true,
+        created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+      };
+      this.users.push(u);
+      return { rows: [{ ...u, roles: [...u.roles] }] };
     }
     if (sql.startsWith('INSERT INTO workspace_members')) {
       // Migration 038 trigger: a tombstoned pair never re-joins
@@ -1319,6 +1349,231 @@ async function main() {
       actorRoles: ['pm'],
     });
     assert.deepEqual(legacyMine.workspaces, [], 'legacy-unscoped key belongs to no Workspace');
+  });
+
+  // ---- One-click slot provisioning (ticket 9f8086c9) -----------
+  // An external two-workflow Project shaped like YouTube after the
+  // S5 merge: Topic Selection (worker/planner/pm) + Video
+  // Production (pm/engineer/video_producer/reviewer/ui_ux/
+  // deployer) — nine slots, two PMs. A joiner PM creates their own
+  // Workspace (staffed with their own pm slots only).
+  const s6Seed = async ({ type = 'external' } = {}) => {
+    const db = new FakeDb();
+    db.seedProject('proj-yt', 'wf-prod', { name: 'YouTube', type });
+    const def = (pairs) => ({
+      states: [
+        ...pairs.map(([code, label], i) => ({
+          code, label, sort_order: i + 1, is_start: i === 0, is_terminal: false,
+        })),
+        { code: 'done', label: 'Done', sort_order: pairs.length + 1, is_start: false, is_terminal: true },
+      ],
+      roles: Object.fromEntries([
+        ...pairs.map(([code, , role]) => [code, { role, responsibilities: `Own ${code}.` }]),
+        ['done', { role: null, responsibilities: 'Terminal.' }],
+      ]),
+      transitions: pairs.map(([code], i) => ({
+        from: code,
+        to: i + 1 < pairs.length ? pairs[i + 1][0] : 'done',
+        role: pairs[i][2], kind: 'forward', requiresReason: false, requiresHandoff: false,
+      })),
+    });
+    const topic = db.seedWorkflow('wf-topic', 'proj-yt');
+    topic.name = 'Topic Selection';
+    Object.assign(topic, def([
+      ['scanning', 'Scanning', 'worker'],
+      ['scoring', 'Scoring', 'planner'],
+      ['decision', 'Decision', 'pm'],
+    ]));
+    const prod = db.seedWorkflow('wf-prod', 'proj-yt');
+    prod.name = 'Video Production';
+    Object.assign(prod, def([
+      ['script', 'Script', 'pm'],
+      ['production', 'Production', 'engineer'],
+      ['video', 'Video', 'video_producer'],
+      ['review', 'Review', 'reviewer'],
+      ['thumbnail', 'Thumbnail', 'ui_ux'],
+      ['upload', 'Upload', 'deployer'],
+    ]));
+    db.seedUser('dylan', { kind: 'human', roles: ['admin', 'pm'] });
+    db.seedUser('joiner', { kind: 'human', roles: ['pm'] });
+    db.seedUser('member-eng', { kind: 'human', roles: ['engineer'] });
+    const defaultWs = await workspaces.ensureDefaultWorkspace(db, { projectId: 'proj-yt', createdBy: 'dylan' });
+    const created = await projects.createWorkspace(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-yt', name: 'Partner Team',
+      actor: s4Actor(db, 'joiner'),
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    return { db, defaultWs, ws: created.workspace };
+  };
+  const provision = (db, ws, actor, actorId = 'joiner', actorRoles = ['pm']) => projects.provisionWorkspaceSlots(db, {
+    actorId, actorRoles, projectId: 'proj-yt', workspaceId: ws.id,
+    origin: 'http://relay.test', actor,
+  });
+
+  await ok('S6: one click provisions all nine slots with scoped keys and onboarding documents (ticket 9f8086c9)', async () => {
+    const { db, ws } = await s6Seed();
+    const result = await provision(db, ws, s4Actor(db, 'joiner'));
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.status, 201);
+    assert.equal(result.provisioned.length, 9, 'nine slots across two workflows');
+    assert.deepEqual(result.skipped, []);
+    const slots = result.provisioned.map((s) => `${s.workflow_id}:${s.role}`).sort();
+    assert.deepEqual(slots, [
+      'wf-prod:deployer', 'wf-prod:engineer', 'wf-prod:pm', 'wf-prod:reviewer',
+      'wf-prod:ui_ux', 'wf-prod:video_producer',
+      'wf-topic:planner', 'wf-topic:pm', 'wf-topic:worker',
+    ]);
+    // The two PM slots are different agents (the human creator
+    // holding pm assignments does not fill them).
+    const pms = result.provisioned.filter((s) => s.role === 'pm');
+    assert.equal(pms.length, 2);
+    assert.notEqual(pms[0].user_id, pms[1].user_id);
+    assert.notEqual(pms[0].username, pms[1].username);
+    for (const slot of result.provisioned) {
+      const user = db.users.find((u) => u.id === slot.user_id);
+      assert.equal(user.kind, 'agent');
+      assert.equal(user.project_id, 'proj-yt');
+      assert.ok(db.workspaceMembers.some((m) => m.workspace_id === ws.id && m.user_id === slot.user_id),
+        'agent is a Workspace member');
+      assert.ok(db.workspaceRoleAssignments.some((a) => a.workspace_id === ws.id
+        && a.workflow_id === slot.workflow_id && a.user_id === slot.user_id && a.role === slot.role),
+      'agent holds exactly its slot');
+      const keyRow = db.apiKeys.find((k) => k.user_id === slot.user_id);
+      assert.equal(keyRow.workspace_id, ws.id, 'key scoped to the Workspace');
+      assert.ok(slot.key && slot.key.length > 10, 'full key shown once in the response');
+      assert.ok(!JSON.stringify(keyRow).includes(slot.key), 'full key never stored');
+      assert.ok(slot.onboarding.markdown.includes(slot.workflow_name), 'onboarding document per slot');
+      assert.ok(slot.onboarding.prompt_bundle.markdown.length > 0, 'prompt bundle included');
+      assert.ok(result.package_markdown.includes(slot.username), 'package names the agent');
+      assert.ok(result.package_markdown.includes(slot.key), 'package carries the shown-once key');
+    }
+    // Shown once: the management detail serves prefixes only.
+    const detail = await projects.getWorkspaceDetail(db, {
+      projectId: 'proj-yt', workspaceId: ws.id, actor: s4Actor(db, 'joiner'), actorRoles: ['pm'],
+    });
+    assert.equal(detail.keys.length, 9);
+    for (const slot of result.provisioned) {
+      assert.ok(!JSON.stringify(detail.keys).includes(slot.key), 'detail never re-serves a full key');
+    }
+  });
+
+  await ok('S6: gate order — foreign 404, api_key 403 session_required, plain member 403 wrong_role (ticket 9f8086c9)', async () => {
+    const { db, ws, defaultWs } = await s6Seed();
+    // Non-member admin: the same 404 as a nonexistent Workspace.
+    const foreign = await provision(db, ws, s4Actor(db, 'dylan'), 'dylan', ['admin', 'pm']);
+    assert.deepEqual([foreign.ok, foreign.status, foreign.error], [false, 404, 'workspace_not_found']);
+    // The manager's own scoped key: visible, but keys never mint keys.
+    const byKey = await provision(db, ws, s4Actor(db, 'joiner', { authType: 'api_key', keyWorkspaceId: ws.id }));
+    assert.deepEqual([byKey.ok, byKey.status, byKey.error], [false, 403, 'session_required']);
+    // A plain member (no admin role, no pm assignment): wrong_role.
+    await projects.addWorkspaceMember(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-yt', workspaceId: ws.id,
+      userId: 'member-eng', actor: s4Actor(db, 'joiner'),
+    });
+    const plain = await provision(db, ws, s4Actor(db, 'member-eng'), 'member-eng', ['engineer']);
+    assert.deepEqual([plain.ok, plain.status, plain.error], [false, 403, 'wrong_role']);
+    // A degraded actor fails closed with the 404, never a 500.
+    const degraded = await provision(db, ws, {
+      ...s4Actor(db, 'joiner'), degraded: true, memberships: [], role_assignments: [],
+    });
+    assert.deepEqual([degraded.ok, degraded.status], [false, 404]);
+    assert.equal(db.users.filter((u) => u.kind === 'agent').length, 0, 'refusals create nothing');
+    assert.equal(db.apiKeys.length, 0, 'refusals mint nothing');
+    assert.ok(defaultWs.id !== ws.id);
+  });
+
+  await ok('S6: idempotent re-run provisions nothing and mints no new keys (ticket 9f8086c9)', async () => {
+    const { db, ws } = await s6Seed();
+    const first = await provision(db, ws, s4Actor(db, 'joiner'));
+    assert.equal(first.provisioned.length, 9);
+    const usersAfter = db.users.length;
+    const keysAfter = db.apiKeys.length;
+    const second = await provision(db, ws, s4Actor(db, 'joiner'));
+    assert.equal(second.ok, true, JSON.stringify(second));
+    assert.equal(second.status, 200);
+    assert.deepEqual(second.provisioned, []);
+    assert.equal(second.skipped.length, 9, 'every slot reported staffed');
+    assert.ok(second.skipped.every((s) => s.held_by), 'skipped slots name their holder');
+    assert.equal(db.users.length, usersAfter, 'no duplicate agents');
+    assert.equal(db.apiKeys.length, keysAfter, 'no re-issued keys');
+    for (const slot of first.provisioned) {
+      assert.ok(!second.package_markdown.includes(slot.key), 're-run package carries no keys');
+    }
+  });
+
+  await ok('S6: a slot held by an active agent is skipped; a deactivated holder does not fill it (ticket 9f8086c9)', async () => {
+    const { db, ws } = await s6Seed();
+    // Pre-staff the production engineer slot with an existing agent.
+    db.seedUser('existing-eng', { kind: 'agent', roles: ['engineer'], projectId: 'proj-yt' });
+    await projects.addWorkspaceMember(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-yt', workspaceId: ws.id,
+      userId: 'existing-eng', actor: s4Actor(db, 'joiner'),
+    });
+    await projects.assignWorkspaceRole(db, {
+      actorRoles: ['pm'], projectId: 'proj-yt', workspaceId: ws.id,
+      userId: 'existing-eng', workflowId: 'wf-prod', role: 'engineer', actor: s4Actor(db, 'joiner'),
+    });
+    // A deactivated agent holding the worker slot does not fill it.
+    const dead = db.seedUser('dead-worker', { kind: 'agent', roles: ['worker'], projectId: 'proj-yt' });
+    dead.is_active = false;
+    await projects.addWorkspaceMember(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-yt', workspaceId: ws.id,
+      userId: 'dead-worker', actor: s4Actor(db, 'joiner'),
+    });
+    await projects.assignWorkspaceRole(db, {
+      actorRoles: ['pm'], projectId: 'proj-yt', workspaceId: ws.id,
+      userId: 'dead-worker', workflowId: 'wf-topic', role: 'worker', actor: s4Actor(db, 'joiner'),
+    });
+    const result = await provision(db, ws, s4Actor(db, 'joiner'));
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.provisioned.length, 8);
+    assert.deepEqual(
+      result.skipped.map((s) => `${s.workflow_id}:${s.role}:${s.held_by}`),
+      ['wf-prod:engineer:existing-eng'],
+    );
+    assert.ok(result.provisioned.some((s) => s.workflow_id === 'wf-topic' && s.role === 'worker'),
+      'deactivated holder replaced by a fresh agent');
+    assert.equal(db.apiKeys.filter((k) => k.user_id === 'existing-eng').length, 0,
+      'skipped slot gets no new key');
+  });
+
+  await ok('S6: a provisioned key reaches only its Workspace (ticket 9f8086c9)', async () => {
+    const { db, ws, defaultWs } = await s6Seed();
+    const result = await provision(db, ws, s4Actor(db, 'joiner'));
+    const pm = result.provisioned.find((s) => s.workflow_id === 'wf-topic' && s.role === 'pm');
+    const keyActor = s4Actor(db, pm.user_id, { authType: 'api_key', keyWorkspaceId: ws.id });
+    assert.deepEqual(
+      [...workspaces.visibleWorkspaceIds(keyActor)], [ws.id],
+      'scoped key sees its one Workspace, never the default',
+    );
+    assert.equal(workspaces.rowVisibleTo(keyActor, { workspace_id: ws.id }), true);
+    assert.equal(workspaces.rowVisibleTo(keyActor, { workspace_id: defaultWs.id }), false);
+    // And the key cannot provision (session-only), even as the PM.
+    const selfProvision = await provision(db, ws, keyActor, pm.user_id, ['pm']);
+    assert.deepEqual([selfProvision.ok, selfProvision.status, selfProvision.error],
+      [false, 403, 'session_required'], 'a partner PM agent cannot self-provision');
+  });
+
+  await ok('S6: internal Project provisions agents and keys without onboarding documents (ticket 9f8086c9)', async () => {
+    const { db, ws } = await s6Seed({ type: 'internal' });
+    const result = await provision(db, ws, s4Actor(db, 'joiner'));
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.provisioned.length, 9);
+    assert.ok(result.provisioned.every((s) => s.onboarding === null),
+      'onboarding documents are an external-Project surface');
+    assert.ok(result.provisioned.every((s) => s.key), 'keys still shown once');
+    assert.ok(!result.package_markdown.includes('Project prompt bundle'));
+  });
+
+  await ok('S6: an archived Project provisions nothing (ticket 9f8086c9)', async () => {
+    const { db, ws } = await s6Seed();
+    const project = db.projects.find((p) => p.id === 'proj-yt');
+    project.archived_at = new Date().toISOString();
+    project.merged_into_project_id = 'proj-canonical';
+    const result = await provision(db, ws, s4Actor(db, 'joiner'));
+    assert.deepEqual([result.ok, result.status, result.error], [false, 409, 'project_archived']);
+    assert.equal(db.users.filter((u) => u.kind === 'agent').length, 0);
+    assert.equal(db.apiKeys.length, 0);
   });
 
   console.log(`\n${passed} workspace service tests passed.`);

@@ -203,6 +203,43 @@ export interface WorkspaceDetail {
   keys: ApiKey[];
 }
 
+// One-click slot provisioning (ticket 9f8086c9): the shown-once
+// package a session manager receives after provisioning every
+// unfilled role slot of a Workspace. Full keys exist only in this
+// response; list/detail keep serving prefixes only. onboarding is
+// null for internal Projects (onboarding documents are an
+// external-Project surface).
+export interface ProvisionedSlot {
+  user_id: string;
+  username: string;
+  display_name: string | null;
+  workflow_id: string;
+  workflow_name: string;
+  role: string;
+  key: string;
+  onboarding: {
+    markdown: string;
+    generated_at: string;
+    chat_room: string;
+    prompt_bundle: { markdown: string; generated_at: string; base_url: string };
+  } | null;
+}
+
+export interface SkippedSlot {
+  workflow_id: string;
+  workflow_name: string;
+  role: string;
+  held_by: string;
+}
+
+export interface ProvisionSlotsResult {
+  workspace: WorkspaceSummary;
+  provisioned: ProvisionedSlot[];
+  skipped: SkippedSlot[];
+  package_markdown: string;
+  generated_at: string;
+}
+
 // A built-in example workflow for the editor's one-click templates
 // (design doc ch. 15): the same shape as a Workflow, but without the
 // stored row fields. The single source is server/workflowExamples.js,
@@ -759,6 +796,15 @@ export const api = {
   revokeWorkspaceKey: (projectId: string, workspaceId: string, keyId: string) =>
     request<{ key: ApiKey }>(
       `/api/projects/${encodeURIComponent(projectId)}/workspaces/${encodeURIComponent(workspaceId)}/keys/${encodeURIComponent(keyId)}/revoke`,
+      { method: 'POST' }
+    ),
+  // One-click slot provisioning (ticket 9f8086c9): provision every
+  // unfilled role slot of the Workspace and return the shown-once
+  // package (full keys + onboarding documents). Session-manager
+  // only server-side; idempotent — staffed slots are skipped.
+  provisionWorkspaceSlots: (projectId: string, workspaceId: string) =>
+    request<ProvisionSlotsResult>(
+      `/api/projects/${encodeURIComponent(projectId)}/workspaces/${encodeURIComponent(workspaceId)}/provision-slots`,
       { method: 'POST' }
     ),
   // Rotate a role agent's API key (ticket 3c34953d): revokes the

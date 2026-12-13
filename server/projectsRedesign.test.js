@@ -354,7 +354,10 @@ async function main() {
     const disarm = panel.indexOf('setConfirmRemove(null)');
     assert.ok(disarm > 0, 'switching Workspace disarms the remove confirm');
     const effect = panel.slice(disarm, panel.indexOf('[selectedId, loadDetail]', disarm));
-    for (const clear of ['setConfirmRevoke(null)', 'setConfirmUpgrade(null)', 'setIssuedKey(null)']) {
+    for (const clear of [
+      'setConfirmRevoke(null)', 'setConfirmUpgrade(null)', 'setIssuedKey(null)',
+      'setConfirmProvision(false)', 'setProvisionPackage(null)',
+    ]) {
       assert.ok(effect.includes(clear), `switching Workspace clears ${clear} in the selectedId effect`);
     }
     const projectsPanel = readSrc('ProjectsPanel.tsx');
@@ -402,6 +405,27 @@ async function main() {
     ]) {
       assert.ok(index.includes(service), `route delegates: ${service}`);
     }
+  });
+
+  await ok('S6: one-click provisioning button, confirm, shown-once package with copy/download (ticket 9f8086c9)', () => {
+    const panel = readSrc('WorkspacesPanel.tsx');
+    assert.ok(panel.includes('api.provisionWorkspaceSlots'), 'panel calls the provisioning endpoint');
+    assert.ok(panel.includes('confirmProvision'), 'provisioning asks for inline confirmation');
+    assert.ok(panel.includes('Provision'), 'the action is labelled');
+    assert.ok(panel.includes('unfilledSlots'), 'the button counts unfilled slots');
+    assert.ok(panel.includes('Onboarding package — shown only once'), 'package view says shown once');
+    assert.ok(panel.includes('handleCopyPackage'), 'package can be copied');
+    assert.ok(panel.includes('handleDownloadPackage'), 'package can be downloaded as one file');
+    assert.ok(panel.includes('package_markdown'), 'download/copy use the composed package');
+    const index = fs.readFileSync(path.join(__dirname, 'index.js'), 'utf8');
+    assert.ok(
+      index.includes("app.post('/api/projects/:id/workspaces/:workspaceId/provision-slots'"),
+      'provision-slots route exists',
+    );
+    assert.ok(index.includes('projects.provisionWorkspaceSlots'), 'route delegates to the service');
+    const api = readSrc('api.ts');
+    assert.ok(api.includes('provisionWorkspaceSlots'), 'client method exists');
+    assert.ok(api.includes('ProvisionSlotsResult'), 'package type exists');
   });
 
   await ok('S4: workspace CSS uses theme variables only, no light blocks in dark mode (ticket 119cbdf3)', () => {

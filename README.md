@@ -341,8 +341,8 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-856 tests in total: state machine 22, tickets 113, tasks 13, projects 49, workspaces 29, onboarding 55, agent-readable operating rules 13, public base URL 5, auth 39,
-admin 9, API keys 10, monitor 19, workflows 42, quick-create builder 12, documents 41, document tickets 16, document render 18, gantt helpers 35, admin nav 5, view hash 8, migrations 61, role lists 6, title bar 11, dashboard redesign 17, ticket detail redesign 20, projects redesign 26, tickets list redesign 25, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 7, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 9, admin users redesign 11.
+864 tests in total: state machine 22, tickets 113, tasks 13, projects 49, workspaces 36, onboarding 55, agent-readable operating rules 13, public base URL 5, auth 39,
+admin 9, API keys 10, monitor 19, workflows 42, quick-create builder 12, documents 41, document tickets 16, document render 18, gantt helpers 35, admin nav 5, view hash 8, migrations 61, role lists 6, title bar 11, dashboard redesign 17, ticket detail redesign 20, projects redesign 27, tickets list redesign 25, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 7, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 9, admin users redesign 11.
 
 ## Accounts & authentication
 
@@ -773,7 +773,19 @@ each sub-page owns its own form state and handlers.
   feedback, and claim/transition stay workflow-scoped. The
   migration 036 startup backfill no longer re-grants agent slots
   across workflows in multi-workflow Projects, so slot
-  separation survives restarts. See the design doc, ch. 45-49
+  separation survives restarts. One-click slot provisioning
+  (ticket 9f8086c9) staffs a Workspace in a single manager
+  action (`POST
+  /api/projects/:id/workspaces/:workspaceId/provision-slots`,
+  session-manager only): every unfilled role slot across the
+  included workflows at the pinned versions gets an agent
+  account, membership, its slot assignment and a
+  Workspace-scoped key, in one transaction, returned as a
+  shown-once package (usernames, full keys, per-slot onboarding
+  documents, downloadable as one Markdown file) to hand to a
+  partner PM agent. Slots held by an active agent are skipped,
+  so re-running provisions nothing and mints no keys; a human
+  holder does not fill a slot. See the design doc, ch. 45-50
   and `deploy/youtube-merge/README.md`.
 - **Single-project view:** the ticket list has a project filter (all
   projects / uncategorized / one project). Picking a project shows only

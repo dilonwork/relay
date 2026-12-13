@@ -1598,6 +1598,9 @@ input.bad, textarea.bad { border-color: var(--error); }
 .workspaces-form-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; }
 .workspaces-form-row select { width: auto; max-width: 100%; }
 .workspaces-workflow { margin-bottom: 6px; }
+/* One-click provisioning package (ticket 9f8086c9): full keys in
+   the shown-once box wrap instead of overflowing at ~390px. */
+.workspaces-panel .projects-keyrow code { word-break: break-all; }
 /* TicketList Workspace selector (ticket 119cbdf3, S4): same type
    size and weight as the group-by selector beside it. */
 .tickets-workspace-filter { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; color: var(--text); }
