@@ -274,6 +274,28 @@ class FakeDb {
       return { rows: w ? [{ ...w }] : [] };
     }
     if (sql.startsWith('INSERT INTO workspaces')) {
+      // S4 management creation (ticket 119cbdf3): a non-default
+      // Workspace with an explicit name; params are project, name,
+      // creator. Name uniqueness per Project is the 23505 the
+      // service maps to workspace_name_taken.
+      if (sql.includes('FALSE')) {
+        if (this.workspaces.some((x) => x.project_id === params[0] && x.name === params[1])) {
+          const err = new Error('duplicate key value violates unique constraint');
+          err.code = '23505';
+          throw err;
+        }
+        const w = {
+          id: `test-workspace-${++this.seq}`,
+          project_id: params[0],
+          name: params[1],
+          is_default: false,
+          created_by: params[2] ?? null,
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        };
+        this.workspaces.push(w);
+        return { rows: [{ ...w }] };
+      }
       // ON CONFLICT DO NOTHING: one default Workspace per Project.
       if (this.workspaces.some((x) => x.project_id === params[0] && x.is_default)) {
         return { rows: [] };
@@ -1896,6 +1918,56 @@ async function main() {
     assert.equal(worker.ok, true, JSON.stringify(worker));
     const granted = db.workspaceRoleAssignments.filter((a) => a.user_id === worker.user.id);
     assert.deepEqual(granted.map((a) => [a.workflow_id, a.role]), [[topic.workflow.id, 'worker']]);
+  });
+
+  await ok('S5: assignTicketProject refuses a merged/archived target Project (decision 7)', async () => {
+    const db = new FakeDb();
+    const canonical = await projects.createProject(db, { actorId: 'pm-1', actorRoles: ['pm'], name: 'YouTube', description: '' });
+    const archived = await projects.createProject(db, { actorId: 'pm-1', actorRoles: ['pm'], name: 'YouTube Topic Selection', description: '' });
+    const wsCanonical = db.workspaces.find((w) => w.project_id === canonical.project.id && w.is_default);
+    const wsArchived = db.workspaces.find((w) => w.project_id === archived.project.id && w.is_default);
+    // The merge script marks the source Project merged/archived.
+    const archivedRow = db.projects.find((p) => p.id === archived.project.id);
+    archivedRow.archived_at = '2026-12-13T00:00:00.000Z';
+    archivedRow.merged_into_project_id = canonical.project.id;
+    db.seedTicket('t-legacy', null, null);
+    const member = s2Actor({ userId: 'pm-a', memberOf: [wsCanonical.id, wsArchived.id] });
+    const denied = await projects.assignTicketProject(db, {
+      actorId: 'pm-a', actorRoles: ['pm'], ticketId: 't-legacy', projectId: archived.project.id, actor: member,
+    });
+    assert.deepEqual([denied.ok, denied.status, denied.error], [false, 409, 'project_archived']);
+    assert.match(denied.message, new RegExp(canonical.project.id), 'message names the canonical project');
+    const ticket = db.tickets.find((t) => t.id === 't-legacy');
+    assert.equal(ticket.project_id, null, 'ticket did not move');
+    // Assigning into the canonical Project still works.
+    const filed = await projects.assignTicketProject(db, {
+      actorId: 'pm-a', actorRoles: ['pm'], ticketId: 't-legacy', projectId: canonical.project.id, actor: member,
+    });
+    assert.equal(filed.ok, true, JSON.stringify(filed));
+    assert.equal(filed.ticket.workspace_id, wsCanonical.id);
+  });
+
+  await ok('S5: createWorkspace refuses a merged/archived Project template (decision 7)', async () => {
+    const db = new FakeDb();
+    const canonical = await projects.createProject(db, { actorId: 'pm-1', actorRoles: ['pm'], name: 'YouTube', description: '' });
+    const archived = await projects.createProject(db, { actorId: 'pm-1', actorRoles: ['pm'], name: 'YouTube Topic Selection', description: '' });
+    const archivedRow = db.projects.find((p) => p.id === archived.project.id);
+    archivedRow.archived_at = '2026-12-13T00:00:00.000Z';
+    archivedRow.merged_into_project_id = canonical.project.id;
+    const session = s2Actor({ userId: 'pm-1', memberOf: [] });
+    const denied = await projects.createWorkspace(db, {
+      actorId: 'pm-1', actorRoles: ['pm'], projectId: archived.project.id, name: 'Joiner', actor: session,
+    });
+    assert.deepEqual([denied.ok, denied.status, denied.error], [false, 409, 'project_archived']);
+    assert.equal(
+      db.workspaces.filter((w) => w.project_id === archived.project.id).length, 1,
+      'only the archived default Workspace exists; no tenant minted',
+    );
+    // The canonical template still takes joiner Workspaces.
+    const created = await projects.createWorkspace(db, {
+      actorId: 'pm-1', actorRoles: ['pm'], projectId: canonical.project.id, name: 'Joiner', actor: session,
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
   });
 
   console.log(`\n${passed} project service tests passed.`);

@@ -471,7 +471,7 @@ async function getTicketTransitions(db, id, { actorId, actorRoles, assignedProje
   return { ok: true, status: 200, transitions };
 }
 
-async function createTicket(db, { actorId, actorRoles, title, description, source, reason, projectId, workflowId, documentId, dependsOn, files, actor, workspaceId }) {
+async function createTicket(db, { actorId, actorRoles, title, description, source, reason, projectId, workflowId, documentId, dependsOn, files, actor, workspaceId, handoffFromTicketId }) {
   if (!actorRoles || !actorRoles.includes('pm')) {
     return { ok: false, status: 403, error: 'wrong_role', message: 'Only the PM may create a ticket.' };
   }
@@ -539,6 +539,20 @@ async function createTicket(db, { actorId, actorRoles, title, description, sourc
       [cleanProjectId]
     );
     projectRow = projectRows[0] || null;
+  }
+  // Merged/archived Projects reject new tickets (locked decision 7,
+  // ticket b7afdef4, S5): after the YouTube merge the Topic
+  // Selection Project is an audit record, and no new ticket may
+  // land there — creation goes to the canonical Project it merged
+  // into. Project templates are visible to every authenticated
+  // actor, so naming the archive leaks nothing about Workspace
+  // data; the Workspace resolution above has already answered its
+  // identical 404 to actors who cannot see the target Workspace.
+  if (projectRow && projectRow.archived_at) {
+    return {
+      ok: false, status: 409, error: 'project_archived',
+      message: `Project ${projectRow.name} is merged/archived and accepts no new tickets${projectRow.merged_into_project_id ? `; create the ticket in the canonical project (${projectRow.merged_into_project_id}) instead` : ''}.`,
+    };
   }
   // The workflow the ticket follows (design doc ch. 15, ch. 19). An
   // explicit workflow wins; otherwise the ticket follows the
@@ -613,15 +627,68 @@ async function createTicket(db, { actorId, actorRoles, title, description, sourc
   }
   const startState = sm.startStateFor(definition);
 
+  // Cross-workflow handoff link (ticket b7afdef4, S5): a ticket at
+  // its workflow's handoff state creates the linked ticket in the
+  // next workflow of the SAME Workspace — Topic Selection handing
+  // off to Video Production after the YouTube merge. The source
+  // ticket must exist, be visible to the actor (an invisible
+  // source answers exactly like a nonexistent one), and live in
+  // the Workspace the new ticket lands in. The link is stored on
+  // the new ticket (handoff_from_ticket_id) so feedback can read
+  // the outcome back; it is not a dependency and never blocks a
+  // claim.
+  const cleanHandoffId = handoffFromTicketId === undefined || handoffFromTicketId === null || !String(handoffFromTicketId).trim()
+    ? null
+    : String(handoffFromTicketId).trim();
+  let handoffSource = null;
+  if (cleanHandoffId) {
+    const { rows: sourceRows } = await db.query('SELECT * FROM tickets WHERE id = $1', [cleanHandoffId]);
+    handoffSource = sourceRows[0] || null;
+    if (!handoffSource || !workspaces.rowVisibleTo(actor, handoffSource)) {
+      return { ok: false, status: 400, error: 'unknown_handoff_ticket', message: `Unknown handoff ticket: ${cleanHandoffId}.` };
+    }
+    if (!resolvedWorkspace.workspaceId || handoffSource.workspace_id !== resolvedWorkspace.workspaceId) {
+      return {
+        ok: false, status: 400, error: 'handoff_workspace_mismatch',
+        message: 'A handoff ticket must be created in the same Workspace as its source ticket.',
+      };
+    }
+  }
+
   // Workflow-scoped PM gate (ticket fdc8d948, S2): creating in a
   // Workspace requires the pm assignment for the ticket's workflow,
   // so a topic-selection PM cannot open production tickets and vice
   // versa. Legacy creation and unprovisioned workflows fall back to
   // the account role inside checkScopedRole.
+  //
+  // The one narrow exception is the handoff above (S5): the PM of
+  // the source ticket's workflow may file the linked ticket into
+  // the target workflow of the same Workspace without holding the
+  // target PM slot — that filing IS the handoff, and the two PM
+  // slots stay separate for claim, transition and unlinked
+  // creation. The exception needs the source workflow's pm
+  // assignment, checked the same way.
   const scopedPm = await workspaces.checkScopedRole(db, actor, {
     workspaceId: resolvedWorkspace.workspaceId, workflowId: cleanWorkflowId, role: 'pm',
   });
-  if (!scopedPm.ok) return scopedPm;
+  if (!scopedPm.ok) {
+    let handoffAllowed = false;
+    if (handoffSource) {
+      let sourceWorkflowId = handoffSource.workflow_id || null;
+      if (!sourceWorkflowId && handoffSource.project_id) {
+        const { rows: sourceProjectRows } = await db.query(
+          'SELECT * FROM projects WHERE id = $1',
+          [handoffSource.project_id]
+        );
+        sourceWorkflowId = sourceProjectRows[0] ? sourceProjectRows[0].workflow_id || null : null;
+      }
+      const sourceGate = await workspaces.checkScopedRole(db, actor, {
+        workspaceId: resolvedWorkspace.workspaceId, workflowId: sourceWorkflowId, role: 'pm',
+      });
+      handoffAllowed = sourceGate.ok;
+    }
+    if (!handoffAllowed) return scopedPm;
+  }
 
   // Implementing a Prototype document (ticket b14207c5, design doc
   // ch. 26): an optional document_id links this ticket to the
@@ -685,9 +752,9 @@ async function createTicket(db, { actorId, actorRoles, title, description, sourc
 
   const ticket = await db.withTransaction(async (client) => {
     const { rows } = await client.query(
-      `INSERT INTO tickets (title, source, status, creator_id, assignee_id, developer_id, description, project_id, workflow_id, depends_on, files, workspace_id, workflow_version_id)
-       VALUES ($1, $2, $3, $4, NULL, NULL, $5, $6, $7, $8, $9, $10, $11) RETURNING *`,
-      [String(title).trim(), src, startState, String(actorId).trim(), String(description).trim(), cleanProjectId, cleanWorkflowId, cleanDeps.value, cleanF.value, resolvedWorkspace.workspaceId, workflowVersionId]
+      `INSERT INTO tickets (title, source, status, creator_id, assignee_id, developer_id, description, project_id, workflow_id, depends_on, files, workspace_id, workflow_version_id, handoff_from_ticket_id)
+       VALUES ($1, $2, $3, $4, NULL, NULL, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *`,
+      [String(title).trim(), src, startState, String(actorId).trim(), String(description).trim(), cleanProjectId, cleanWorkflowId, cleanDeps.value, cleanF.value, resolvedWorkspace.workspaceId, workflowVersionId, cleanHandoffId]
     );
     const created = rows[0];
     await client.query(

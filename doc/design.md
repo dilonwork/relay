@@ -68,6 +68,7 @@ Tickets carry project development work through a pipeline: the PM creates a requ
 46. Workspace Enforcement: Visibility and Workflow-Scoped Roles on Every Endpoint (S2)
 47. Multi-Workflow Provisioning, Explicit Workflow Selection, Version Pinning and Upgrades (S3)
 48. Workspace Management UI/API: Create, Members, Role Slots, Scoped Keys, Pin Upgrades, List Filter (S4)
+49. YouTube Merge: One Multi-Workflow Project, Archived Source, Handoff Link (S5)
 - Appendix A State Code Reference
 - Appendix B Ticket Lifecycle Example
 
@@ -3062,4 +3063,145 @@ the database enforces.
 - No Workspace rename/delete/archive, no ticket move between
   Workspaces of one Project, no cross-Workspace aggregate for
   PM patrol — none were in S4 scope.
+- Guest-account reach: unchanged, still Dylan's decision.
+
+## 49. YouTube Merge: One Multi-Workflow Project, Archived Source, Handoff Link (S5)
+
+Ticket b7afdef4, S5 of the Workspace chain (ch. 45-48), the last
+of the five. S1-S4 built the model; S5 uses it for the merge the
+chain was designed for: YouTube Topic Selection and YouTube Video
+Production become one Project — the Video Production Project
+(`f4441e54`) retained as canonical and renamed **YouTube**, the
+Topic Selection workflow (`60da8220`) moved in alongside Video
+Production (`67ed83d2`, still the chosen/default workflow), and
+the Topic Selection Project (`ef9319d6`) marked merged/archived.
+Dylan's default Workspace then holds both workflows, nine role
+slots across eight unique roles: worker, planner, Topic Selection
+pm, Video Production pm, engineer, video_producer, reviewer,
+ui_ux, deployer. The two PM slots are two different agents with
+workflow-scoped assignments; neither can claim, transition or
+(unlinked) create as the other (ch. 46, tested both directions
+since S2).
+
+### Merged/archived Projects (migration 039, decision 7)
+
+`projects.archived_at` + `projects.merged_into_project_id` mark a
+Project that merged into another. An archived Project rejects new
+tickets (`409 project_archived` in `createTicket`, naming the
+canonical Project), ticket assignment into it (same 409 in
+`assignTicketProject` — moving a ticket in is landing a ticket
+there), and Workspace creation under it (same 409 in
+`createWorkspace` — a tenant under a dead template could never
+accept a ticket). Existing rows stay readable for audit; nothing
+is deleted, and no endpoint un-archives. Project templates are
+visible to every authenticated actor, so the refusal leaks
+nothing about Workspace data; Workspace resolution still answers
+its identical 404 first to actors who cannot see the target
+Workspace.
+
+### The handoff link
+
+Selection handing off to production is a cross-workflow creation
+inside one Workspace, which the S2 creation gate (pm assignment
+for the ticket's workflow) would refuse — that refusal was the
+interim consequence ch. 46 recorded, first as a membership wall
+between two Projects' default Workspaces, then as the scoped
+gate. S5 retires it narrowly: `POST /api/tickets` accepts
+`handoff_from_ticket_id`. The source ticket must exist, be
+visible to the actor (an invisible source answers exactly like a
+nonexistent one, `400 unknown_handoff_ticket`), and live in the
+Workspace the new ticket lands in (`400
+handoff_workspace_mismatch` otherwise). When the scoped PM gate
+refuses, creation is still allowed if the actor holds the pm
+assignment for the *source* ticket's workflow in that Workspace —
+filing the linked ticket is the handoff itself. The link is
+stored (`tickets.handoff_from_ticket_id`, migration 039) so
+feedback reads the production outcome back; it is deliberately
+not `depends_on`, which would block the production ticket's
+first claim until the selection ticket terminated. The link
+grants no acting rights: claim and transition stay
+workflow-scoped, and unlinked cross-workflow creation stays
+refused.
+
+### Assignment convergence and the narrowed 036 backfill
+
+Pre-S3 backfill assignments may span workflows, and migration
+036's ensure-style assignment backfill re-runs on every startup:
+un-narrowed, it would grant every agent of a multi-workflow
+Project its role in *every* included workflow after every
+restart — the Topic Selection PM would silently become the Video
+Production PM again the first night after the merge. S5 narrows
+backfill 4 in place (the 019 in-place-update precedent):
+agent assignments are backfilled only when the Project includes
+exactly one workflow; humans keep the every-workflow backfill
+(the pre-Workspace access model), and existing rows are never
+deleted by the backfill. Slot explicitness (S3) is therefore
+restart-safe for every multi-workflow Project, not just YouTube.
+The merge script performs the one-time convergence for the nine
+slot agents: grant exactly their slot, delete any other
+assignment they hold in the canonical default Workspace.
+
+### The merge script
+
+`deploy/youtube-merge/migrate-youtube-merge.mjs` (runbook:
+`deploy/youtube-merge/README.md`) is the only writer. Default
+mode is dry-run: one `READ ONLY` transaction — Postgres itself
+rejects writes — reporting counts before (workflows, tickets,
+documents, agents, members, assignments, scoped keys,
+onboarding-sync rows), the planned change per step, preflight
+conflicts, and verification against the current state. `--apply`
+runs the same steps in one transaction under an advisory lock
+and commits only when in-transaction verification passes:
+canonical renamed, exactly two included workflows, nothing left
+in the source Project, each of the nine slot agents holding
+exactly its slot and membership (the dual-PM proof at the data
+layer), both workflows pinned, source marked merged/archived.
+Every step is guarded on the pre-merge shape, so re-running
+changes nothing. Preflight aborts on anything unrecognized —
+missing rows, a name clash, slot agents with unexpected
+roles/projects, users assigned to the source Project outside the
+explicit slot map, stray tickets/documents, onboarding-sync
+collisions, or migration 039 not yet deployed (`--apply` only;
+dry-run reports it and still counts). Key values are never read
+or printed; keys only change Workspace scope. The moved agents'
+memberships in the old default Workspace are deleted and
+tombstoned (migration 038); human-admin memberships there stay
+(decision 2). Deploy order matters: migration 039 and the
+narrowed 036 must be live before `--apply`, and the dry-run
+counts go to PM/Dylan for approval before any live write.
+
+### Tests
+
+7 new tests (849 -> 856): `tickets.test.js` +3 (archived Project
+rejects creation naming the canonical Project, canonical filing
+unchanged; handoff link creation in-Workspace with the link
+stored, unlinked cross-creation still refused, link grants no
+claim rights; handoff guards — invisible/nonexistent source one
+answer, foreign-Workspace source mismatch, slotless member
+refused), `projects.test.js` +2 (assign into archived refused
+409 with nothing moved, canonical assign unchanged; Workspace
+creation under archived refused 409 with no tenant minted,
+canonical template unchanged; the projects FakeDb learned
+non-default Workspace inserts), `migrations.test.js` +2 (039
+archived/handoff columns and index; 036 narrowing — humans
+unconditional, agents single-workflow only). The merge script
+itself is verified by its live dry-run counts and in-transaction
+verification, not by a fake-DB unit test.
+
+### Known gaps deferred
+
+- Live merge execution is a deployment operation, not part of
+  this delivery: dry-run counts first, PM/Dylan approval, then
+  `--apply`, then the runbook's live verification (dual-PM
+  separation, handoff creation, archived refusal, fresh
+  Workspace isolation, restart safety).
+- Outside the repo, after the live merge: `TOPIC-SELECTION.md`
+  and the weekly topic-selection schedule/helper configuration
+  point at the canonical Project; agent keys and helpers are
+  unchanged because key values never changed.
+- Onboarding fingerprint for non-default Workspaces is still
+  computed from the default Workspace's pins (ch. 47).
+- No Workspace rename/delete/archive, no ticket move between
+  Workspaces of one Project, no cross-Workspace aggregate for
+  PM patrol — none were in S5 scope.
 - Guest-account reach: unchanged, still Dylan's decision.

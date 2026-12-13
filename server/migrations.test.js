@@ -1048,6 +1048,44 @@ async function main() {
     assert.ok(sql.includes('119cbdf3'), '038: header must name this ticket');
   });
 
+  await ok('migration 039 adds merged/archived project columns and the handoff ticket link (ticket b7afdef4)', async () => {
+    const sql = readMigration('039_project_archive_and_handoff_link.sql');
+    assert.ok(sql.includes('ALTER TABLE projects'), '039: must alter projects');
+    assert.ok(sql.includes('ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ'),
+      '039: archived_at marks a merged/archived Project (decision 7)');
+    assert.ok(sql.includes('ADD COLUMN IF NOT EXISTS merged_into_project_id UUID'),
+      '039: merged_into_project_id names the canonical Project');
+    assert.ok(sql.includes('REFERENCES projects(id) ON DELETE SET NULL'),
+      '039: merged_into unlinks if the canonical Project is deleted');
+    assert.ok(sql.includes('ALTER TABLE tickets'), '039: must alter tickets');
+    assert.ok(sql.includes('ADD COLUMN IF NOT EXISTS handoff_from_ticket_id UUID'),
+      '039: handoff_from_ticket_id records the cross-workflow handoff link');
+    assert.ok(sql.includes('REFERENCES tickets(id) ON DELETE SET NULL'),
+      '039: the handoff link unlinks if the source ticket is deleted');
+    assert.ok(sql.includes('CREATE INDEX IF NOT EXISTS idx_tickets_handoff_from'),
+      '039: the handoff link must be indexed for feedback lookups');
+    assert.ok(sql.includes('b7afdef4'), '039: header must name this ticket');
+  });
+
+  await ok('migration 036 backfill never re-grants agent slots across workflows (ticket b7afdef4)', async () => {
+    const sql = readMigration('036_add_workspaces.sql');
+    // S5 narrowing: the ensure-style assignment backfill re-runs on
+    // every startup, so in a multi-workflow Project it must not
+    // backfill agent assignments at all — slots are explicit (S3)
+    // and the Topic Selection PM must not become the Video
+    // Production PM again after the merge + a restart. Humans and
+    // single-workflow Projects keep the original backfill.
+    assert.ok(sql.includes("u.kind = 'human'"),
+      '036: human assignment backfill stays unconditional');
+    assert.ok(sql.includes('SELECT COUNT(*) FROM workflows wf2'),
+      '036: agent assignment backfill must count included workflows');
+    assert.ok(sql.includes('wf2.project_id = p.id OR wf2.id = p.workflow_id'),
+      '036: the count uses the owned-plus-chosen included set');
+    assert.ok(sql.includes(') = 1'),
+      '036: agents are backfilled only in single-workflow Projects');
+    assert.ok(sql.includes('b7afdef4'), '036: the narrowing must name the S5 ticket');
+  });
+
   console.log(`\n${passed} migration tests passed.`);
 }
 

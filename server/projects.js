@@ -803,6 +803,15 @@ async function assignTicketProject(db, { actorId, actorRoles, ticketId, projectI
       if (!targetProject) {
         return { ok: false, status: 400, error: 'unknown_project', message: `Unknown project: ${target}.` };
       }
+      // Merged/archived Projects take no tickets (locked decision
+      // 7, ticket b7afdef4, S5): moving one in is landing a ticket
+      // there, refused exactly like creating one there.
+      if (targetProject.archived_at) {
+        return {
+          ok: false, status: 409, error: 'project_archived',
+          message: `Project ${targetProject.name} is merged/archived and accepts no tickets${targetProject.merged_into_project_id ? `; assign the ticket to the canonical project (${targetProject.merged_into_project_id}) instead` : ''}.`,
+        };
+      }
     }
     // S1 (ticket f9f34724): the ticket's Workspace follows its
     // Project — the target Project's default Workspace, or NULL
@@ -1035,6 +1044,16 @@ async function createWorkspace(db, { actorId, actorRoles, projectId, name, actor
   const project = await getProject(db, projectId);
   if (!project) {
     return { ok: false, status: 404, error: 'project_not_found', message: 'Project not found.' };
+  }
+  // A merged/archived template takes no new tenants either (locked
+  // decision 7, ticket b7afdef4, S5): a Workspace created under it
+  // could never accept a ticket. Joiners create their Workspace
+  // under the canonical Project the template merged into.
+  if (project.archived_at) {
+    return {
+      ok: false, status: 409, error: 'project_archived',
+      message: `Project ${project.name} is merged/archived and accepts no new Workspaces${project.merged_into_project_id ? `; create the Workspace under the canonical project (${project.merged_into_project_id}) instead` : ''}.`,
+    };
   }
   try {
     return await db.withTransaction(async (client) => {

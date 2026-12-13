@@ -269,6 +269,7 @@ class FakeDb {
         files: params[8] === undefined ? [] : params[8],
         workspace_id: params[9] === undefined ? null : params[9],
         workflow_version_id: params[10] === undefined ? null : params[10],
+        handoff_from_ticket_id: params[11] === undefined ? null : params[11],
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
       };
@@ -3746,6 +3747,164 @@ async function main() {
     const claim = await tickets.claimTicket(db, dependent.ticket.id, { actorId: 'pm-1', actorRoles: ['pm'] });
     assert.equal(claim.ok, false, 'dependency not terminal under its v1 snapshot');
     assert.equal(claim.status, 403);
+  });
+
+  // The merged YouTube shape (ticket b7afdef4, S5): one Project,
+  // one default Workspace, Topic Selection + Video Production
+  // workflows, two separate PM slot holders.
+  const s5MergedYouTube = () => {
+    const db = new FakeDb();
+    db.projects.push({
+      id: 'proj-yt', name: 'YouTube', description: '', type: 'external', workflow_id: null,
+      archived_at: null, merged_into_project_id: null,
+    });
+    db.projects.push({
+      id: 'proj-topic-old', name: 'YouTube Topic Selection', description: '', type: 'external', workflow_id: null,
+      archived_at: '2026-12-13T00:00:00.000Z', merged_into_project_id: 'proj-yt',
+    });
+    db.seedWorkspace({ id: 'ws-yt', project_id: 'proj-yt' });
+    db.seedWorkspace({ id: 'ws-topic-old', project_id: 'proj-topic-old' });
+    const topicWf = db.seedCustomWorkflow({
+      name: 'YouTube Topic Selection',
+      states: [
+        { code: 'scanning', is_start: true, is_terminal: false },
+        { code: 'handoff', is_start: false, is_terminal: false },
+        { code: 'feedback', is_start: false, is_terminal: true },
+      ],
+      transitions: [
+        { from: 'scanning', to: 'handoff', role: 'pm' },
+        { from: 'handoff', to: 'feedback', role: 'pm' },
+      ],
+      roles: {
+        scanning: { role: 'worker', responsibilities: 'Scan' },
+        handoff: { role: 'pm', responsibilities: 'Open the production ticket' },
+        feedback: { role: null, responsibilities: 'Done' },
+      },
+    }, 'proj-yt');
+    const prodWf = db.seedCustomWorkflow({
+      name: 'YouTube Video Production',
+      states: [
+        { code: 'topic_selection', is_start: true, is_terminal: false },
+        { code: 'published', is_start: false, is_terminal: true },
+      ],
+      transitions: [
+        { from: 'topic_selection', to: 'published', role: 'pm' },
+      ],
+      roles: {
+        topic_selection: { role: 'pm', responsibilities: 'Confirm topic' },
+        published: { role: null, responsibilities: 'Done' },
+      },
+    }, 'proj-yt');
+    db.workspaceRoleAssignments.push(
+      { workspace_id: 'ws-yt', workflow_id: topicWf.id, user_id: 'pm-topic', role: 'pm' },
+      { workspace_id: 'ws-yt', workflow_id: prodWf.id, user_id: 'pm-prod', role: 'pm' },
+    );
+    const topicPm = s2Actor({
+      userId: 'pm-topic', memberOf: ['ws-yt'],
+      assignments: [{ workspace_id: 'ws-yt', workflow_id: topicWf.id, role: 'pm' }],
+    });
+    const prodPm = s2Actor({
+      userId: 'pm-prod', memberOf: ['ws-yt'],
+      assignments: [{ workspace_id: 'ws-yt', workflow_id: prodWf.id, role: 'pm' }],
+    });
+    return { db, topicWf, prodWf, topicPm, prodPm };
+  };
+
+  await ok('S5: merged/archived Project rejects new tickets with 409 project_archived (decision 7)', async () => {
+    const { db, topicWf, topicPm } = s5MergedYouTube();
+    // Even a member of the archived Project's default Workspace
+    // cannot file there; the refusal names the canonical Project.
+    const archivedMember = s2Actor({
+      userId: 'pm-topic', memberOf: ['ws-yt', 'ws-topic-old'],
+      assignments: [{ workspace_id: 'ws-yt', workflow_id: topicWf.id, role: 'pm' }],
+    });
+    const denied = await tickets.createTicket(db, {
+      actorId: 'pm-topic', actorRoles: ['pm'], title: 'Late selection', description: 'Goal.',
+      projectId: 'proj-topic-old', workflowId: topicWf.id, actor: archivedMember,
+    });
+    assert.deepEqual([denied.ok, denied.status, denied.error], [false, 409, 'project_archived']);
+    assert.match(denied.message, /proj-yt/, 'message names the canonical project');
+    assert.equal(db.tickets.filter((t) => t.title === 'Late selection').length, 0, 'nothing created');
+    // The canonical Project takes the same ticket in its Workspace.
+    const filed = await tickets.createTicket(db, {
+      actorId: 'pm-topic', actorRoles: ['pm'], title: 'Selection', description: 'Goal.',
+      projectId: 'proj-yt', workflowId: topicWf.id, actor: topicPm,
+    });
+    assert.equal(filed.ok, true, JSON.stringify(filed));
+    assert.equal(filed.ticket.workspace_id, 'ws-yt');
+    assert.equal(filed.ticket.handoff_from_ticket_id, null);
+  });
+
+  await ok('S5: handoff link lets the source workflow PM file the linked ticket in the same Workspace', async () => {
+    const { db, topicWf, prodWf, topicPm, prodPm } = s5MergedYouTube();
+    const selection = db.seedTicket({
+      id: 't-selection', status: 'handoff', project_id: 'proj-yt', workspace_id: 'ws-yt', workflow_id: topicWf.id,
+    });
+    // Unlinked cross-workflow creation stays refused (S2 rule).
+    const unlinked = await tickets.createTicket(db, {
+      actorId: 'pm-topic', actorRoles: ['pm'], title: 'Production', description: 'Goal.',
+      projectId: 'proj-yt', workflowId: prodWf.id, actor: topicPm,
+    });
+    assert.deepEqual([unlinked.ok, unlinked.status, unlinked.error], [false, 403, 'wrong_role']);
+    // Linked handoff creation succeeds, lands in the same
+    // Workspace, and stores the link feedback reads back.
+    const handoff = await tickets.createTicket(db, {
+      actorId: 'pm-topic', actorRoles: ['pm'], title: 'Production', description: 'Goal.',
+      projectId: 'proj-yt', workflowId: prodWf.id, handoffFromTicketId: selection.id, actor: topicPm,
+    });
+    assert.equal(handoff.ok, true, JSON.stringify(handoff));
+    assert.equal(handoff.ticket.workspace_id, 'ws-yt');
+    assert.equal(handoff.ticket.handoff_from_ticket_id, selection.id);
+    assert.equal(handoff.ticket.status, 'topic_selection');
+    // The link grants no acting rights: the Topic PM still cannot
+    // claim the production ticket; the Production PM can.
+    const crossClaim = await tickets.claimTicket(db, handoff.ticket.id, {
+      actorId: 'pm-topic', actorRoles: ['pm'], actor: topicPm,
+    });
+    assert.deepEqual([crossClaim.ok, crossClaim.status, crossClaim.error], [false, 403, 'wrong_role']);
+    const ownClaim = await tickets.claimTicket(db, handoff.ticket.id, {
+      actorId: 'pm-prod', actorRoles: ['pm'], actor: prodPm,
+    });
+    assert.equal(ownClaim.ok, true, JSON.stringify(ownClaim));
+  });
+
+  await ok('S5: handoff guards — invisible source, foreign Workspace source, no source PM slot', async () => {
+    const { db, topicWf, prodWf, topicPm } = s5MergedYouTube();
+    db.seedTicket({
+      id: 't-foreign', status: 'handoff', project_id: 'proj-topic-old', workspace_id: 'ws-topic-old', workflow_id: topicWf.id,
+    });
+    const selection = db.seedTicket({
+      id: 't-selection', status: 'handoff', project_id: 'proj-yt', workspace_id: 'ws-yt', workflow_id: topicWf.id,
+    });
+    // Source in a Workspace the actor cannot see: same answer as a
+    // source that does not exist.
+    for (const sourceId of ['t-foreign', 't-missing']) {
+      const denied = await tickets.createTicket(db, {
+        actorId: 'pm-topic', actorRoles: ['pm'], title: 'Production', description: 'Goal.',
+        projectId: 'proj-yt', workflowId: prodWf.id, handoffFromTicketId: sourceId, actor: topicPm,
+      });
+      assert.deepEqual([denied.ok, denied.status, denied.error], [false, 400, 'unknown_handoff_ticket'], sourceId);
+    }
+    // Visible source in another Workspace (member of both, filing
+    // into the canonical one): the handoff must stay in-Workspace.
+    const bothMember = s2Actor({
+      userId: 'pm-topic', memberOf: ['ws-yt', 'ws-topic-old'],
+      assignments: [{ workspace_id: 'ws-yt', workflow_id: topicWf.id, role: 'pm' }],
+    });
+    const mismatch = await tickets.createTicket(db, {
+      actorId: 'pm-topic', actorRoles: ['pm'], title: 'Production', description: 'Goal.',
+      projectId: 'proj-yt', workflowId: prodWf.id, handoffFromTicketId: 't-foreign', actor: bothMember,
+    });
+    assert.deepEqual([mismatch.ok, mismatch.status, mismatch.error], [false, 400, 'handoff_workspace_mismatch']);
+    // A member with the pm account role but no source-workflow PM
+    // slot cannot use the link as a skeleton key.
+    const slotless = s2Actor({ userId: 'pm-other', memberOf: ['ws-yt'], assignments: [] });
+    const noSlot = await tickets.createTicket(db, {
+      actorId: 'pm-other', actorRoles: ['pm'], title: 'Production', description: 'Goal.',
+      projectId: 'proj-yt', workflowId: prodWf.id, handoffFromTicketId: selection.id, actor: slotless,
+    });
+    assert.deepEqual([noSlot.ok, noSlot.status, noSlot.error], [false, 403, 'wrong_role']);
+    assert.equal(db.tickets.filter((t) => t.title === 'Production').length, 0, 'nothing created by refused handoffs');
   });
 
   console.log(`\n${passed} ticket service tests passed.`);
