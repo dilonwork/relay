@@ -1696,6 +1696,83 @@ async function main() {
     );
   });
 
+
+  // ---- S2 Workspace enforcement (ticket fdc8d948) ----------------
+  const s2Actor = ({ userId = 'admin-1', memberOf = [], keyWorkspaceId = null, authType = 'session' } = {}) => ({
+    user_id: userId,
+    memberships: memberOf.map((id) => ({ workspace_id: id, project_id: 'proj-x', name: 'Default', is_default: true })),
+    role_assignments: [],
+    key_workspace_id: keyWorkspaceId,
+    auth_type: authType,
+  });
+
+  await ok('S2: admin package and key rotation require default-Workspace membership; rotated key is scoped', async () => {
+    const db = new FakeDb();
+    const project = db.seedProject('Acme Support', 'external');
+    const agent = await auth.createAgent(db, {
+      username: 'acme-support-engineer', displayName: 'Acme Support Engineer', role: 'engineer', projectId: project.id,
+    });
+    assert.equal(agent.ok, true, JSON.stringify(agent));
+    const workspace = db.workspaces.find((w) => w.project_id === project.id && w.is_default);
+    assert.ok(workspace, 'default Workspace exists');
+    // Non-member admin: the package (agent + masked key) and
+    // rotation answer like a missing Project — no break-glass.
+    const outsider = s2Actor({ memberOf: [] });
+    const deniedPkg = await onboarding.getOnboardingPackage(db, { projectId: project.id, role: 'engineer', actor: outsider });
+    assert.deepEqual([deniedPkg.ok, deniedPkg.status, deniedPkg.error], [false, 404, 'project_not_found']);
+    const deniedRotate = await onboarding.rotateOnboardingKey(db, { projectId: project.id, role: 'engineer', actorId: 'admin-1', actor: outsider });
+    assert.deepEqual([deniedRotate.ok, deniedRotate.status, deniedRotate.error], [false, 404, 'project_not_found']);
+    // Member admin (Dylan's session is in every default Workspace):
+    // package reads, rotation works, and the fresh key is scoped to
+    // the default Workspace so the agent keeps reaching its data.
+    const member = s2Actor({ memberOf: [workspace.id] });
+    const pkg = await onboarding.getOnboardingPackage(db, { projectId: project.id, role: 'engineer', actor: member });
+    assert.equal(pkg.ok, true, JSON.stringify(pkg));
+    const rotated = await onboarding.rotateOnboardingKey(db, { projectId: project.id, role: 'engineer', actorId: agent.user.id, actor: member });
+    assert.equal(rotated.ok, true, JSON.stringify(rotated));
+    const freshKey = db.apiKeys.find((k) => k.user_id === agent.user.id && !k.revoked_at);
+    assert.equal(freshKey.workspace_id, workspace.id, 'rotated key scoped to the default Workspace');
+  });
+
+  await ok('S2: own onboarding requires Workspace membership; a key scoped elsewhere is out of scope', async () => {
+    const db = new FakeDb();
+    const project = db.seedProject('Acme Support', 'external');
+    const agent = await auth.createAgent(db, {
+      username: 'acme-support-engineer', displayName: 'Acme Support Engineer', role: 'engineer', projectId: project.id,
+    });
+    assert.equal(agent.ok, true, JSON.stringify(agent));
+    const workspace = db.workspaces.find((w) => w.project_id === project.id && w.is_default);
+    const actorUser = db.users.find((u) => u.id === agent.user.id);
+    const membership = [{ workspace_id: workspace.id, project_id: project.id, name: 'Default', is_default: true }];
+    // Assigned to the Project but member of no Workspace: refused.
+    const noMembership = {
+      user_id: agent.user.id, memberships: [], role_assignments: [],
+      key_workspace_id: null, auth_type: 'session',
+    };
+    const denied = await onboarding.getOwnOnboardingPackage(db, {
+      actor: actorUser, actorContext: noMembership, projectId: project.id, role: 'engineer',
+    });
+    assert.deepEqual([denied.ok, denied.status, denied.error], [false, 403, 'out_of_scope']);
+    // Key scoped to another Workspace: refused even as a member.
+    const scopedElsewhere = {
+      user_id: agent.user.id, memberships: membership, role_assignments: [],
+      key_workspace_id: 'ws-elsewhere', auth_type: 'api_key',
+    };
+    const deniedScoped = await onboarding.getOwnOnboardingPackage(db, {
+      actor: actorUser, actorContext: scopedElsewhere, projectId: project.id, role: 'engineer',
+    });
+    assert.equal(deniedScoped.status, 403);
+    // Duty shape — member, key scoped to the default Workspace: reads.
+    const duty = {
+      user_id: agent.user.id, memberships: membership, role_assignments: [],
+      key_workspace_id: workspace.id, auth_type: 'api_key',
+    };
+    const own = await onboarding.getOwnOnboardingPackage(db, {
+      actor: actorUser, actorContext: duty, projectId: project.id, role: 'engineer',
+    });
+    assert.equal(own.ok, true, JSON.stringify(own));
+  });
+
   console.log(`\n${passed} onboarding package tests passed.`);
 }
 

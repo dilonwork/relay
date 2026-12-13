@@ -365,6 +365,18 @@ async function main() {
     });
     assert.equal(admin.ok, true, JSON.stringify(admin));
     const adminFullKey = admin.key;
+    // Workspace enforcement (ticket fdc8d948, S2): the admin
+    // onboarding package and key rotation require membership in
+    // the Project's default Workspace, and a scoped key reaches
+    // only its Workspace — so the seeded admin agent is a member
+    // of Acme's default Workspace with its key scoped there, the
+    // state a provisioned admin agent would be in. (Dylan's human
+    // admin session is a member of every default Workspace.)
+    const acmeWorkspace = db.workspaces.find((w) => w.project_id === acme.id && w.is_default);
+    assert.ok(acmeWorkspace, 'Acme default Workspace exists');
+    db.workspaceMembers.push({ workspace_id: acmeWorkspace.id, user_id: admin.user.id });
+    const adminKeyRow = db.apiKeys.find((k) => k.user_id === admin.user.id);
+    adminKeyRow.workspace_id = acmeWorkspace.id;
 
     const engineerFullKey = engineerKey.key.key;
     const engineerPrefix = engineerKey.key.key_prefix;

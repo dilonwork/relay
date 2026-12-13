@@ -64,6 +64,20 @@ class FakeDb {
     if (sql === 'SELECT COUNT(*) AS count FROM ticket_transitions') {
       return { rows: [{ count: String(this.transitions.length) }] };
     }
+    // S2 actor-filtered overview (ticket fdc8d948): ticket rows
+    // with their Workspace, transition ticket ids, and a wider
+    // recent window the service filters down to visible tickets.
+    if (sql === 'SELECT id, status, workspace_id FROM tickets') {
+      return { rows: this.tickets.map((t) => ({ id: t.id, status: t.status, workspace_id: t.workspace_id ?? null })) };
+    }
+    if (sql === 'SELECT ticket_id FROM ticket_transitions') {
+      return { rows: this.transitions.map((t) => ({ ticket_id: t.ticket_id })) };
+    }
+    if (sql === 'SELECT * FROM ticket_transitions ORDER BY created_at DESC, id DESC LIMIT 200') {
+      const sorted = [...this.transitions].sort((a, b) =>
+        b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id));
+      return { rows: sorted.slice(0, 200).map((t) => ({ ...t })) };
+    }
     if (sql === 'SELECT * FROM ticket_transitions ORDER BY created_at DESC, id DESC LIMIT 10') {
       const sorted = [...this.transitions].sort((a, b) =>
         b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id));
@@ -244,6 +258,48 @@ async function main() {
       throw new Error('unreachable');
     };
     await assert.rejects(admin.getOverview(db), /Database health check failed/);
+  });
+
+
+  await ok('S2: overview aggregates, recent transitions and onboarding sync count visible Workspaces only', async () => {
+    const db = seedDb();
+    // t-1/t-2 in ws-a, t-3/t-4 in ws-b; all 12 seeded transitions
+    // belong to t-2 (ws-a). Add newer transitions on a ws-b ticket:
+    // they must neither appear in recent nor push visible rows out.
+    db.tickets[0].workspace_id = 'ws-a';
+    db.tickets[1].workspace_id = 'ws-a';
+    db.tickets[2].workspace_id = 'ws-b';
+    db.tickets[3].workspace_id = 'ws-b';
+    for (let i = 0; i < 5; i++) {
+      db.transitions.push({
+        id: `tr-b${i}`, ticket_id: 't-3', actor_id: 'u-2', actor_role: 'engineer',
+        from_status: 'pending_dev', to_status: 'in_dev', reason: '', artifacts: [],
+        result: 'applied', created_at: `2026-11-12T00:0${i}:00.000Z`,
+      });
+    }
+    db.syncRows = [
+      { project_id: 'proj-1', user_id: 'u-2', role: 'engineer', synced_version: null, synced_at: null },
+      { project_id: 'proj-2', user_id: 'u-2', role: 'engineer', synced_version: null, synced_at: null },
+    ];
+    const memberA = {
+      user_id: 'u-1',
+      memberships: [{ workspace_id: 'ws-a', project_id: 'proj-1', name: 'Default', is_default: true }],
+      role_assignments: [], key_workspace_id: null, auth_type: 'session',
+    };
+    const overview = await admin.getOverview(db, memberA);
+    assert.equal(overview.tickets.total, 2, 'only ws-a tickets counted');
+    assert.deepEqual(overview.tickets.byStatus, { requirement: 1, in_dev: 1 });
+    assert.equal(overview.transitions.total, 12, 'ws-b transitions not counted');
+    assert.ok(overview.transitions.recent.every((t) => t.ticket_id === 't-2'), 'recent shows visible tickets only');
+    assert.deepEqual(
+      overview.onboarding_sync.projects.map((p) => p.project.id),
+      ['proj-1'],
+      'sync section lists only Projects the actor belongs to',
+    );
+    // No actor (internal caller): full overview, as before S2.
+    const full = await admin.getOverview(db);
+    assert.equal(full.tickets.total, 4);
+    assert.equal(full.transitions.total, 17);
   });
 
   console.log(`\n${passed} admin overview tests passed.`);

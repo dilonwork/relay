@@ -235,9 +235,8 @@ async function createUser(db, { username, password, displayName, roles, kind, pr
 // workspaceId (ticket f9f34724, S1): the Workspace the key is
 // scoped to (api_keys.workspace_id). A scoped key restricts its
 // actor to that Workspace even if the user is a member of several
-// (enforced in S2). Omitted, the key is legacy-unscoped (NULL)
-// until the migration 036 backfill scopes it to the default
-// Workspace of the owner's project on the next startup.
+// (enforced since S2, ticket fdc8d948). Omitted, createApiKey
+// scopes the key to the default Workspace of the owner's project.
 async function createAgentTx(client, { username, displayName, role, roles, projectId, skipKey, createdBy, workspaceId }) {
   // Accept either the legacy single `role` (external project creation)
   // or the `roles` array (Admin create-agent form). No validation here:
@@ -560,8 +559,14 @@ async function createApiKey(db, { userId, name, createdBy, workspaceId }) {
   }
   // workspaceId (ticket f9f34724, S1): the Workspace this key is
   // scoped to. When provided, the Workspace must exist (a clean
-  // 400 beats the FK's 500); omitted, the key is legacy-unscoped
-  // until the migration 036 backfill scopes it on the next startup.
+  // 400 beats the FK's 500). Omitted, the key is scoped to the
+  // default Workspace of the owner's project (ticket fdc8d948,
+  // S2): since S2 a NULL-scope key reaches legacy-unscoped data
+  // only, so an admin-issued or rotated key for a project agent
+  // must not come out unscoped and lock the agent out of its own
+  // Workspace until the next backfill. An owner with no project
+  // (or a Project with no default Workspace yet) still gets a
+  // legacy-unscoped key, exactly as the backfill would leave it.
   let scopeWorkspaceId = null;
   if (workspaceId !== undefined && workspaceId !== null && String(workspaceId).trim() !== '') {
     const workspace = await workspaces.getWorkspace(db, String(workspaceId).trim());
@@ -569,6 +574,9 @@ async function createApiKey(db, { userId, name, createdBy, workspaceId }) {
       return { ok: false, status: 400, error: 'unknown_workspace', message: `Unknown workspace: ${String(workspaceId).trim()}.` };
     }
     scopeWorkspaceId = workspace.id;
+  } else if (user.project_id) {
+    const workspace = await workspaces.defaultWorkspaceForProject(db, user.project_id);
+    scopeWorkspaceId = workspace ? workspace.id : null;
   }
   const fullKey = newApiKey();
   const { rows } = await db.query(
@@ -692,18 +700,20 @@ function parseApiKey(req) {
 }
 
 // Resolve the Workspace actor context without ever failing
-// authentication (ticket f9f34724, S1). The context is additive in
-// S1 — nothing enforces it yet — so a resolution failure must not
-// change auth behavior: initDb() is not awaited and the server
-// listens immediately, so while migration 036 has not finished (or
-// if it failed) the Workspace tables may not exist, and a valid
-// session or API key must still authenticate exactly as it did
-// before S1. On failure this degrades to empty memberships and
-// role assignments, keeps the key's Workspace scope, and logs the
-// error so the missing tables stay visible in the server log.
-async function resolveActorContextOrDegraded(db, user, keyWorkspaceId) {
+// authentication (ticket f9f34724, S1). initDb() is not awaited
+// and the server listens immediately, so while migration 036 has
+// not finished (or if it failed) the Workspace tables may not
+// exist, and a valid session or API key must still authenticate
+// exactly as it did before S1. On failure this degrades to empty
+// memberships and role assignments, keeps the key's Workspace
+// scope, and logs the error so the missing tables stay visible in
+// the server log. The degraded flag (ticket fdc8d948, S2) marks
+// memberships as unknown rather than known-empty, so enforcement
+// can let a scoped key keep its Workspace through the migration
+// window while a session fails closed to legacy data.
+async function resolveActorContextOrDegraded(db, user, keyWorkspaceId, authType) {
   try {
-    return await workspaces.resolveActorContext(db, user, keyWorkspaceId);
+    return await workspaces.resolveActorContext(db, user, keyWorkspaceId, authType);
   } catch (err) {
     console.error('Actor context resolution failed; continuing with an empty Workspace context:', err.message);
     return {
@@ -711,6 +721,8 @@ async function resolveActorContextOrDegraded(db, user, keyWorkspaceId) {
       memberships: [],
       role_assignments: [],
       key_workspace_id: keyWorkspaceId || null,
+      auth_type: authType || null,
+      degraded: true,
     };
   }
 }
@@ -719,20 +731,21 @@ async function resolveActorContextOrDegraded(db, user, keyWorkspaceId) {
 // credential resolves to the same user and roles; downstream role and
 // self-work checks cannot tell which one was used. The result also
 // carries the actor context (ticket f9f34724, S1): Workspace
-// memberships, workflow-scoped role assignments, and the API key's
-// Workspace scope (null for a session or a legacy-unscoped key).
-// S1 exposes the context without enforcing it; S2 enforces. Actor
-// resolution degrades gracefully (see above) so S1 cannot turn a
-// missing Workspace table into a global auth failure.
+// memberships, workflow-scoped role assignments, the API key's
+// Workspace scope (null for a session or a legacy-unscoped key),
+// and the auth type S2 enforcement needs to tell a legacy-unscoped
+// key from a session (ticket fdc8d948). Actor resolution degrades
+// gracefully (see above) so a missing Workspace table cannot turn
+// into a global auth failure.
 async function authenticateAny(db, req) {
   const sessionUser = await authenticate(db, parseBearerToken(req));
   if (sessionUser) {
-    const actor = await resolveActorContextOrDegraded(db, sessionUser, null);
+    const actor = await resolveActorContextOrDegraded(db, sessionUser, null, 'session');
     return { user: sessionUser, authType: 'session', actor };
   }
   const record = await authenticateApiKeyRecord(db, parseApiKey(req));
   if (record) {
-    const actor = await resolveActorContextOrDegraded(db, record.user, record.keyWorkspaceId);
+    const actor = await resolveActorContextOrDegraded(db, record.user, record.keyWorkspaceId, 'api_key');
     return { user: record.user, authType: 'api_key', actor };
   }
   return null;
@@ -743,7 +756,7 @@ async function authenticateAny(db, req) {
 // ('session' | 'api_key'), req.token (session token, or null when the
 // caller authenticated with an API key) and req.actor (the Workspace
 // actor context: memberships, workflow-scoped role assignments, key
-// scope — exposed in S1, enforced in S2).
+// scope, auth type — exposed in S1, enforced in S2).
 function requireAuth(db) {
   return async (req, res, next) => {
     try {

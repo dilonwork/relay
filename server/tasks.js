@@ -19,6 +19,7 @@
 // endpoint in v1. List order is sort_order ASC, created_at ASC,
 // id ASC.
 const sm = require('./stateMachine');
+const workspaces = require('./workspaces');
 
 const TASK_STATUSES = ['Pending', 'In Progress', 'Completed'];
 
@@ -53,14 +54,23 @@ function scopeError(ticket, actorRoles, assignedProjectId) {
   return { ok: false, status: 403, error: scope.error, message: scope.message };
 }
 
+// Workspace visibility (ticket fdc8d948, S2): Tasks inherit the
+// parent ticket's Workspace, so a ticket in a Workspace the actor
+// cannot see answers exactly like a nonexistent ticket — 404,
+// never 403 (locked decision 4). Checked before the project-scope
+// 403 so nothing about the ticket leaks.
+function ticketVisible(ticket, actor) {
+  return !!ticket && workspaces.rowVisibleTo(actor, ticket);
+}
+
 // List the Tasks of one ticket, in list order. Anyone who can read
 // the ticket may read its Tasks.
-async function listTasks(db, ticketId, { actorId, actorRoles, assignedProjectId }) {
+async function listTasks(db, ticketId, { actorId, actorRoles, assignedProjectId, actor }) {
   if (badActor(actorId, actorRoles)) {
     return { ok: false, status: 400, error: 'bad_request', message: 'actor_id and actor roles are required.' };
   }
   const ticket = await getTicket(db, ticketId);
-  if (!ticket) {
+  if (!ticketVisible(ticket, actor)) {
     return { ok: false, status: 404, error: 'ticket_not_found', message: 'Ticket not found.' };
   }
   const scope = scopeError(ticket, actorRoles, assignedProjectId);
@@ -74,7 +84,7 @@ async function listTasks(db, ticketId, { actorId, actorRoles, assignedProjectId 
 
 // Create a Task on a ticket. Leader only; status starts Pending and
 // sort_order is server-assigned (one past the ticket's current max).
-async function createTask(db, ticketId, { actorId, actorRoles, title, assignedProjectId }) {
+async function createTask(db, ticketId, { actorId, actorRoles, title, assignedProjectId, actor }) {
   if (badActor(actorId, actorRoles)) {
     return { ok: false, status: 400, error: 'bad_request', message: 'actor_id and actor roles are required.' };
   }
@@ -82,7 +92,7 @@ async function createTask(db, ticketId, { actorId, actorRoles, title, assignedPr
     return { ok: false, status: 403, error: 'wrong_role', message: 'Only the leader may create Tasks.' };
   }
   const ticket = await getTicket(db, ticketId);
-  if (!ticket) {
+  if (!ticketVisible(ticket, actor)) {
     return { ok: false, status: 404, error: 'ticket_not_found', message: 'Ticket not found.' };
   }
   const scope = scopeError(ticket, actorRoles, assignedProjectId);
@@ -111,7 +121,7 @@ async function createTask(db, ticketId, { actorId, actorRoles, title, assignedPr
 // Update a Task's title and/or status. Title is leader-only; status
 // is leader or engineer. A request that changes the title as a
 // non-leader answers 403 even when it also changes the status.
-async function updateTask(db, taskId, { actorId, actorRoles, title, status, assignedProjectId }) {
+async function updateTask(db, taskId, { actorId, actorRoles, title, status, assignedProjectId, actor }) {
   if (badActor(actorId, actorRoles)) {
     return { ok: false, status: 400, error: 'bad_request', message: 'actor_id and actor roles are required.' };
   }
@@ -140,6 +150,9 @@ async function updateTask(db, taskId, { actorId, actorRoles, title, status, assi
   // assigned caller may only touch Tasks of their own project's
   // tickets.
   const ticket = await getTicket(db, task.ticket_id);
+  if (ticket && !ticketVisible(ticket, actor)) {
+    return { ok: false, status: 404, error: 'task_not_found', message: 'Task not found.' };
+  }
   if (ticket) {
     const scope = scopeError(ticket, actorRoles, assignedProjectId);
     if (scope) return scope;
@@ -173,7 +186,7 @@ async function updateTask(db, taskId, { actorId, actorRoles, title, status, assi
 // Delete a Task. Leader only. Deleting a ticket removes its Tasks
 // via the ON DELETE CASCADE foreign key — no application code does
 // that (migration 025).
-async function deleteTask(db, taskId, { actorId, actorRoles, assignedProjectId }) {
+async function deleteTask(db, taskId, { actorId, actorRoles, assignedProjectId, actor }) {
   if (badActor(actorId, actorRoles)) {
     return { ok: false, status: 400, error: 'bad_request', message: 'actor_id and actor roles are required.' };
   }
@@ -185,6 +198,9 @@ async function deleteTask(db, taskId, { actorId, actorRoles, assignedProjectId }
     return { ok: false, status: 404, error: 'task_not_found', message: 'Task not found.' };
   }
   const ticket = await getTicket(db, task.ticket_id);
+  if (ticket && !ticketVisible(ticket, actor)) {
+    return { ok: false, status: 404, error: 'task_not_found', message: 'Task not found.' };
+  }
   if (ticket) {
     const scope = scopeError(ticket, actorRoles, assignedProjectId);
     if (scope) return scope;

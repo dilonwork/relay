@@ -2432,3 +2432,193 @@ WHERE k.revoked_at IS NULL AND k.workspace_id IS NULL AND u.project_id IS NULL;
 - Fake-DB workspace handlers added to `apikeys.test.js`,
   `onboarding.test.js` and `operatingRules.test.js` (their fakes meet
   the new provisioning/context queries); no assertions changed there.
+
+## 46. Workspace Enforcement: Visibility and Workflow-Scoped Roles on Every Endpoint (S2)
+
+Ticket fdc8d948, S2 of the Workspace chain (S1 is ch. 45). S1 was
+behavior-preserving; S2 turns the actor context into enforcement.
+The locked decisions from the Leader decomposition are implemented
+as written; where S2 had to interpret, the interpretation is stated
+here so review can challenge it in one place.
+
+### The visibility predicate
+
+One predicate decides everything, in `server/workspaces.js`:
+`visibleWorkspaceIds(actor)` returns the set of Workspaces the
+authenticated actor may see, and `rowVisibleTo(actor, row)` applies
+it to a ticket/document row.
+
+- Session actor: every Workspace they are a member of.
+- Scoped API key: only its scoped Workspace, and only while its
+  owner remains a member — membership revoked after issue empties
+  the set (decision 6: a key scoped to Workspace A cannot read or
+  act in Workspace B even if its user belongs to both).
+- Legacy NULL-scope API key: no Workspace data at all, only
+  legacy-unscoped rows (decision 6).
+- Legacy rows (`workspace_id IS NULL`, i.e. NULL-project
+  tickets/documents) stay visible to every authenticated actor,
+  including scoped keys (decision 1: today's visibility). This is
+  the one place a scoped key reaches outside its Workspace; the
+  alternative would hide every legacy ticket from all duty agents
+  and let a PM file an uncategorized ticket it then cannot read.
+- Degraded actor context (Workspace tables missing, the S1
+  migration window): memberships are unknown, not known-empty. A
+  scoped key keeps its scope — the key row itself names it — so
+  duty keys keep working through the window; a session has no such
+  anchor and fails closed to legacy-unscoped data. Authentication
+  itself never fails (ch. 45).
+- No actor (`undefined`): no enforcement. HTTP routes always pass
+  `req.actor`; internal callers and pre-S2 service tests that omit
+  it keep prior behavior, the same convention as a null
+  `assignedProjectId` skipping project-scope checks. The live HTTP
+  surface always enforces.
+
+Rows outside the visible set are indistinguishable from nonexistent
+rows: direct-ID access answers the same 404 (`ticket_not_found`,
+`document_not_found`, `task_not_found`, `workflow_not_found`,
+`project_not_found`, `workspace_not_found`) as a missing id, never
+403 (decision 4), and writes no audit/history row — an audit row
+would tell the Workspace's members someone probed their ticket.
+List, queue, search, count, Gantt and aggregate responses exclude
+other Workspaces entirely, with no existence or count leakage.
+Search and Gantt are frontend views over `GET /api/tickets`; the
+server list filter is the enforcement point. A non-member
+maintainer/admin gets the same 404 as anyone else — no break-glass
+(decision 3). Human admins are backfilled into every default
+Workspace (S1), so Dylan's session is unaffected.
+
+### Workflow-scoped role gate
+
+Claim, transition, plan update and ticket creation require, on top
+of membership, the role assignment `(workspace_id, workflow_id,
+role)` for the role the action needs in the ticket's workflow
+(`checkScopedRole`). The ticket's effective workflow is its own
+`workflow_id`, else its Project's chosen workflow — matching
+role-map resolution and the S1 backfill's owned-plus-chosen set.
+The Topic Selection PM therefore cannot claim, transition or create
+as the Video Production PM, and vice versa; both directions are
+tested for all three actions. Refusal is 403 `wrong_role` — the
+ticket is visible, the scoped role is what is missing.
+
+Three fallbacks keep the gate from locking out flows S1 could not
+provision, and each is deliberate:
+
+- Legacy ticket (no Workspace): account role decides, as today.
+- No effective workflow (built-in flow, Project chose none): there
+  is no workflow row to scope against, so membership plus account
+  role decide.
+- Workflow never provisioned into the Workspace (no assignment
+  rows at all for the pair — e.g. a global Prototype workflow used
+  inside a Project, whose assignments the S1 backfill did not
+  cover): membership plus account role decide. Once S3/S4 provision
+  assignments for the pair, the scoped gate bites. Visibility and
+  the 404 rule apply regardless of fallback.
+
+### Creation resolution (decision 1)
+
+Ticket and document creation resolve the Workspace through
+`resolveCreationWorkspace`. An explicit `workspace_id` must exist,
+match the named Project if one is supplied, and be in the actor's
+visible set; it may imply its Project when `project_id` is omitted.
+Project-only creation files into the Project's default Workspace
+when the actor can see it. Non-member, nonexistent Workspace and
+Project mismatch are one identical 404 `workspace_not_found`. A
+Project with no default Workspace fails closed with 404 for an
+enforcing actor rather than filing private work as legacy. No
+Project and no Workspace stays legacy. Agent document upload
+anchors on a visible in-progress ticket and the document lands in
+the anchor ticket's Workspace. Assigning a ticket to a Project
+requires visibility of the ticket and membership in the target
+default Workspace. A prototype/parent document the actor cannot
+see reads as unknown (`unknown_document` /
+`unknown_parent_document`), the same as a missing one.
+
+Interim consequence, until S5 merges YouTube into one Project: the
+Topic Selection PM is not a member of the Video Production default
+Workspace, so handoff creation of the production ticket by the
+Topic PM is refused. The Video Production PM creating it, or an
+administrator adding membership directly in the database, are the
+workarounds; there is no membership UI until S4.
+
+### Endpoint coverage
+
+Enforced with `req.actor`: tickets list/detail/transitions
+read+write/claim/create/plan/project-patch, tasks
+list/create/update/delete (parent-ticket visibility), queue,
+monitor stalled + reminded/escalated acknowledgement, documents
+list/detail/download/upload/delete, onboarding own package
+(membership in a Workspace of the Project; a scoped key only
+reaches its own Workspace's Project) and admin package + key
+rotation + agent pre-provisioning (default-Workspace membership),
+projects list (`ticket_count` counts visible tickets only),
+workflows list/detail/create/update/delete and active-workflow
+get/set, `/api/meta/transitions?workflow_id=`, and admin overview
+(ticket total, by-status, transition total, recent transitions and
+the onboarding-sync section all computed from visible tickets /
+member Projects only; recent fetches a 200-row window and keeps
+the first 10 visible so foreign activity cannot push visible rows
+out).
+
+Templates stay templates (decision 3 separates template rights
+from data access): Project list/detail remain visible with
+filtered counts (`agent_count` is provisioning metadata and stays
+unfiltered); global workflows are visible to everyone, Project
+workflows only to members of a Workspace of that Project, and
+creating/editing a Project workflow or setting the active workflow
+requires that membership. Unchanged by design: the public user
+directory (`/api/users`, ids/names only, no Workspace data),
+document categories (global), operating rules (static), and admin
+user/API-key management (account management) — except that keys
+issued without an explicit scope now default to the owner
+Project's default Workspace, because a NULL-scope key reaches
+legacy data only and an admin-issued or rotated duty key must not
+lock its agent out. Owners with no Project still get NULL-scope
+keys.
+
+Claim-block details redact blockers the actor cannot see: a hidden
+dependency or file-conflict blocker reports
+`{ id: 'hidden', status: 'hidden' }` (files `[]`) and the message
+names no id, status or files. `depends_on` ids on a visible ticket
+are not redacted — opaque references declared by someone with
+access. Queue and next-step display filter by visibility but still
+use account roles to decide claimability, so a member may see a
+queue item whose claim then refuses for a missing scoped
+assignment; that is a display wart, not a data leak.
+
+### Tests
+
+27 new tests (769 -> 796), all two-Workspace isolation in both
+directions where the ticket asks for it: `workspaces.test.js` +7
+(visible-set matrix incl. scoped/revoked/NULL-scope/degraded,
+legacy visibility, scoped-role provisioned refusal and fallbacks,
+creation resolution), `tickets.test.js` +7 (list/detail/history/
+queue isolation, cross-Workspace claim/transition/plan 404 with no
+history, scoped and NULL-scope keys, non-member maintainer,
+Topic-vs-Production PM both directions for claim/transition/
+create, creation resolution, claim-block redaction),
+`documents.test.js` +3, `projects.test.js` +2 (count leakage,
+assign gates), `onboarding.test.js` +2, `auth.test.js` +2 (key
+default scope, auth_type/degraded), `monitor.test.js` +1,
+`admin.test.js` +1, `workflows.test.js` +1, `tasks.test.js` +1.
+Existing fakes gained Workspace tables/handlers; one seed changed
+(`operatingRules.test.js`: the seeded admin agent is now a member
+of the Project default Workspace with its key scoped there, the
+state a provisioned admin agent is in — a NULL-scope admin key can
+no longer rotate keys, per decision 6). The full pre-S2 suite
+passes unchanged otherwise, which is the default-Workspace
+regression evidence: current Projects and duty agents keep
+working.
+
+### Known gaps deferred
+
+- S3: multi-workflow provisioning (assignments for every workflow a
+  Workspace uses, retiring the unprovisioned fallback) and version
+  pinning.
+- S4: Workspace/membership management UI/API; until then membership
+  changes are database operations, and the S1 backfill re-adding
+  members on startup makes removal non-durable.
+- S5: YouTube merge into one Project/Workspace, retiring the
+  interim handoff-creation refusal above.
+- Guest accounts: S1 backfilled project-assigned users into default
+  Workspaces; whether the read-only guest account should keep that
+  reach is a product decision, not changed here.

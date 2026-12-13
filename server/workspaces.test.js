@@ -143,10 +143,12 @@ class FakeDb {
       };
     }
     if (sql.startsWith('SELECT role FROM workspace_role_assignments')) {
+      // Two shapes: the S2 provisioned check (workspace + workflow,
+      // LIMIT 1) and a user-scoped lookup.
       return {
         rows: this.workspaceRoleAssignments
           .filter((a) => a.workspace_id === params[0] && a.workflow_id === params[1]
-            && a.user_id === params[2] && a.role === params[3])
+            && (params[2] === undefined || (a.user_id === params[2] && a.role === params[3])))
           .map((a) => ({ role: a.role })),
       };
     }
@@ -367,6 +369,149 @@ async function main() {
     assert.ok(result.problems.some((p) => p.includes('eng-1') && p.includes('not a member')));
     assert.ok(result.problems.some((p) => p.includes('k-unscoped')));
     assert.deepEqual(result.unmappable_keys, [], 'a project-owned unscoped key is a problem, not unmappable');
+  });
+
+
+  // ---- S2 enforcement helpers (ticket fdc8d948) ------------------
+  // Actor contexts are built by hand here, the shape resolveActorContext
+  // returns; HTTP routes pass req.actor, so these helpers are the
+  // single visibility/role predicate every endpoint shares.
+  const actorCtx = ({ userId = 'user-1', memberOf = [], assignments = [], keyWorkspaceId = null, authType = 'session', degraded = false } = {}) => ({
+    user_id: userId,
+    memberships: memberOf.map((id) => ({ workspace_id: id, project_id: `proj-${id}`, name: 'Default', is_default: true })),
+    role_assignments: assignments,
+    key_workspace_id: keyWorkspaceId,
+    auth_type: authType,
+    ...(degraded ? { degraded: true } : {}),
+  });
+
+  await ok('S2: visibleWorkspaceIds — session sees its memberships, no actor means no enforcement', () => {
+    assert.equal(workspaces.visibleWorkspaceIds(null), null);
+    assert.equal(workspaces.visibleWorkspaceIds(undefined), null);
+    assert.deepEqual([...workspaces.visibleWorkspaceIds(actorCtx({ memberOf: ['ws-a', 'ws-b'] }))].sort(), ['ws-a', 'ws-b']);
+    assert.deepEqual([...workspaces.visibleWorkspaceIds(actorCtx({ memberOf: [] }))], []);
+  });
+
+  await ok('S2: a scoped key reaches only its Workspace, even when its user belongs to both (decision 6)', () => {
+    const both = actorCtx({ memberOf: ['ws-a', 'ws-b'], keyWorkspaceId: 'ws-a', authType: 'api_key' });
+    assert.deepEqual([...workspaces.visibleWorkspaceIds(both)], ['ws-a']);
+    // Membership revoked after issue: the scope alone grants nothing.
+    const revoked = actorCtx({ memberOf: ['ws-b'], keyWorkspaceId: 'ws-a', authType: 'api_key' });
+    assert.deepEqual([...workspaces.visibleWorkspaceIds(revoked)], []);
+    // Legacy NULL-scope key: no Workspace data at all.
+    const legacyKey = actorCtx({ memberOf: ['ws-a'], keyWorkspaceId: null, authType: 'api_key' });
+    assert.deepEqual([...workspaces.visibleWorkspaceIds(legacyKey)], []);
+  });
+
+  await ok('S2: degraded actor context — scoped key keeps its scope, session fails closed to legacy', () => {
+    // Workspace tables missing (migration window): memberships are
+    // unknown, not known-empty. The key row itself names the scope,
+    // so duty keys keep working; a session has no such anchor.
+    const key = actorCtx({ memberOf: [], keyWorkspaceId: 'ws-a', authType: 'api_key', degraded: true });
+    assert.deepEqual([...workspaces.visibleWorkspaceIds(key)], ['ws-a']);
+    const session = actorCtx({ memberOf: [], authType: 'session', degraded: true });
+    assert.deepEqual([...workspaces.visibleWorkspaceIds(session)], []);
+  });
+
+  await ok('S2: legacy NULL-workspace rows stay visible to every authenticated actor (decision 1)', () => {
+    const legacy = { id: 't-legacy', workspace_id: null };
+    const inA = { id: 't-a', workspace_id: 'ws-a' };
+    const inB = { id: 't-b', workspace_id: 'ws-b' };
+    const scopedA = actorCtx({ memberOf: ['ws-a', 'ws-b'], keyWorkspaceId: 'ws-a', authType: 'api_key' });
+    const nullKey = actorCtx({ memberOf: ['ws-a'], keyWorkspaceId: null, authType: 'api_key' });
+    const outsider = actorCtx({ memberOf: [] });
+    assert.equal(workspaces.rowVisibleTo(scopedA, legacy), true);
+    assert.equal(workspaces.rowVisibleTo(scopedA, inA), true);
+    assert.equal(workspaces.rowVisibleTo(scopedA, inB), false);
+    assert.equal(workspaces.rowVisibleTo(nullKey, legacy), true);
+    assert.equal(workspaces.rowVisibleTo(nullKey, inA), false);
+    assert.equal(workspaces.rowVisibleTo(outsider, legacy), true);
+    assert.equal(workspaces.rowVisibleTo(outsider, inA), false);
+    assert.equal(workspaces.rowVisibleTo(null, inB), true, 'no actor: internal callers unchanged');
+    assert.deepEqual(
+      workspaces.filterVisible(scopedA, [legacy, inA, inB]).map((r) => r.id),
+      ['t-legacy', 't-a'],
+    );
+  });
+
+  await ok('S2: checkScopedRole requires the (workspace, workflow, role) assignment once provisioned', async () => {
+    const db = new FakeDb();
+    db.workspaceRoleAssignments.push(
+      { workspace_id: 'ws-a', workflow_id: 'wf-topic', user_id: 'pm-topic', role: 'pm' },
+      { workspace_id: 'ws-a', workflow_id: 'wf-prod', user_id: 'pm-prod', role: 'pm' },
+    );
+    const topicPm = actorCtx({
+      userId: 'pm-topic', memberOf: ['ws-a'],
+      assignments: [{ workspace_id: 'ws-a', workflow_id: 'wf-topic', role: 'pm' }],
+    });
+    const prodPm = actorCtx({
+      userId: 'pm-prod', memberOf: ['ws-a'],
+      assignments: [{ workspace_id: 'ws-a', workflow_id: 'wf-prod', role: 'pm' }],
+    });
+    // Each PM holds pm in exactly one workflow of the same Workspace:
+    // neither substitutes for the other.
+    assert.equal((await workspaces.checkScopedRole(db, topicPm, { workspaceId: 'ws-a', workflowId: 'wf-topic', role: 'pm' })).ok, true);
+    const cross = await workspaces.checkScopedRole(db, topicPm, { workspaceId: 'ws-a', workflowId: 'wf-prod', role: 'pm' });
+    assert.equal(cross.ok, false);
+    assert.equal(cross.status, 403);
+    assert.equal(cross.error, 'wrong_role');
+    assert.equal((await workspaces.checkScopedRole(db, prodPm, { workspaceId: 'ws-a', workflowId: 'wf-prod', role: 'pm' })).ok, true);
+    assert.equal((await workspaces.checkScopedRole(db, prodPm, { workspaceId: 'ws-a', workflowId: 'wf-topic', role: 'pm' })).ok, false);
+    // Right workflow, wrong role assignment.
+    assert.equal((await workspaces.checkScopedRole(db, topicPm, { workspaceId: 'ws-a', workflowId: 'wf-topic', role: 'leader' })).ok, false);
+  });
+
+  await ok('S2: checkScopedRole falls back to account role for legacy rows and unprovisioned workflows', async () => {
+    const db = new FakeDb();
+    const member = actorCtx({ memberOf: ['ws-a'], assignments: [] });
+    // Legacy ticket: no Workspace.
+    assert.equal((await workspaces.checkScopedRole(db, member, { workspaceId: null, workflowId: 'wf-x', role: 'pm' })).ok, true);
+    // Built-in flow with no workflow row to scope against.
+    assert.equal((await workspaces.checkScopedRole(db, member, { workspaceId: 'ws-a', workflowId: null, role: 'pm' })).ok, true);
+    // Workflow never provisioned into the Workspace (no assignment
+    // rows at all): membership + account role decide, so a flow the
+    // S1 backfill did not cover cannot lock every member out. Once
+    // S3/S4 provision assignments, the scoped gate applies.
+    assert.equal((await workspaces.checkScopedRole(db, member, { workspaceId: 'ws-a', workflowId: 'wf-global', role: 'pm' })).ok, true);
+    // No actor (internal caller): unchanged.
+    assert.equal((await workspaces.checkScopedRole(db, null, { workspaceId: 'ws-a', workflowId: 'wf-x', role: 'pm' })).ok, true);
+  });
+
+  await ok('S2: resolveCreationWorkspace — default, explicit, and existence-hiding rejections (decision 1)', async () => {
+    const db = new FakeDb();
+    db.seedWorkspace('ws-a', 'proj-a', true);
+    db.seedWorkspace('ws-a2', 'proj-a', false);
+    db.seedWorkspace('ws-b', 'proj-b', true);
+    const memberA = actorCtx({ memberOf: ['ws-a', 'ws-a2'] });
+    // Project only: resolves to the default Workspace for a member.
+    let r = await workspaces.resolveCreationWorkspace(db, memberA, { projectId: 'proj-a', workspaceId: null });
+    assert.deepEqual([r.ok, r.workspaceId, r.projectId], [true, 'ws-a', 'proj-a']);
+    // Explicit Workspace the actor belongs to; it implies its Project.
+    r = await workspaces.resolveCreationWorkspace(db, memberA, { projectId: null, workspaceId: 'ws-a2' });
+    assert.deepEqual([r.ok, r.workspaceId, r.projectId], [true, 'ws-a2', 'proj-a']);
+    // Non-member, nonexistent, and Project mismatch are the same 404.
+    const outsider = actorCtx({ memberOf: [] });
+    for (const args of [
+      { projectId: 'proj-b', workspaceId: null },
+      { projectId: null, workspaceId: 'ws-b' },
+      { projectId: null, workspaceId: 'ws-missing' },
+      { projectId: 'proj-b', workspaceId: 'ws-a' },
+    ]) {
+      const denied = await workspaces.resolveCreationWorkspace(db, memberA, args);
+      assert.deepEqual([denied.ok, denied.status, denied.error], [false, 404, 'workspace_not_found'], JSON.stringify(args));
+    }
+    const deniedOutsider = await workspaces.resolveCreationWorkspace(db, outsider, { projectId: 'proj-a', workspaceId: null });
+    assert.deepEqual([deniedOutsider.ok, deniedOutsider.status, deniedOutsider.error], [false, 404, 'workspace_not_found']);
+    // Scoped key: member of both, scoped to A — B is unreachable.
+    const scoped = actorCtx({ memberOf: ['ws-a', 'ws-b'], keyWorkspaceId: 'ws-a', authType: 'api_key' });
+    assert.equal((await workspaces.resolveCreationWorkspace(db, scoped, { projectId: 'proj-b', workspaceId: null })).status, 404);
+    assert.equal((await workspaces.resolveCreationWorkspace(db, scoped, { projectId: 'proj-a', workspaceId: null })).ok, true);
+    // Legacy creation (no Project, no Workspace) stays legacy.
+    r = await workspaces.resolveCreationWorkspace(db, memberA, { projectId: null, workspaceId: null });
+    assert.deepEqual([r.ok, r.workspaceId, r.projectId], [true, null, null]);
+    // No actor (internal caller): bookkeeping only, default resolved.
+    r = await workspaces.resolveCreationWorkspace(db, null, { projectId: 'proj-a', workspaceId: null });
+    assert.deepEqual([r.ok, r.workspaceId], [true, 'ws-a']);
   });
 
   console.log(`\n${passed} workspace service tests passed.`);

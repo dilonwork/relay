@@ -22,6 +22,7 @@
 const sm = require('./stateMachine');
 const workflows = require('./workflows');
 const onboarding = require('./onboarding');
+const workspaces = require('./workspaces');
 
 const SOURCES = ['project', 'oncall'];
 
@@ -139,17 +140,29 @@ function isDepSatisfied(dep, terminalByWorkflowId) {
 // ticket and the overlapping files. The message is human-readable and
 // names the blockers, so the UI can show it verbatim and the PM can
 // see what is blocked.
-function findClaimBlock(ticket, { depById, inProgress, terminalByWorkflowId }) {
+//
+// Workspace redaction (ticket fdc8d948, S2): a blocker in a
+// Workspace the actor cannot see still blocks — sequencing is real
+// either way — but its id, status and files are not the actor's to
+// read (locked decision 4, no existence leakage). Callers pass
+// hiddenIds (blockers outside the actor's visible set); those
+// entries report as 'hidden' with no files, and the message says a
+// ticket in another Workspace blocks, nothing more.
+function findClaimBlock(ticket, { depById, inProgress, terminalByWorkflowId }, { hiddenIds } = {}) {
+  const hidden = hiddenIds || new Set();
   const deps = Array.isArray(ticket.depends_on) ? ticket.depends_on : [];
   const unmet = [];
   for (const id of deps) {
     const dep = depById.get(id);
     if (!dep || !isDepSatisfied(dep, terminalByWorkflowId)) {
-      unmet.push({ id, status: dep ? dep.status : 'missing' });
+      if (dep && hidden.has(id)) unmet.push({ id: 'hidden', status: 'hidden' });
+      else unmet.push({ id, status: dep ? dep.status : 'missing' });
     }
   }
   if (unmet.length > 0) {
-    const names = unmet.map((d) => `${shortTicketId(d.id)} (${d.status})`).join(', ');
+    const names = unmet
+      .map((d) => (d.id === 'hidden' ? 'a ticket in another Workspace' : `${shortTicketId(d.id)} (${d.status})`))
+      .join(', ');
     return {
       error: 'dependency_unmet',
       message: `Cannot claim yet: depends on ${names} — not in a terminal state.`,
@@ -163,12 +176,15 @@ function findClaimBlock(ticket, { depById, inProgress, terminalByWorkflowId }) {
       if (other.id === ticket.id) continue;
       const overlap = files.filter((f) => (other.files || []).includes(f));
       if (overlap.length > 0) {
-        conflicts.push({ id: other.id, status: other.status, files: overlap });
+        if (hidden.has(other.id)) conflicts.push({ id: 'hidden', status: 'hidden', files: [] });
+        else conflicts.push({ id: other.id, status: other.status, files: overlap });
       }
     }
     if (conflicts.length > 0) {
       const names = conflicts
-        .map((c) => `${c.files.join(', ')} overlap${c.files.length > 1 ? '' : 's'} with ${shortTicketId(c.id)} (${c.status})`)
+        .map((c) => (c.id === 'hidden'
+          ? 'files overlap with a ticket in another Workspace'
+          : `${c.files.join(', ')} overlap${c.files.length > 1 ? '' : 's'} with ${shortTicketId(c.id)} (${c.status})`))
         .join('; ');
       return {
         error: 'file_conflict',
@@ -210,17 +226,68 @@ async function loadClaimBlockInputs(client, tickets) {
   return { depById, inProgress, terminalByWorkflowId };
 }
 
+// Blockers outside the actor's visible Workspaces, for
+// findClaimBlock redaction (ticket fdc8d948, S2). No actor means no
+// redaction (internal callers, pre-S2 tests).
+function hiddenBlockerIds(actor, inputs) {
+  if (!actor) return new Set();
+  const hidden = new Set();
+  for (const dep of inputs.depById.values()) {
+    if (!workspaces.rowVisibleTo(actor, dep)) hidden.add(dep.id);
+  }
+  for (const other of inputs.inProgress || []) {
+    if (!workspaces.rowVisibleTo(actor, other)) hidden.add(other.id);
+  }
+  return hidden;
+}
+
+// The claim block for one ticket, with Workspace redaction applied
+// for the actor. Shared by the claim endpoint and the transitions
+// pickup guard so both answer identically.
+async function claimBlockFor(client, ticket, actor) {
+  const inputs = await loadClaimBlockInputs(client, [ticket]);
+  return findClaimBlock(ticket, inputs, { hiddenIds: hiddenBlockerIds(actor, inputs) });
+}
+
 // Attach claim_blocked (null or the findClaimBlock result) to every
 // row. Skips the queries entirely when no row carries a dependency
 // or a file list — the common case for old tickets and the queue.
-async function attachClaimBlocks(client, rows) {
+async function attachClaimBlocks(client, rows, actor) {
   if (!rows || rows.length === 0) return rows;
   const needsCheck = rows.some(
     (t) => (Array.isArray(t.depends_on) && t.depends_on.length > 0) || (Array.isArray(t.files) && t.files.length > 0)
   );
   if (!needsCheck) return rows.map((t) => ({ ...t, claim_blocked: null }));
   const inputs = await loadClaimBlockInputs(client, rows);
-  return rows.map((t) => ({ ...t, claim_blocked: findClaimBlock(t, inputs) }));
+  const hiddenIds = hiddenBlockerIds(actor, inputs);
+  return rows.map((t) => ({ ...t, claim_blocked: findClaimBlock(t, inputs, { hiddenIds }) }));
+}
+
+// The workflow a ticket's role assignments are scoped to (ticket
+// fdc8d948, S2): the ticket's own workflow, else the Project's
+// chosen workflow (the same resolution getRoleMap uses for
+// built-in-flow tickets, and the set the S1 backfill assigned), else
+// null — a built-in-flow ticket in a Project that chose no workflow
+// has nothing to scope to yet.
+async function effectiveWorkflowId(client, ticket) {
+  if (ticket.workflow_id) return ticket.workflow_id;
+  if (!ticket.project_id) return null;
+  const { rows } = await client.query('SELECT * FROM projects WHERE id = $1', [ticket.project_id]);
+  return rows[0] ? rows[0].workflow_id || null : null;
+}
+
+// The workflow-scoped role gate for one ticket action (ticket
+// fdc8d948, S2). Visibility (membership) is checked by the caller
+// first and answers 404; this gate answers 403 wrong_role when the
+// actor is a member but lacks the assignment for the ticket's
+// workflow. Legacy tickets and unprovisioned workflows fall back to
+// the account role inside checkScopedRole.
+async function scopedRoleGate(client, actor, ticket, role) {
+  if (!actor || !ticket.workspace_id) return { ok: true };
+  const workflowId = await effectiveWorkflowId(client, ticket);
+  return workspaces.checkScopedRole(client, actor, {
+    workspaceId: ticket.workspace_id, workflowId, role,
+  });
 }
 
 async function getTicket(db, id) {
@@ -261,9 +328,14 @@ async function attachTaskCounts(db, rows) {
   }));
 }
 
-async function listTickets(db, statuses, projectFilter, assignedProjectId) {
+async function listTickets(db, statuses, projectFilter, assignedProjectId, actor) {
   const rows = await listTicketRows(db, statuses, projectFilter, assignedProjectId);
-  return attachTaskCounts(db, rows);
+  // Workspace visibility (ticket fdc8d948, S2): tickets in
+  // Workspaces the actor cannot see are excluded entirely — no
+  // existence or count leakage through the list, the Gantt or the
+  // Dashboard, which all read this endpoint. Legacy-unscoped
+  // tickets stay visible (locked decision 1).
+  return attachTaskCounts(db, workspaces.filterVisible(actor, rows));
 }
 
 async function listTicketRows(db, statuses, projectFilter, assignedProjectId) {
@@ -340,13 +412,18 @@ async function auditRejectedRead(db, ticket, actorId, scope) {
 // an assigned caller may only read their own project's tickets
 // (uncategorized tickets are out of scope); unassigned callers keep
 // today's behavior. A cross-scope read is rejected 403 out_of_scope
-// and audited.
-async function getTicketDetail(db, id, { actorId, actorRoles, assignedProjectId }) {
+// and audited. Workspace visibility (ticket fdc8d948, S2) is
+// checked first and answers the same 404 as a nonexistent ticket —
+// never 403, and no audit row: an audit row would tell the
+// Workspace's members that someone probed their ticket (locked
+// decision 4). A maintainer/admin who is not a member gets the
+// same 404 (decision 3, no break-glass).
+async function getTicketDetail(db, id, { actorId, actorRoles, assignedProjectId, actor }) {
   if (!actorId || !String(actorId).trim() || !Array.isArray(actorRoles)) {
     return { ok: false, status: 400, error: 'bad_request', message: 'actor_id and actor roles are required.' };
   }
   const ticket = await getTicket(db, id);
-  if (!ticket) {
+  if (!ticket || !workspaces.rowVisibleTo(actor, ticket)) {
     return { ok: false, status: 404, error: 'ticket_not_found', message: 'Ticket not found.' };
   }
   const scope = sm.checkProjectScope(ticket, actorRoles, assignedProjectId);
@@ -356,17 +433,17 @@ async function getTicketDetail(db, id, { actorId, actorRoles, assignedProjectId 
   }
   const result = await getTicketWithHistory(db, id);
   const [withCounts] = await attachTaskCounts(db, [result]);
-  const [withBlock] = await attachClaimBlocks(db, [withCounts]);
+  const [withBlock] = await attachClaimBlocks(db, [withCounts], actor);
   return { ok: true, status: 200, ticket: withBlock };
 }
 
 // Transition history of one ticket, under the same scope check.
-async function getTicketTransitions(db, id, { actorId, actorRoles, assignedProjectId }) {
+async function getTicketTransitions(db, id, { actorId, actorRoles, assignedProjectId, actor }) {
   if (!actorId || !String(actorId).trim() || !Array.isArray(actorRoles)) {
     return { ok: false, status: 400, error: 'bad_request', message: 'actor_id and actor roles are required.' };
   }
   const ticket = await getTicket(db, id);
-  if (!ticket) {
+  if (!ticket || !workspaces.rowVisibleTo(actor, ticket)) {
     return { ok: false, status: 404, error: 'ticket_not_found', message: 'Ticket not found.' };
   }
   const scope = sm.checkProjectScope(ticket, actorRoles, assignedProjectId);
@@ -378,7 +455,7 @@ async function getTicketTransitions(db, id, { actorId, actorRoles, assignedProje
   return { ok: true, status: 200, transitions };
 }
 
-async function createTicket(db, { actorId, actorRoles, title, description, source, reason, projectId, workflowId, documentId, dependsOn, files }) {
+async function createTicket(db, { actorId, actorRoles, title, description, source, reason, projectId, workflowId, documentId, dependsOn, files, actor, workspaceId }) {
   if (!actorRoles || !actorRoles.includes('pm')) {
     return { ok: false, status: 403, error: 'wrong_role', message: 'Only the PM may create a ticket.' };
   }
@@ -411,7 +488,7 @@ async function createTicket(db, { actorId, actorRoles, title, description, sourc
   // A ticket may be created uncategorized (no projectId) — that is how
   // tickets from before projects existed stay visible. When a project is
   // given it must exist.
-  const cleanProjectId = projectId === undefined || projectId === null || !String(projectId).trim()
+  let cleanProjectId = projectId === undefined || projectId === null || !String(projectId).trim()
     ? null
     : String(projectId).trim();
   let projectRow = null;
@@ -424,6 +501,28 @@ async function createTicket(db, { actorId, actorRoles, title, description, sourc
       return { ok: false, status: 400, error: 'unknown_project', message: `Unknown project: ${cleanProjectId}.` };
     }
     projectRow = projectRows[0];
+  }
+  // Workspace resolution (ticket fdc8d948, S2, locked decision 1):
+  // a ticket under a Project always lands in a Workspace — the
+  // explicit workspace_id validated against the actor's visible
+  // set, or the Project's default Workspace when the actor belongs
+  // to it. Creating in a Workspace the actor does not belong to
+  // answers the same 404 as a Workspace that does not exist, so
+  // neither existence nor membership leaks. An explicit
+  // workspace_id also names its Project when no project_id is
+  // given. No Project and no Workspace is a legacy-unscoped ticket,
+  // as before.
+  const resolvedWorkspace = await workspaces.resolveCreationWorkspace(db, actor, {
+    projectId: cleanProjectId, workspaceId,
+  });
+  if (!resolvedWorkspace.ok) return resolvedWorkspace;
+  cleanProjectId = resolvedWorkspace.projectId;
+  if (cleanProjectId && !projectRow) {
+    const { rows: projectRows } = await db.query(
+      'SELECT * FROM projects WHERE id = $1',
+      [cleanProjectId]
+    );
+    projectRow = projectRows[0] || null;
   }
   // The workflow the ticket follows (design doc ch. 15, ch. 19). An
   // explicit workflow wins; otherwise the ticket follows the
@@ -456,6 +555,16 @@ async function createTicket(db, { actorId, actorRoles, title, description, sourc
   }
   const startState = sm.startStateFor(definition);
 
+  // Workflow-scoped PM gate (ticket fdc8d948, S2): creating in a
+  // Workspace requires the pm assignment for the ticket's workflow,
+  // so a topic-selection PM cannot open production tickets and vice
+  // versa. Legacy creation and unprovisioned workflows fall back to
+  // the account role inside checkScopedRole.
+  const scopedPm = await workspaces.checkScopedRole(db, actor, {
+    workspaceId: resolvedWorkspace.workspaceId, workflowId: cleanWorkflowId, role: 'pm',
+  });
+  if (!scopedPm.ok) return scopedPm;
+
   // Implementing a Prototype document (ticket b14207c5, design doc
   // ch. 26): an optional document_id links this ticket to the
   // prototype it implements. The link is the stored, explicit
@@ -480,13 +589,16 @@ async function createTicket(db, { actorId, actorRoles, title, description, sourc
   if (cleanDocumentId) {
     const { rows: docRows } = await db.query('SELECT * FROM documents WHERE id = $1', [cleanDocumentId]);
     documentRow = docRows[0] || null;
-    if (!documentRow) {
+    // A prototype in a Workspace the actor cannot see answers
+    // exactly like a document that does not exist (ticket
+    // fdc8d948, S2, locked decision 4).
+    if (!documentRow || !workspaces.rowVisibleTo(actor, documentRow)) {
       return { ok: false, status: 400, error: 'unknown_document', message: `Unknown document: ${cleanDocumentId}.` };
     }
     if (documentRow.parent_document_id) {
       const { rows: parentRows } = await db.query('SELECT * FROM documents WHERE id = $1', [documentRow.parent_document_id]);
       const parentRow = parentRows[0] || null;
-      if (!parentRow) {
+      if (!parentRow || !workspaces.rowVisibleTo(actor, parentRow)) {
         return { ok: false, status: 400, error: 'unknown_document', message: `Unknown parent document: ${documentRow.parent_document_id}.` };
       }
       documentRow = parentRow;
@@ -510,9 +622,9 @@ async function createTicket(db, { actorId, actorRoles, title, description, sourc
 
   const ticket = await db.withTransaction(async (client) => {
     const { rows } = await client.query(
-      `INSERT INTO tickets (title, source, status, creator_id, assignee_id, developer_id, description, project_id, workflow_id, depends_on, files)
-       VALUES ($1, $2, $3, $4, NULL, NULL, $5, $6, $7, $8, $9) RETURNING *`,
-      [String(title).trim(), src, startState, String(actorId).trim(), String(description).trim(), cleanProjectId, cleanWorkflowId, cleanDeps.value, cleanF.value]
+      `INSERT INTO tickets (title, source, status, creator_id, assignee_id, developer_id, description, project_id, workflow_id, depends_on, files, workspace_id)
+       VALUES ($1, $2, $3, $4, NULL, NULL, $5, $6, $7, $8, $9, $10) RETURNING *`,
+      [String(title).trim(), src, startState, String(actorId).trim(), String(description).trim(), cleanProjectId, cleanWorkflowId, cleanDeps.value, cleanF.value, resolvedWorkspace.workspaceId]
     );
     const created = rows[0];
     await client.query(
@@ -582,7 +694,7 @@ function nextOwnershipForCustom(ticket, rule, actorId) {
   return { assigneeId: null, developerId: ticket.developer_id || null };
 }
 
-async function transitionTicket(db, ticketId, { actorId, actorRoles, toStatus, reason, handoff, artifacts, assignedProjectId, onboardingVersion }) {
+async function transitionTicket(db, ticketId, { actorId, actorRoles, toStatus, reason, handoff, artifacts, assignedProjectId, onboardingVersion, actor }) {
   if (!actorId || !String(actorId).trim() || !Array.isArray(actorRoles) || !toStatus) {
     return { ok: false, status: 400, error: 'bad_request', message: 'actor_id, actor roles and to_status are required.' };
   }
@@ -597,7 +709,11 @@ async function transitionTicket(db, ticketId, { actorId, actorRoles, toStatus, r
       [ticketId]
     );
     const ticket = rows[0];
-    if (!ticket) {
+    // Workspace visibility first (ticket fdc8d948, S2): a ticket in
+    // a Workspace the actor cannot see answers exactly like a
+    // nonexistent ticket — 404, never 403, no history row (locked
+    // decision 4). Nothing else about the attempt is evaluated.
+    if (!ticket || !workspaces.rowVisibleTo(actor, ticket)) {
       return { ok: false, status: 404, error: 'ticket_not_found', message: 'Ticket not found.' };
     }
 
@@ -650,6 +766,15 @@ async function transitionTicket(db, ticketId, { actorId, actorRoles, toStatus, r
       const status = (check.error === 'reason_required' || check.error === 'handoff_required') ? 400 : 403;
       return { ok: false, status, error: check.error, message: check.message };
     }
+
+    // Workflow-scoped role gate (ticket fdc8d948, S2): membership
+    // (visibility, above) plus the assignment for the ticket's
+    // workflow and the role this transition requires — a
+    // topic-selection PM cannot cancel or advance a production
+    // ticket and vice versa. Runs after the account-role validation
+    // and before any state guard; a refusal writes no history row.
+    const scoped = await scopedRoleGate(client, actor, ticket, check.rule.role);
+    if (!scoped.ok) return scoped;
 
     // Closure guard (ticket 0ae37c3b, design doc ch. 38): a ticket
     // cannot move into a terminal state while any of its Tasks is
@@ -706,7 +831,7 @@ async function transitionTicket(db, ticketId, { actorId, actorRoles, toStatus, r
       if (ticket.assignee_id && ticket.assignee_id !== String(actorId).trim()) {
         return { ok: false, status: 409, error: 'already_assigned', message: 'This ticket already has an owner.' };
       }
-      const block = findClaimBlock(ticket, await loadClaimBlockInputs(client, [ticket]));
+      const block = await claimBlockFor(client, ticket, actor);
       if (block) {
         return { ok: false, status: 403, error: block.error, message: block.message, blocking: block.blocking };
       }
@@ -829,10 +954,13 @@ function claimNextTransition(definition, ticket, roleMap) {
   };
 }
 
-async function listClaimable(db, actorRoles, projectFilter, assignedProjectId) {
+async function listClaimable(db, actorRoles, projectFilter, assignedProjectId, actor) {
   const roles = Array.isArray(actorRoles) ? actorRoles : [];
   if (roles.length === 0) return [];
-  const rows = await listTickets(db, null, projectFilter, assignedProjectId);
+  // Workspace visibility (ticket fdc8d948, S2) filters inside
+  // listTickets: the queue never shows a ticket from a Workspace
+  // the actor cannot see.
+  const rows = await listTickets(db, null, projectFilter, assignedProjectId, actor);
   // One role-map lookup per project: tickets of the same project share
   // their chosen workflow (design doc ch. 19). One definition lookup
   // per workflow: tickets on the same workflow share it (ch. 15).
@@ -878,7 +1006,7 @@ async function listClaimable(db, actorRoles, projectFilter, assignedProjectId) {
   // is blocked. The ticket stays in the queue — it is unclaimable
   // until its dependencies have reached a terminal state and no in-progress ticket
   // overlaps its files, not hidden.
-  return attachClaimBlocks(db, out);
+  return attachClaimBlocks(db, out, actor);
 }
 
 // Next step for the Tickets list (design doc ch. 27, ticket 7da410a5):
@@ -900,7 +1028,7 @@ async function listClaimable(db, actorRoles, projectFilter, assignedProjectId) {
 // next_transition null and renders as —.
 const NEXT_STEP_KIND_ORDER = ['pickup', 'forward', 'clarify', 'return', 'backward'];
 
-async function attachNextTransitions(db, rows, actorRoles) {
+async function attachNextTransitions(db, rows, actorRoles, actor) {
   const roles = Array.isArray(actorRoles) ? actorRoles : [];
   // One role-map lookup per project and one definition lookup per
   // workflow, shared across the rows — the same caching listClaimable
@@ -963,7 +1091,7 @@ async function attachNextTransitions(db, rows, actorRoles) {
     }
     out.push({ ...t, next_transition: next });
   }
-  return attachClaimBlocks(db, out);
+  return attachClaimBlocks(db, out, actor);
 }
 
 // Claim an unassigned ticket in place (ticket c1ff08e3, design doc
@@ -977,11 +1105,11 @@ async function attachNextTransitions(db, rows, actorRoles) {
 // pickup rule: a caller may not claim work in a state whose outgoing
 // transitions refuse the ticket's own developer (review, test,
 // deploy), or the ticket would stall in their hands.
-async function claimTicket(db, ticketId, { actorId, actorRoles, assignedProjectId, onboardingVersion }) {
+async function claimTicket(db, ticketId, { actorId, actorRoles, assignedProjectId, onboardingVersion, actor }) {
   if (!actorId || !String(actorId).trim() || !Array.isArray(actorRoles)) {
     return { ok: false, status: 400, error: 'bad_request', message: 'actor_id and actor roles are required.' };
   }
-  const actor = String(actorId).trim();
+  const claimer = String(actorId).trim();
   return db.withTransaction(async (client) => {
     // FOR UPDATE serializes claims: two actors cannot claim one ticket.
     const { rows } = await client.query(
@@ -989,7 +1117,10 @@ async function claimTicket(db, ticketId, { actorId, actorRoles, assignedProjectI
       [ticketId]
     );
     const ticket = rows[0];
-    if (!ticket) {
+    // Workspace visibility first (ticket fdc8d948, S2): a ticket in
+    // a Workspace the actor cannot see answers exactly like a
+    // nonexistent ticket — 404, never 403 (locked decision 4).
+    if (!ticket || !workspaces.rowVisibleTo(actor, ticket)) {
       return { ok: false, status: 404, error: 'ticket_not_found', message: 'Ticket not found.' };
     }
     const scope = sm.checkProjectScope(ticket, actorRoles, assignedProjectId);
@@ -1014,10 +1145,16 @@ async function claimTicket(db, ticketId, { actorId, actorRoles, assignedProjectI
     if (!role || !actorRoles.includes(role)) {
       return { ok: false, status: 403, error: 'wrong_role', message: `Claiming a ticket in ${ticket.status} requires role ${role || 'unknown'}, which you do not hold.` };
     }
+    // Workflow-scoped role gate (ticket fdc8d948, S2): membership
+    // (visibility, above) plus the assignment for the ticket's
+    // workflow and the state's role — the same role in another
+    // workflow never substitutes.
+    const scoped = await scopedRoleGate(client, actor, ticket, role);
+    if (!scoped.ok) return scoped;
     const selfCheck = (definition.transitions || []).some(
       (r) => r.from === ticket.status && r.role === role && r.selfCheck
     );
-    if (selfCheck && ticket.developer_id && actor === ticket.developer_id) {
+    if (selfCheck && ticket.developer_id && claimer === ticket.developer_id) {
       return { ok: false, status: 403, error: 'self_work', message: 'You cannot review, test or deploy your own work.' };
     }
     if (ticket.assignee_id) {
@@ -1033,7 +1170,7 @@ async function claimTicket(db, ticketId, { actorId, actorRoles, assignedProjectI
     if (ticket.project_id) {
       const versionCheck = await onboarding.checkOnboardingVersion(client, {
         projectId: ticket.project_id,
-        userId: actor,
+        userId: claimer,
         role,
         reportedVersion: onboardingVersion,
       });
@@ -1048,7 +1185,7 @@ async function claimTicket(db, ticketId, { actorId, actorRoles, assignedProjectI
     // the same FOR UPDATE transaction, so the check and the claim
     // cannot race. The rejection names the blockers, so the claimant
     // and the PM can see why the ticket cannot be claimed yet.
-    const block = findClaimBlock(ticket, await loadClaimBlockInputs(client, [ticket]));
+    const block = await claimBlockFor(client, ticket, actor);
     if (block) {
       return { ok: false, status: 403, error: block.error, message: block.message, blocking: block.blocking };
     }
@@ -1065,7 +1202,7 @@ async function claimTicket(db, ticketId, { actorId, actorRoles, assignedProjectI
       recordDeveloper
         ? 'UPDATE tickets SET assignee_id = $1, developer_id = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND assignee_id IS NULL RETURNING *'
         : 'UPDATE tickets SET assignee_id = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND assignee_id IS NULL RETURNING *',
-      [actor, ticket.id]
+      [claimer, ticket.id]
     );
     if (updatedRows.length === 0) {
       // A concurrent claim won between the check and the update.
@@ -1074,7 +1211,7 @@ async function claimTicket(db, ticketId, { actorId, actorRoles, assignedProjectI
     const { rows: transitionRows } = await client.query(
       `INSERT INTO ticket_transitions (ticket_id, actor_id, actor_role, from_status, to_status, reason, handoff, artifacts, result)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'applied') RETURNING *`,
-      [ticket.id, actor, role, ticket.status, ticket.status, 'Claimed from the queue', '', JSON.stringify([])]
+      [ticket.id, claimer, role, ticket.status, ticket.status, 'Claimed from the queue', '', JSON.stringify([])]
     );
     return { ok: true, status: 200, ticket: updatedRows[0], transition: transitionRows[0] };
   });
@@ -1087,7 +1224,7 @@ async function claimTicket(db, ticketId, { actorId, actorRoles, assignedProjectI
 // its current value; null clears it. No transition row: this is not
 // a state change, the same way creating a Task writes no transition
 // row (ticket 0ae37c3b).
-async function updateTicketPlan(db, ticketId, { actorId, actorRoles, dependsOn, files, assignedProjectId }) {
+async function updateTicketPlan(db, ticketId, { actorId, actorRoles, dependsOn, files, assignedProjectId, actor }) {
   if (!actorId || !String(actorId).trim() || !Array.isArray(actorRoles)) {
     return { ok: false, status: 400, error: 'bad_request', message: 'actor_id and actor roles are required.' };
   }
@@ -1095,13 +1232,20 @@ async function updateTicketPlan(db, ticketId, { actorId, actorRoles, dependsOn, 
     return { ok: false, status: 403, error: 'wrong_role', message: 'Only the leader may update a ticket plan.' };
   }
   const ticket = await getTicket(db, ticketId);
-  if (!ticket) {
+  // Workspace visibility (ticket fdc8d948, S2): a ticket in a
+  // Workspace the actor cannot see answers exactly like a
+  // nonexistent ticket — 404, never 403 (locked decision 4).
+  if (!ticket || !workspaces.rowVisibleTo(actor, ticket)) {
     return { ok: false, status: 404, error: 'ticket_not_found', message: 'Ticket not found.' };
   }
   const scope = sm.checkProjectScope(ticket, actorRoles, assignedProjectId);
   if (!scope.ok) {
     return { ok: false, status: 403, error: scope.error, message: scope.message };
   }
+  // Workflow-scoped leader gate (ticket fdc8d948, S2), same rule
+  // as claim/transition.
+  const scoped = await scopedRoleGate(db, actor, ticket, 'leader');
+  if (!scoped.ok) return scoped;
   const resolved = await workflows.definitionForTicket(db, ticket);
   if (!resolved.missing && sm.isTerminalFor(resolved.definition, ticket.status)) {
     return { ok: false, status: 403, error: 'terminal', message: `Ticket is ${ticket.status}; a delivered ticket's plan cannot change.` };

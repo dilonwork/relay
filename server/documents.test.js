@@ -29,7 +29,18 @@ class FakeDb {
       { id: 'proj-1', name: 'Relay', description: '' },
       { id: 'proj-2', name: 'WebTracker', description: '' },
     ];
+    this.workspaces = [];
     this.seq = 0;
+  }
+
+  // Seed a Workspace (ticket fdc8d948, S2).
+  seedWorkspace({ id, project_id = 'proj-1', is_default = true, name = 'Default' } = {}) {
+    const row = {
+      id: id || `ws-${++this.seq}`, project_id, name, is_default,
+      created_by: 'system', created_at: this._now(), updated_at: this._now(),
+    };
+    this.workspaces.push(row);
+    return row;
   }
 
   _norm(sql) {
@@ -41,7 +52,7 @@ class FakeDb {
     return new Date(Date.now() + this.seq * 1000).toISOString();
   }
 
-  seedDocument({ id, project_id = 'proj-1', category_id = 'cat-proto', title = 'Seed doc', content = '', source = 'manual', implementation_ticket_id = null, parent_document_id = null }) {
+  seedDocument({ id, project_id = 'proj-1', category_id = 'cat-proto', title = 'Seed doc', content = '', source = 'manual', implementation_ticket_id = null, parent_document_id = null, workspace_id = null }) {
     const row = {
       id: id || `doc-${++this.seq}`,
       project_id,
@@ -51,6 +62,7 @@ class FakeDb {
       source,
       implementation_ticket_id,
       parent_document_id,
+      workspace_id,
       created_by: 'pm-1',
       created_at: this._now(),
       updated_at: this._now(),
@@ -63,8 +75,8 @@ class FakeDb {
   // status matter) and for the agent upload rule (assignee_id,
   // project_id, status and workflow_id decide whether the holder may
   // upload; a ticket with no workflow_id follows the built-in flow).
-  seedTicket({ id, status = 'requirement', assignee_id = null, project_id = null, workflow_id = null }) {
-    const row = { id: id || `ticket-${++this.seq}`, status, assignee_id, project_id, workflow_id };
+  seedTicket({ id, status = 'requirement', assignee_id = null, project_id = null, workflow_id = null, workspace_id = null }) {
+    const row = { id: id || `ticket-${++this.seq}`, status, assignee_id, project_id, workflow_id, workspace_id };
     this.tickets.push(row);
     return row;
   }
@@ -88,12 +100,20 @@ class FakeDb {
     if (sql === 'SELECT id, status FROM tickets WHERE id = ANY($1)') {
       return { rows: this.tickets.filter((t) => params[0].includes(t.id)).map((t) => ({ id: t.id, status: t.status })) };
     }
-    if (sql === 'SELECT status, workflow_id, assignee_id FROM tickets WHERE project_id = $1') {
+    if (sql === 'SELECT status, workflow_id, assignee_id, workspace_id FROM tickets WHERE project_id = $1') {
       return {
         rows: this.tickets
           .filter((t) => t.project_id === params[0])
-          .map((t) => ({ status: t.status, workflow_id: t.workflow_id || null, assignee_id: t.assignee_id || null })),
+          .map((t) => ({ status: t.status, workflow_id: t.workflow_id || null, assignee_id: t.assignee_id || null, workspace_id: t.workspace_id || null })),
       };
+    }
+    if (sql.startsWith('SELECT * FROM workspaces WHERE project_id = $1 AND is_default')) {
+      const w = this.workspaces.find((x) => x.project_id === params[0] && x.is_default);
+      return { rows: w ? [{ ...w }] : [] };
+    }
+    if (sql.startsWith('SELECT * FROM workspaces WHERE id = $1')) {
+      const w = this.workspaces.find((x) => x.id === params[0]);
+      return { rows: w ? [{ ...w }] : [] };
     }
     if (sql === 'SELECT * FROM workflows WHERE id = $1') {
       const w = this.workflows.find((x) => x.id === params[0]);
@@ -145,7 +165,7 @@ class FakeDb {
     if (sql === 'SELECT * FROM documents WHERE parent_document_id IS NULL ORDER BY created_at ASC, id ASC') {
       return { rows: this.documents.filter((d) => !d.parent_document_id).map((d) => ({ ...d })) };
     }
-    if (sql === 'INSERT INTO documents (title, category_id, project_id, content, source, created_by, parent_document_id) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *') {
+    if (sql === 'INSERT INTO documents (title, category_id, project_id, content, source, created_by, parent_document_id, workspace_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *') {
       const row = {
         id: `doc-${++this.seq}`,
         title: params[0],
@@ -155,6 +175,7 @@ class FakeDb {
         source: params[4],
         implementation_ticket_id: null,
         parent_document_id: params[6] || null,
+        workspace_id: params[7] || null,
         created_by: params[5],
         created_at: this._now(),
         updated_at: this._now(),
@@ -962,6 +983,98 @@ async function main() {
     assert.equal(dl.document.content, '# Login');
     const missing = await documents.downloadDocument(db, 'doc-nope', {});
     assert.equal(missing.status, 404);
+  });
+
+
+  // ---- S2 Workspace enforcement (ticket fdc8d948) ----------------
+  const s2Actor = ({ userId = 'user-1', memberOf = [], keyWorkspaceId = null, authType = 'session' } = {}) => ({
+    user_id: userId,
+    memberships: memberOf.map((id) => ({ workspace_id: id, project_id: 'proj-1', name: 'Default', is_default: true })),
+    role_assignments: [],
+    key_workspace_id: keyWorkspaceId,
+    auth_type: authType,
+  });
+  const s2Docs = () => {
+    const db = new FakeDb();
+    db.seedWorkspace({ id: 'ws-a', project_id: 'proj-1' });
+    db.seedWorkspace({ id: 'ws-b', project_id: 'proj-2' });
+    const inA = db.seedDocument({ id: 'doc-a', project_id: 'proj-1', workspace_id: 'ws-a', title: 'A doc' });
+    const inB = db.seedDocument({ id: 'doc-b', project_id: 'proj-2', workspace_id: 'ws-b', title: 'B doc' });
+    const legacy = db.seedDocument({ id: 'doc-legacy', project_id: null, workspace_id: null, title: 'Legacy doc' });
+    return { db, inA, inB, legacy };
+  };
+
+  await ok('S2: document isolation — list/detail/download/delete exclude the other Workspace, both directions', async () => {
+    const { db, inA, inB } = s2Docs();
+    const memberA = s2Actor({ userId: 'pm-a', memberOf: ['ws-a'] });
+    const memberB = s2Actor({ userId: 'pm-b', memberOf: ['ws-b'] });
+    const ids = (rows) => rows.map((r) => r.id).sort();
+    assert.deepEqual(ids(await documents.listDocuments(db, { actor: memberA })), ['doc-a', 'doc-legacy']);
+    assert.deepEqual(ids(await documents.listDocuments(db, { actor: memberB })), ['doc-b', 'doc-legacy']);
+    for (const [actor, foreign, own] of [[memberA, inB, inA], [memberB, inA, inB]]) {
+      const denied = await documents.getDocument(db, foreign.id, { actor });
+      assert.deepEqual([denied.ok, denied.status, denied.error], [false, 404, 'document_not_found']);
+      const missing = await documents.getDocument(db, 'doc-missing', { actor });
+      assert.deepEqual([missing.status, missing.error], [denied.status, denied.error]);
+      assert.equal((await documents.downloadDocument(db, foreign.id, { actor })).status, 404);
+      const del = await documents.deleteDocument(db, foreign.id, { actorId: actor.user_id, actorRoles: PM, actor });
+      assert.equal(del.status, 404);
+      assert.ok(db.documents.some((d) => d.id === foreign.id), 'foreign document not deleted');
+      assert.equal((await documents.getDocument(db, own.id, { actor })).ok, true);
+    }
+    // Non-member maintainer/admin: same 404, no break-glass.
+    const maintainer = s2Actor({ userId: 'maintainer-1', memberOf: [] });
+    assert.equal((await documents.getDocument(db, inA.id, { actor: maintainer })).status, 404);
+    assert.deepEqual(ids(await documents.listDocuments(db, { actor: maintainer })), ['doc-legacy']);
+  });
+
+  await ok('S2: document creation resolves the Workspace; foreign or missing Workspace is the same 404', async () => {
+    const { db } = s2Docs();
+    const memberA = s2Actor({ userId: 'pm-a', memberOf: ['ws-a'] });
+    const filed = await documents.createDocument(db, {
+      actorId: 'pm-a', actorRoles: PM, title: 'New A', categoryId: 'cat-proto',
+      projectId: 'proj-1', content: 'body', actor: memberA,
+    });
+    assert.equal(filed.ok, true, JSON.stringify(filed));
+    assert.equal(filed.document.workspace_id, 'ws-a');
+    for (const extra of [{ projectId: 'proj-2' }, { workspaceId: 'ws-b' }, { workspaceId: 'ws-missing' }]) {
+      const denied = await documents.createDocument(db, {
+        actorId: 'pm-a', actorRoles: PM, title: 'Nope', categoryId: 'cat-proto',
+        content: 'body', actor: memberA, ...extra,
+      });
+      assert.deepEqual([denied.ok, denied.status, denied.error], [false, 404, 'workspace_not_found'], JSON.stringify(extra));
+    }
+    // A parent document in another Workspace reads as unknown.
+    const orphan = await documents.createDocument(db, {
+      actorId: 'pm-a', actorRoles: PM, title: 'Child', categoryId: 'cat-proto',
+      projectId: 'proj-1', content: 'body', parentDocumentId: 'doc-b', actor: memberA,
+    });
+    assert.equal(orphan.ok, false);
+    assert.equal(orphan.error, 'unknown_parent_document');
+  });
+
+  await ok('S2: agent upload anchors on a visible in-progress ticket and lands in its Workspace', async () => {
+    const { db } = s2Docs();
+    // Engineer holds an in-progress ticket in ws-b only.
+    db.seedTicket({ id: 't-b-dev', status: 'in_dev', assignee_id: 'eng-1', project_id: 'proj-2', workspace_id: 'ws-b' });
+    const contentBase64 = Buffer.from('spec body', 'utf8').toString('base64');
+    // Scoped to ws-a: the ws-b anchor ticket is invisible, so the
+    // upload is refused exactly as if no anchor existed.
+    const scopedA = s2Actor({ userId: 'eng-1', memberOf: ['ws-a', 'ws-b'], keyWorkspaceId: 'ws-a', authType: 'api_key' });
+    const denied = await documents.uploadDocument(db, {
+      actorId: 'eng-1', actorRoles: ENGINEER, title: 'Upload', categoryId: 'cat-proto',
+      projectId: 'proj-2', contentBase64, actor: scopedA,
+    });
+    assert.equal(denied.ok, false);
+    // Member of ws-b: upload succeeds and the document is filed in
+    // the anchor ticket's Workspace.
+    const memberB = s2Actor({ userId: 'eng-1', memberOf: ['ws-b'] });
+    const filed = await documents.uploadDocument(db, {
+      actorId: 'eng-1', actorRoles: ENGINEER, title: 'Upload', categoryId: 'cat-proto',
+      projectId: 'proj-2', contentBase64, actor: memberB,
+    });
+    assert.equal(filed.ok, true, JSON.stringify(filed));
+    assert.equal(filed.document.workspace_id, 'ws-b');
   });
 
   console.log(`\n${passed} document service tests passed.`);

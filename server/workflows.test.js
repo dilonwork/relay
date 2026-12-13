@@ -974,6 +974,31 @@ async function main() {
     assert.equal(await workflows.getWorkflowDefinition(db, 'no-such-id'), null);
   });
 
+
+  await ok('S2: project workflows are visible only to Project Workspace members; global ones to everyone (ticket fdc8d948)', async () => {
+    const db = new FakeDb();
+    const global = db.seedWorkflow({ name: 'Global flow', project_id: null });
+    const inA = db.seedWorkflow({ name: 'Alpha flow', project_id: 'proj-1' });
+    const inB = db.seedWorkflow({ name: 'Beta flow', project_id: 'proj-2' });
+    const memberA = {
+      user_id: 'u-1',
+      memberships: [{ workspace_id: 'ws-a', project_id: 'proj-1', name: 'Default', is_default: true }],
+      role_assignments: [], key_workspace_id: null, auth_type: 'session',
+    };
+    const listed = await workflows.listWorkflows(db, { actor: memberA });
+    assert.deepEqual(listed.map((w) => w.id).sort(), [global.id, inA.id].sort());
+    const denied = await workflows.getWorkflow(db, inB.id, { actor: memberA });
+    assert.deepEqual([denied.ok, denied.status, denied.error], [false, 404, 'workflow_not_found']);
+    assert.equal((await workflows.getWorkflow(db, inA.id, { actor: memberA })).ok, true);
+    assert.equal((await workflows.getWorkflow(db, global.id, { actor: memberA })).ok, true);
+    // Creating a workflow inside a Project the actor does not belong
+    // to answers like a missing Project.
+    const deniedCreate = await workflows.createWorkflow(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], name: 'Sneaky', projectId: 'proj-2', actor: memberA,
+    });
+    assert.deepEqual([deniedCreate.ok, deniedCreate.status, deniedCreate.error], [false, 404, 'project_not_found']);
+  });
+
   console.log(`\n${passed} workflow service tests passed.`);
 }
 
