@@ -316,8 +316,9 @@ the 15-minute reminder cycle. The workflow service is tested the same
 way, including the three-layer role-map fallback and the delete rules.
 Custom workflow definitions are covered too: the three example flows
 are walked end to end (including the backward move), the definition
-validator's rules are tested case by case, and the migration files are
-tested for the 001→025 sequence. The document service is tested the
+validator's rules are tested case by case, and the migration files
+(001-036) are checked statically, including the Workspace schema and
+backfill guards in 036. The document service is tested the
 same way, including the filename slug, the project scope rules, the
 project ownership (project_id stored and returned, the list filters by
 project, unassigned documents show as Unassigned, the agent upload
@@ -337,7 +338,7 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-768 tests in total: state machine 22, tickets 96, tasks 12, projects 37, workspaces 9, onboarding 47, agent-readable operating rules 13, public base URL 5, auth 35,
+769 tests in total: state machine 22, tickets 96, tasks 12, projects 37, workspaces 9, onboarding 47, agent-readable operating rules 13, public base URL 5, auth 36,
 admin 8, API keys 10, monitor 18, workflows 34, quick-create builder 12, documents 36, document tickets 16, document render 18, gantt helpers 35, admin nav 5, view hash 8, migrations 56, role lists 6, title bar 11, dashboard redesign 17, ticket detail redesign 20, projects redesign 22, tickets list redesign 24, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 7, admin users 3, theme tints 12, new ticket redesign 11, admin overview redesign 9, admin users redesign 11.
 
 ## Accounts & authentication
