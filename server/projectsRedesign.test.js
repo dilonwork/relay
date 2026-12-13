@@ -330,6 +330,81 @@ async function main() {
     assert.ok(css.includes('.project-card-actions'), 'actions-row style exists');
   });
 
+  // Workspace management UI (ticket 119cbdf3, S4).
+  await ok('S4: the Workspaces panel manages members, slots, keys and pin upgrades (ticket 119cbdf3)', () => {
+    const panel = readSrc('WorkspacesPanel.tsx');
+    assert.ok(panel.includes('api.listProjectWorkspaces'), 'panel lists only the caller\'s Workspaces');
+    assert.ok(panel.includes('api.createWorkspace'), 'panel creates a Workspace under the Project');
+    assert.ok(panel.includes('api.getWorkspaceDetail'), 'panel loads members/assignments/pins/keys');
+    assert.ok(panel.includes('api.addWorkspaceMember'), 'panel adds members');
+    assert.ok(panel.includes('api.removeWorkspaceMember'), 'panel removes members');
+    assert.ok(panel.includes('confirmRemove'), 'removal asks for inline confirmation');
+    assert.ok(panel.includes('api.assignWorkspaceRole'), 'panel assigns role slots explicitly');
+    assert.ok(panel.includes('api.unassignWorkspaceRole'), 'panel unassigns role slots');
+    assert.ok(panel.includes('api.issueWorkspaceKey'), 'panel issues scoped keys');
+    assert.ok(panel.includes('shown only once'), 'the one-time key box says so');
+    assert.ok(panel.includes('api.revokeWorkspaceKey'), 'panel revokes scoped keys');
+    assert.ok(panel.includes('confirmRevoke'), 'revoke asks for inline confirmation');
+    assert.ok(panel.includes('api.upgradeWorkspacePin'), 'panel carries the explicit pin upgrade action');
+    assert.ok(panel.includes('can_manage'), 'controls render from the server-computed gate');
+    const projectsPanel = readSrc('ProjectsPanel.tsx');
+    assert.ok(projectsPanel.includes('WorkspacesPanel'), 'Projects page hosts the panel per project card');
+    assert.ok(projectsPanel.includes('workspacesProjectId'), 'one project\'s panel open at a time');
+  });
+
+  await ok('S4: App loads my Workspaces and wires the TicketList filter and New ticket selector (ticket 119cbdf3)', () => {
+    const app = readSrc('App.tsx');
+    assert.ok(app.includes('api.listMyWorkspaces'), 'App loads the caller\'s Workspaces');
+    assert.ok(app.includes('workspaceFilter'), 'App owns the Workspace filter state');
+    assert.ok(app.includes('onWorkspacesChanged={loadMyWorkspaces}'), 'membership changes reload the list');
+    assert.ok(app.includes('workspace_id: workspaceId'), 'ticket creation names the Workspace');
+    const list = readSrc('TicketList.tsx');
+    assert.ok(list.includes('filterTicketsByWorkspace'), 'list filters by Workspace client-side');
+    assert.ok(list.includes('Filter by Workspace'), 'selector is labelled');
+    assert.ok(list.includes('Legacy unscoped'), 'legacy rows stay reachable');
+    assert.ok(list.includes('showWorkspaceFilter'), 'selector hidden in the single-default default experience');
+    const form = readSrc('NewTicketForm.tsx');
+    assert.ok(form.includes('showWorkspaceSelector'), 'New ticket selector only when there is a choice');
+    assert.ok(form.includes('new-workspace'), 'selector is labelled');
+  });
+
+  await ok('S4: management routes exist and delegate to the service (ticket 119cbdf3)', () => {
+    const index = fs.readFileSync(path.join(__dirname, 'index.js'), 'utf8');
+    for (const route of [
+      "app.get('/api/workspaces'",
+      "app.get('/api/projects/:id/workspaces'",
+      "app.post('/api/projects/:id/workspaces'",
+      "app.get('/api/projects/:id/workspaces/:workspaceId'",
+      "app.post('/api/projects/:id/workspaces/:workspaceId/members'",
+      "app.delete('/api/projects/:id/workspaces/:workspaceId/members/:userId'",
+      "app.post('/api/projects/:id/workspaces/:workspaceId/assignments'",
+      "app.delete('/api/projects/:id/workspaces/:workspaceId/assignments'",
+      "app.post('/api/projects/:id/workspaces/:workspaceId/keys'",
+      "app.post('/api/projects/:id/workspaces/:workspaceId/keys/:keyId/revoke'",
+    ]) {
+      assert.ok(index.includes(route), `route exists: ${route}`);
+    }
+    for (const service of [
+      'projects.listMyWorkspaces', 'projects.createWorkspace', 'projects.getWorkspaceDetail',
+      'projects.addWorkspaceMember', 'projects.removeWorkspaceMember',
+      'projects.assignWorkspaceRole', 'projects.unassignWorkspaceRole',
+      'projects.issueWorkspaceKey', 'projects.revokeWorkspaceKey',
+    ]) {
+      assert.ok(index.includes(service), `route delegates: ${service}`);
+    }
+  });
+
+  await ok('S4: workspace CSS uses theme variables only, no light blocks in dark mode (ticket 119cbdf3)', () => {
+    const css = readSrc('index.css');
+    const start = css.indexOf('.workspaces-panel');
+    assert.ok(start > 0, 'workspace panel styles exist');
+    const block = css.slice(start);
+    assert.ok(block.includes('.tickets-workspace-filter'), 'TicketList selector styled');
+    assert.ok(block.includes('@media (max-width: 720px)'), 'mobile rules exist');
+    const hexes = block.match(/#[0-9a-fA-F]{3,8}\b/g) || [];
+    assert.deepEqual(hexes, [], `no hard-coded colours in the S4 block: ${hexes.join(', ')}`);
+  });
+
   console.log(`\n${passed} projects redesign tests passed.`);
 }
 

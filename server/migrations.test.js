@@ -1023,6 +1023,31 @@ async function main() {
       '037: every backfill INSERT must be ON CONFLICT DO NOTHING so re-running is a no-op');
   });
 
+  await ok('migration 038 makes member removal durable with tombstones and insert triggers (ticket 119cbdf3)', async () => {
+    const sql = readMigration('038_workspace_member_removals.sql');
+    assert.ok(sql.includes('CREATE TABLE IF NOT EXISTS workspace_member_removals'),
+      '038: must create the tombstone table idempotently');
+    assert.ok(sql.includes('PRIMARY KEY (workspace_id, user_id)'),
+      '038: one tombstone per (Workspace, user) pair');
+    assert.ok(sql.includes('REFERENCES workspaces(id) ON DELETE CASCADE'),
+      '038: tombstones die with their Workspace');
+    assert.ok(sql.includes('CREATE OR REPLACE FUNCTION skip_removed_workspace_member()'),
+      '038: the guard function must be replaceable on re-run');
+    assert.ok(sql.includes('RETURN NULL'),
+      '038: a tombstoned insert is silently skipped, so the 036 backfill cannot resurrect');
+    assert.ok(sql.includes('BEFORE INSERT ON workspace_members'),
+      '038: membership inserts are guarded');
+    assert.ok(sql.includes('BEFORE INSERT ON workspace_role_assignments'),
+      '038: assignment inserts are guarded too — the backfill re-creates both');
+    assert.ok(sql.includes('DROP TRIGGER IF EXISTS trg_skip_removed_workspace_member'),
+      '038: trigger creation must be idempotent');
+    assert.ok(sql.includes('DELETE FROM workspace_members m'),
+      '038: cleanup deletes memberships re-created before the triggers existed');
+    assert.ok(sql.includes('DELETE FROM workspace_role_assignments a'),
+      '038: cleanup deletes assignments the same way');
+    assert.ok(sql.includes('119cbdf3'), '038: header must name this ticket');
+  });
+
   console.log(`\n${passed} migration tests passed.`);
 }
 

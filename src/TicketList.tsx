@@ -1,6 +1,6 @@
 import { Fragment, useState } from 'react';
 import type { ReactElement } from 'react';
-import type { Project, PublicUser, QueueEntry, Workflow } from './api';
+import type { Project, PublicUser, QueueEntry, Workflow, WorkspaceSummary } from './api';
 import {
   QUEUE_TABS,
   ROLE_LABELS,
@@ -10,6 +10,7 @@ import {
   filterTicketsByStatus,
   filterTicketsByStatusGroup,
   filterTicketsByTitle,
+  filterTicketsByWorkspace,
   formatTime,
   groupTicketsByProject,
   groupTicketsByStatus,
@@ -51,6 +52,15 @@ interface TicketListProps {
   // Opens the ticket detail in its own view.
   onSelectTicket: (id: string) => void;
   projectName: (id: string | null) => string;
+  // Workspace filter (ticket 119cbdf3, S4): the caller's own
+  // Workspaces and the selected filter ('all', 'legacy', or one
+  // Workspace id). Client-side over the loaded tickets, composing
+  // with search, chips and grouping; 'all' is the default
+  // experience. The selector renders only when the caller belongs
+  // to more than one Workspace or a non-default one.
+  workspaces: WorkspaceSummary[];
+  workspaceFilter: string;
+  onWorkspaceFilterChange: (value: string) => void;
 }
 
 type Density = 'comfortable' | 'compact';
@@ -71,6 +81,9 @@ export default function TicketList(props: TicketListProps) {
     selectedId,
     onSelectTicket,
     projectName,
+    workspaces,
+    workspaceFilter,
+    onWorkspaceFilterChange,
   } = props;
 
   const [query, setQuery] = useState('');
@@ -171,13 +184,18 @@ export default function TicketList(props: TicketListProps) {
   // the rows it shows; tab switches are client-side, no round trip.
   // The status filter (Admin Overview deep-link, ticket 1b17c264)
   // narrows the same set before the tab and the search, so the counts
-  // and the rows agree with the status chip.
-  const statusTickets = filterTicketsByStatus(tickets, statusFilter);
-  const counts = countTicketsByTab(statusTickets, queueTickets, query);
+  // and the rows agree with the status chip. The Workspace filter
+  // (ticket 119cbdf3, S4) narrows first of all — tickets and the
+  // claimable queue alike — so every count below agrees with it.
+  const workspaceTickets = filterTicketsByWorkspace(tickets, workspaceFilter);
+  const workspaceQueue = filterTicketsByWorkspace(queueTickets, workspaceFilter);
+  const statusTickets = filterTicketsByStatus(workspaceTickets, statusFilter);
+  const counts = countTicketsByTab(statusTickets, workspaceQueue, query);
   const tabTickets = filterTicketsByTitle(
-    ticketsForTab(statusTickets, tab, queueTickets),
+    ticketsForTab(statusTickets, tab, workspaceQueue),
     query
   );
+  const showWorkspaceFilter = workspaces.length > 1 || workspaces.some((w) => !w.is_default);
 
   // Group counts come from the same searched set, so a chip's count is
   // exactly the rows it shows. The group filter and grouping only
@@ -369,6 +387,27 @@ export default function TicketList(props: TicketListProps) {
             Uncategorized — tickets with no project yet. A PM can assign them from the ticket
             detail below.
           </span>
+        )}
+        {/* Workspace selector (ticket 119cbdf3, S4): only the
+            caller's own Workspaces, plus legacy-unscoped. Hidden
+            for the single-default-Workspace default experience. */}
+        {showWorkspaceFilter && (
+          <label className="tickets-workspace-filter">
+            Workspace
+            <select
+              value={workspaceFilter}
+              onChange={(e) => onWorkspaceFilterChange(e.target.value)}
+              aria-label="Filter by Workspace"
+            >
+              <option value="all">All my Workspaces</option>
+              {workspaces.map((w) => (
+                <option key={w.id} value={w.id}>
+                  {w.project_name ? `${w.project_name} · ` : ''}{w.name}{w.is_default ? ' (Default)' : ''}
+                </option>
+              ))}
+              <option value="legacy">Legacy unscoped</option>
+            </select>
+          </label>
         )}
         {/* Status group chips + group-by (ticket 506116ea): ALL tab only.
             One horizontally scrollable chip row, one chip per group plus

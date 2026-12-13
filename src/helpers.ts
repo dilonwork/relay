@@ -143,6 +143,23 @@ export function filterTicketsByStatus<T extends { status: string }>(
   return tickets.filter((ticket) => ticket.status === status);
 }
 
+// Workspace filter (ticket 119cbdf3, S4): the TicketList Workspace
+// selector, client-side over the tickets already loaded (the list
+// endpoint already returns only Workspaces the caller belongs to,
+// plus legacy rows). Null or 'all' means no filter — the default
+// experience; 'legacy' keeps only legacy-unscoped tickets
+// (workspace_id NULL); anything else is one Workspace id. Composes
+// with the status filter, search, chips and grouping because
+// TicketList applies it before all of them.
+export function filterTicketsByWorkspace<T extends { workspace_id?: string | null }>(
+  tickets: T[],
+  workspaceId: string | null
+): T[] {
+  if (!workspaceId || workspaceId === 'all') return [...tickets];
+  if (workspaceId === 'legacy') return tickets.filter((ticket) => !ticket.workspace_id);
+  return tickets.filter((ticket) => ticket.workspace_id === workspaceId);
+}
+
 // Admin Users redesign (ticket ea0c9a68): the toolbar search + role +
 // project filters, client-side over the users already loaded. The
 // search matches username or display name; 'all' means no filter on

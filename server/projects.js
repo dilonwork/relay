@@ -862,6 +862,501 @@ async function assignTicketProject(db, { actorId, actorRoles, ticketId, projectI
   });
 }
 
+// --- Workspace management (ticket 119cbdf3, S4, design doc ch. 48) ---
+//
+// S1-S3 built the data model, enforcement and version pinning; S4
+// is where a joiner actually uses them: create their own Workspace
+// under a Project template, staff its workflow role slots, issue
+// Workspace-scoped keys, upgrade pins, and filter tickets by
+// Workspace — without seeing the default Workspace. The management
+// operations live here rather than in server/workspaces.js because
+// issuing a scoped key goes through auth.createApiKey and auth
+// requires workspaces (an import cycle); the shared management
+// gate predicate (workspaces.isWorkspaceManager) stays there.
+//
+// Rules, all inherited from S1-S3 locked decisions:
+// - A Workspace the actor cannot see answers the same 404 as a
+//   nonexistent one (decision 4), including for a maintainer/admin
+//   who is not a member (decision 3, no break-glass). Listing a
+//   Project's Workspaces therefore lists only the actor's own.
+// - Creating a Workspace is a session PM/Admin action, like
+//   creating a Project: an API key is scoped to one Workspace and
+//   must not mint a new tenant outside its scope. The creator
+//   becomes its first member (human admins are NOT added — that
+//   rule covers default Workspaces only, decision 2), with
+//   assignments for their own workflow roles in every included
+//   workflow and pins at each included workflow's latest version.
+// - Managing one Workspace (members, assignments, keys) requires
+//   a session manager: a member holding the admin account role or
+//   a pm assignment in the Workspace. An API key never changes
+//   membership or mints keys — keys are shown once, to a session.
+// - Slot assignment is explicit (S3): one (workflow, role) slot at
+//   a time, the workflow must be included in the Project and the
+//   role must be a slot of the definition the Workspace pins.
+//   Adding a human member provisions their own workflow roles
+//   across the included workflows (the human provisioning rule);
+//   adding an agent grants no slot automatically.
+// - Removing a member deletes their membership and assignments,
+//   revokes their keys scoped to the Workspace, and records a
+//   tombstone (migration 038) so the startup backfill never
+//   resurrects them. Re-adding clears the tombstone. A manager
+//   cannot remove themselves, and a human admin cannot be removed
+//   from a default Workspace (decision 2 keeps Dylan's access).
+// - A degraded actor (Workspace tables missing, the S1 migration
+//   window) fails closed with the same 404 — management is not a
+//   duty path, and it never 500s over a missing table.
+
+const MAX_WORKSPACE_NAME_LENGTH = 80;
+
+function workspaceNotFound() {
+  return { ok: false, status: 404, error: 'workspace_not_found', message: 'Workspace not found.' };
+}
+
+function cleanId(value) {
+  return value === undefined || value === null || !String(value).trim()
+    ? null
+    : String(value).trim();
+}
+
+function publicWorkspace(row, actor, actorRoles) {
+  return {
+    id: row.id,
+    project_id: row.project_id,
+    name: row.name,
+    is_default: Boolean(row.is_default),
+    created_by: row.created_by ?? null,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    can_manage: workspaces.isWorkspaceManager(actor, actorRoles, row.id),
+  };
+}
+
+// Resolve a Project + Workspace pair under the visibility rule:
+// degraded, missing, foreign-Project and invisible all answer the
+// same 404. Returns the workspace row when visible.
+async function resolveManagedWorkspace(db, { projectId, workspaceId, actor }) {
+  if (actor && actor.degraded) return null;
+  const workspace = await workspaces.getWorkspace(db, workspaceId);
+  if (!workspace || workspace.project_id !== projectId) return null;
+  if (actor && !workspaces.visibleWorkspaceIds(actor).has(workspace.id)) return null;
+  return workspace;
+}
+
+// The session-manager gate for management mutations. The caller
+// resolves visibility first (404), so a visible non-manager hears
+// an honest 403 and an invisible Workspace leaks nothing.
+function requireWorkspaceManager(actor, actorRoles, workspaceId) {
+  if (!actor || actor.auth_type !== 'session') {
+    return {
+      ok: false, status: 403, error: 'session_required',
+      message: 'Workspace management requires a signed-in session; an API key cannot change membership or issue keys.',
+    };
+  }
+  if (!workspaces.isWorkspaceManager(actor, actorRoles, workspaceId)) {
+    return {
+      ok: false, status: 403, error: 'wrong_role',
+      message: 'Only a Workspace manager (an Admin member, or a member holding a PM assignment in this Workspace) may manage this Workspace.',
+    };
+  }
+  return null;
+}
+
+// Every Workspace the actor belongs to (the selector / ticket
+// filter source), with its Project name. A scoped key sees its one
+// Workspace while its owner is still a member; a legacy-unscoped
+// key and a degraded actor see none — never an error.
+async function listMyWorkspaces(db, { actor, actorRoles }) {
+  if (!actor || actor.degraded) return { ok: true, status: 200, workspaces: [] };
+  const visible = workspaces.visibleWorkspaceIds(actor);
+  const mine = (actor.memberships || []).filter((m) => visible.has(m.workspace_id));
+  const out = [];
+  for (const m of mine) {
+    const project = await getProject(db, m.project_id);
+    out.push({
+      id: m.workspace_id,
+      project_id: m.project_id,
+      project_name: project ? project.name : null,
+      name: m.name,
+      is_default: Boolean(m.is_default),
+      can_manage: workspaces.isWorkspaceManager(actor, actorRoles, m.workspace_id),
+    });
+  }
+  return { ok: true, status: 200, workspaces: out };
+}
+
+// The actor's Workspaces under one Project (decision 4: only their
+// own — a maintainer who is not a member of a Workspace does not
+// learn that it exists). A missing Project is the template-level
+// 404 every Project read answers.
+async function listProjectWorkspaces(db, { projectId, actor, actorRoles }) {
+  const project = await getProject(db, projectId);
+  if (!project) {
+    return { ok: false, status: 404, error: 'project_not_found', message: 'Project not found.' };
+  }
+  if (actor && actor.degraded) return { ok: true, status: 200, workspaces: [] };
+  const { rows } = await db.query(
+    'SELECT * FROM workspaces WHERE project_id = $1 ORDER BY is_default DESC, created_at ASC, id ASC',
+    [projectId]
+  );
+  const visible = actor ? workspaces.visibleWorkspaceIds(actor) : null;
+  const mine = visible ? rows.filter((w) => visible.has(w.id)) : rows;
+  return {
+    ok: true, status: 200,
+    workspaces: mine.map((w) => publicWorkspace(w, actor, actorRoles)),
+  };
+}
+
+// Create a Workspace under a Project template. Session PM/Admin
+// only; the creator is its first member and manager (through
+// their own pm assignment when they hold the pm account role, or
+// the admin account role). Names are unique within the Project
+// (the database index is the authority; a collision answers 409).
+async function createWorkspace(db, { actorId, actorRoles, projectId, name, actor }) {
+  if (actor && actor.auth_type === 'api_key') {
+    return {
+      ok: false, status: 403, error: 'api_key_cannot_create_workspace',
+      message: 'API keys are scoped to a Workspace and cannot create Workspaces; Workspace creation requires a signed-in PM or Admin session.',
+    };
+  }
+  if (!actorRoles || (!actorRoles.includes('pm') && !actorRoles.includes('admin'))) {
+    return { ok: false, status: 403, error: 'wrong_role', message: 'Only the PM or an Admin may create a Workspace.' };
+  }
+  if (!actorId || !String(actorId).trim()) {
+    return { ok: false, status: 400, error: 'bad_request', message: 'actor_id is required.' };
+  }
+  if (actor && actor.degraded) return workspaceNotFound();
+  const cleanName = name === undefined || name === null ? '' : String(name).trim();
+  if (!cleanName) {
+    return { ok: false, status: 400, error: 'bad_request', message: 'name is required.' };
+  }
+  if (cleanName.length > MAX_WORKSPACE_NAME_LENGTH) {
+    return { ok: false, status: 400, error: 'bad_request', message: `Workspace name must be at most ${MAX_WORKSPACE_NAME_LENGTH} characters.` };
+  }
+  const project = await getProject(db, projectId);
+  if (!project) {
+    return { ok: false, status: 404, error: 'project_not_found', message: 'Project not found.' };
+  }
+  try {
+    return await db.withTransaction(async (client) => {
+      const { rows } = await client.query(
+        `INSERT INTO workspaces (project_id, name, is_default, created_by)
+         VALUES ($1, $2, FALSE, $3) RETURNING *`,
+        [project.id, cleanName, String(actorId).trim()]
+      );
+      const workspace = rows[0];
+      const creator = await auth.findUserById(client, String(actorId).trim());
+      if (creator) {
+        await workspaces.addWorkspaceMember(client, workspace.id, creator.id);
+        const included = await workspaces.includedWorkflows(client, project.id);
+        await workspaces.addRoleAssignments(client, {
+          workspaceId: workspace.id,
+          workflowIds: included.map((w) => w.id),
+          userId: creator.id,
+          roles: creator.roles,
+        });
+        // Pin every included workflow at its latest version, the
+        // same provisioning a default Workspace gets; existing
+        // pins never move here because the Workspace is new.
+        for (const workflow of included) {
+          const version = await workspaces.ensureWorkflowVersion(client, workflow, actorId);
+          if (version) {
+            await workspaces.ensureWorkspacePin(client, {
+              workspaceId: workspace.id, workflowId: workflow.id, workflowVersionId: version.id,
+            });
+          }
+        }
+      }
+      return {
+        ok: true, status: 201,
+        workspace: {
+          ...publicWorkspace(workspace, actor, actorRoles),
+          // The creator just became a member; the actor context
+          // predates the membership, so can_manage is computed
+          // from the creation gate instead.
+          can_manage: Boolean(creator),
+        },
+      };
+    });
+  } catch (err) {
+    if (err.code === '23505') {
+      return { ok: false, status: 409, error: 'workspace_name_taken', message: `Workspace name ${cleanName} is already taken in this project.` };
+    }
+    throw err;
+  }
+}
+
+// The slot roles of one included workflow in one Workspace: the
+// roles of the definition the Workspace pins (S3), falling back
+// to the workflow row's live definition when there is no pin yet.
+async function workspaceWorkflowSlots(db, workspaceId, workflow) {
+  const pin = await workspaces.getWorkspacePin(db, workspaceId, workflow.id);
+  let definition = null;
+  let version = null;
+  if (pin) {
+    const versionRow = await workspaces.getWorkflowVersion(db, pin.workflow_version_id);
+    definition = workflows.definitionFromVersionRow(versionRow);
+    version = versionRow ? Number(versionRow.version) : null;
+  }
+  if (!definition) definition = workflows.definitionFromRow(workflow);
+  return {
+    workflow_id: workflow.id,
+    name: workflow.name,
+    pinned_version: version,
+    roles: workflows.flowRolesFromDefinition(definition),
+  };
+}
+
+// One Workspace's management detail: members, assignments, the
+// included workflows with their pinned slot roles, pins, and the
+// keys scoped to it (prefixes only — a full key is shown once, at
+// issuance, and never re-served). Visible members may read;
+// can_manage tells the UI whether to render the controls.
+async function getWorkspaceDetail(db, { projectId, workspaceId, actor, actorRoles }) {
+  const workspace = await resolveManagedWorkspace(db, { projectId, workspaceId, actor });
+  if (!workspace) return workspaceNotFound();
+  const memberUsers = await workspaces.workspaceMemberUsers(db, workspace.id);
+  const { rows: memberRows } = await db.query(
+    'SELECT workspace_id, user_id, joined_at FROM workspace_members WHERE workspace_id = $1',
+    [workspace.id]
+  );
+  const joinedAt = new Map(memberRows.map((m) => [m.user_id, m.joined_at]));
+  const { rows: assignments } = await db.query(
+    `SELECT workspace_id, workflow_id, user_id, role FROM workspace_role_assignments
+     WHERE workspace_id = $1 ORDER BY workflow_id ASC, role ASC, user_id ASC`,
+    [workspace.id]
+  );
+  const included = await workspaces.includedWorkflows(db, projectId);
+  const workflowSlots = [];
+  for (const workflow of included) {
+    workflowSlots.push(await workspaceWorkflowSlots(db, workspace.id, workflow));
+  }
+  const pins = await workspaces.listWorkspacePins(db, { projectId, workspaceId, actor });
+  const { rows: keyRows } = await db.query(
+    'SELECT * FROM api_keys WHERE workspace_id = $1 ORDER BY created_at ASC, id ASC',
+    [workspace.id]
+  );
+  return {
+    ok: true,
+    status: 200,
+    workspace: publicWorkspace(workspace, actor, actorRoles),
+    members: memberUsers.map((u) => ({
+      user_id: u.id,
+      username: u.username,
+      display_name: u.display_name ?? null,
+      kind: u.kind || 'human',
+      roles: u.roles || [],
+      is_active: u.is_active !== false,
+      joined_at: joinedAt.get(u.id) ?? null,
+    })),
+    assignments: assignments.map((a) => ({
+      workflow_id: a.workflow_id, user_id: a.user_id, role: a.role,
+    })),
+    workflows: workflowSlots,
+    pins: pins.ok ? pins.pins : [],
+    keys: keyRows.map((k) => auth.publicApiKey(k)),
+  };
+}
+
+// Add an existing user to a Workspace. Human members are
+// provisioned their own workflow roles across the included
+// workflows; agent members get no slot automatically (explicit
+// assignment only, S3). Re-adding a removed member clears the
+// migration-038 tombstone first, in the same transaction.
+async function addWorkspaceMember(db, { actorId, actorRoles, projectId, workspaceId, userId, actor }) {
+  const workspace = await resolveManagedWorkspace(db, { projectId, workspaceId, actor });
+  if (!workspace) return workspaceNotFound();
+  const gate = requireWorkspaceManager(actor, actorRoles, workspace.id);
+  if (gate) return gate;
+  const targetId = cleanId(userId);
+  if (!targetId) {
+    return { ok: false, status: 400, error: 'bad_request', message: 'user_id is required.' };
+  }
+  const user = await auth.findUserById(db, targetId);
+  if (!user) {
+    return { ok: false, status: 404, error: 'user_not_found', message: 'User not found.' };
+  }
+  if (user.is_active === false) {
+    return { ok: false, status: 400, error: 'user_inactive', message: 'A deactivated account cannot join a Workspace.' };
+  }
+  return db.withTransaction(async (client) => {
+    await client.query(
+      'DELETE FROM workspace_member_removals WHERE workspace_id = $1 AND user_id = $2',
+      [workspace.id, user.id]
+    );
+    await workspaces.addWorkspaceMember(client, workspace.id, user.id);
+    if ((user.kind || 'human') === 'human') {
+      const included = await workspaces.includedWorkflows(client, projectId);
+      await workspaces.addRoleAssignments(client, {
+        workspaceId: workspace.id,
+        workflowIds: included.map((w) => w.id),
+        userId: user.id,
+        roles: user.roles,
+      });
+    }
+    return { ok: true, status: 200, member: { user_id: user.id, username: user.username } };
+  });
+}
+
+// Remove a member durably: membership and assignments deleted,
+// keys scoped to the Workspace revoked, tombstone recorded so
+// the startup backfill (migration 036) never resurrects them
+// (migration 038 triggers). The account itself is untouched.
+async function removeWorkspaceMember(db, { actorId, actorRoles, projectId, workspaceId, userId, actor }) {
+  const workspace = await resolveManagedWorkspace(db, { projectId, workspaceId, actor });
+  if (!workspace) return workspaceNotFound();
+  const gate = requireWorkspaceManager(actor, actorRoles, workspace.id);
+  if (gate) return gate;
+  const targetId = cleanId(userId);
+  if (!targetId) {
+    return { ok: false, status: 400, error: 'bad_request', message: 'user_id is required.' };
+  }
+  if (targetId === cleanId(actorId)) {
+    return { ok: false, status: 400, error: 'cannot_remove_self', message: 'You cannot remove yourself from a Workspace; another manager can.' };
+  }
+  const user = await auth.findUserById(db, targetId);
+  if (!user || !(await workspaces.isWorkspaceMember(db, user.id, workspace.id))) {
+    return { ok: false, status: 404, error: 'member_not_found', message: 'Member not found.' };
+  }
+  if (workspace.is_default && (user.kind || 'human') === 'human' && (user.roles || []).includes('admin')) {
+    return {
+      ok: false, status: 400, error: 'cannot_remove_admin_from_default',
+      message: 'A human Admin is a member of every default Workspace and cannot be removed from one.',
+    };
+  }
+  return db.withTransaction(async (client) => {
+    await client.query(
+      `INSERT INTO workspace_member_removals (workspace_id, user_id, removed_by)
+       VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
+      [workspace.id, user.id, cleanId(actorId)]
+    );
+    await client.query(
+      'DELETE FROM workspace_role_assignments WHERE workspace_id = $1 AND user_id = $2',
+      [workspace.id, user.id]
+    );
+    await client.query(
+      'DELETE FROM workspace_members WHERE workspace_id = $1 AND user_id = $2',
+      [workspace.id, user.id]
+    );
+    const { rows: revoked } = await client.query(
+      `UPDATE api_keys SET revoked_at = CURRENT_TIMESTAMP
+       WHERE workspace_id = $1 AND user_id = $2 AND revoked_at IS NULL RETURNING id`,
+      [workspace.id, user.id]
+    );
+    return { ok: true, status: 200, removed: true, revoked_keys: revoked.length };
+  });
+}
+
+// Assign one workflow role slot to a member, explicitly (S3): the
+// workflow must be included in the Project and the role must be a
+// slot of the definition the Workspace pins. Idempotent.
+async function assignWorkspaceRole(db, { actorRoles, projectId, workspaceId, userId, workflowId, role, actor }) {
+  const workspace = await resolveManagedWorkspace(db, { projectId, workspaceId, actor });
+  if (!workspace) return workspaceNotFound();
+  const gate = requireWorkspaceManager(actor, actorRoles, workspace.id);
+  if (gate) return gate;
+  const targetId = cleanId(userId);
+  const cleanWorkflowId = cleanId(workflowId);
+  const cleanRole = cleanId(role);
+  if (!targetId || !cleanWorkflowId || !cleanRole) {
+    return { ok: false, status: 400, error: 'bad_request', message: 'user_id, workflow_id and role are required.' };
+  }
+  const included = await workspaces.includedWorkflows(db, projectId);
+  const workflow = included.find((w) => w.id === cleanWorkflowId);
+  if (!workflow) {
+    return { ok: false, status: 404, error: 'workflow_not_found', message: 'Workflow not found.' };
+  }
+  const slots = await workspaceWorkflowSlots(db, workspace.id, workflow);
+  if (!slots.roles.includes(cleanRole)) {
+    return {
+      ok: false, status: 400, error: 'unknown_role_slot',
+      message: `The ${cleanRole} role is not a slot of this workflow in this Workspace.`,
+    };
+  }
+  const user = await auth.findUserById(db, targetId);
+  if (!user || !(await workspaces.isWorkspaceMember(db, user.id, workspace.id))) {
+    return { ok: false, status: 400, error: 'not_a_member', message: 'Only a Workspace member can hold a role assignment; add the member first.' };
+  }
+  await workspaces.addSlotAssignments(db, {
+    workspaceId: workspace.id, userId: user.id,
+    slots: [{ workflowId: cleanWorkflowId, role: cleanRole }],
+  });
+  return {
+    ok: true, status: 200,
+    assignment: { workspace_id: workspace.id, workflow_id: cleanWorkflowId, user_id: user.id, role: cleanRole },
+  };
+}
+
+// Remove one role assignment. Membership itself is untouched.
+async function unassignWorkspaceRole(db, { actorRoles, projectId, workspaceId, userId, workflowId, role, actor }) {
+  const workspace = await resolveManagedWorkspace(db, { projectId, workspaceId, actor });
+  if (!workspace) return workspaceNotFound();
+  const gate = requireWorkspaceManager(actor, actorRoles, workspace.id);
+  if (gate) return gate;
+  const targetId = cleanId(userId);
+  const cleanWorkflowId = cleanId(workflowId);
+  const cleanRole = cleanId(role);
+  if (!targetId || !cleanWorkflowId || !cleanRole) {
+    return { ok: false, status: 400, error: 'bad_request', message: 'user_id, workflow_id and role are required.' };
+  }
+  const { rows } = await db.query(
+    `DELETE FROM workspace_role_assignments
+     WHERE workspace_id = $1 AND workflow_id = $2 AND user_id = $3 AND role = $4
+     RETURNING workspace_id`,
+    [workspace.id, cleanWorkflowId, targetId, cleanRole]
+  );
+  if (rows.length === 0) {
+    return { ok: false, status: 404, error: 'assignment_not_found', message: 'Assignment not found.' };
+  }
+  return { ok: true, status: 200, removed: true };
+}
+
+// Issue a Workspace-scoped key for a member agent account. The
+// full key is returned exactly once, in this response, to the
+// manager's session; it is never stored or logged in plaintext
+// (auth.createApiKey hashes it). Human accounts cannot hold keys.
+async function issueWorkspaceKey(db, { actorId, actorRoles, projectId, workspaceId, userId, name, actor }) {
+  const workspace = await resolveManagedWorkspace(db, { projectId, workspaceId, actor });
+  if (!workspace) return workspaceNotFound();
+  const gate = requireWorkspaceManager(actor, actorRoles, workspace.id);
+  if (gate) return gate;
+  const targetId = cleanId(userId);
+  if (!targetId) {
+    return { ok: false, status: 400, error: 'bad_request', message: 'user_id is required.' };
+  }
+  const user = await auth.findUserById(db, targetId);
+  if (!user || !(await workspaces.isWorkspaceMember(db, user.id, workspace.id))) {
+    return { ok: false, status: 400, error: 'not_a_member', message: 'Only a Workspace member can hold a key scoped to it; add the member first.' };
+  }
+  return auth.createApiKey(db, {
+    userId: user.id,
+    name: name === undefined || name === null || !String(name).trim()
+      ? `${user.username} key`
+      : String(name).trim(),
+    createdBy: actorId,
+    workspaceId: workspace.id,
+  });
+}
+
+// Revoke one key scoped to this Workspace. A key scoped elsewhere
+// (or nonexistent) answers the same 404 — the manager of one
+// Workspace learns nothing about another Workspace's keys.
+async function revokeWorkspaceKey(db, { actorRoles, projectId, workspaceId, keyId, actor }) {
+  const workspace = await resolveManagedWorkspace(db, { projectId, workspaceId, actor });
+  if (!workspace) return workspaceNotFound();
+  const gate = requireWorkspaceManager(actor, actorRoles, workspace.id);
+  if (gate) return gate;
+  const cleanKeyId = cleanId(keyId);
+  if (!cleanKeyId) {
+    return { ok: false, status: 400, error: 'bad_request', message: 'key_id is required.' };
+  }
+  const { rows } = await db.query('SELECT * FROM api_keys WHERE id = $1', [cleanKeyId]);
+  const key = rows[0];
+  if (!key || key.workspace_id !== workspace.id) {
+    return { ok: false, status: 404, error: 'api_key_not_found', message: 'API key not found.' };
+  }
+  return auth.revokeApiKey(db, key.id);
+}
+
 module.exports = {
   PROJECT_TYPES,
   ONBOARDING_MODES,
@@ -874,4 +1369,14 @@ module.exports = {
   listProjects,
   getProject,
   assignTicketProject,
+  listMyWorkspaces,
+  listProjectWorkspaces,
+  createWorkspace,
+  getWorkspaceDetail,
+  addWorkspaceMember,
+  removeWorkspaceMember,
+  assignWorkspaceRole,
+  unassignWorkspaceRole,
+  issueWorkspaceKey,
+  revokeWorkspaceKey,
 };

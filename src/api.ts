@@ -18,6 +18,11 @@ export interface Ticket {
   developer_id: string | null;
   description: string;
   project_id: string | null;
+  // The Workspace the ticket belongs to (ticket f9f34724, S1);
+  // null means legacy-unscoped. Optional so older payloads
+  // type-check. The TicketList Workspace filter (ticket 119cbdf3,
+  // S4) reads it client-side.
+  workspace_id?: string | null;
   // The workflow the ticket follows (design doc ch. 15); null means
   // the built-in 14-state development flow.
   workflow_id: string | null;
@@ -143,6 +148,59 @@ export interface WorkspaceWorkflowPin {
   workflow_id: string;
   workflow_version_id: string;
   version: number | null;
+}
+
+// A Workspace the caller belongs to (ticket 119cbdf3, S4): the
+// management list and the TicketList filter source. The API only
+// ever returns the caller's own Workspaces — a Workspace they do
+// not belong to is indistinguishable from nonexistent. can_manage
+// is the server-computed management gate (Admin member, or member
+// holding a PM assignment in the Workspace); the UI renders
+// controls from it but the server re-checks every mutation.
+export interface WorkspaceSummary {
+  id: string;
+  project_id: string;
+  project_name?: string | null;
+  name: string;
+  is_default: boolean;
+  created_by?: string | null;
+  created_at?: string;
+  updated_at?: string;
+  can_manage: boolean;
+}
+
+export interface WorkspaceMember {
+  user_id: string;
+  username: string;
+  display_name: string | null;
+  kind: string;
+  roles: string[];
+  is_active: boolean;
+  joined_at: string | null;
+}
+
+export interface WorkspaceAssignment {
+  workflow_id: string;
+  user_id: string;
+  role: string;
+}
+
+// One included workflow of a Workspace with the slot roles of the
+// definition it pins (ticket 119cbdf3, S4).
+export interface WorkspaceWorkflowSlots {
+  workflow_id: string;
+  name: string;
+  pinned_version: number | null;
+  roles: string[];
+}
+
+export interface WorkspaceDetail {
+  workspace: WorkspaceSummary;
+  members: WorkspaceMember[];
+  assignments: WorkspaceAssignment[];
+  workflows: WorkspaceWorkflowSlots[];
+  pins: WorkspaceWorkflowPin[];
+  keys: ApiKey[];
 }
 
 // A built-in example workflow for the editor's one-click templates
@@ -363,6 +421,9 @@ export interface ApiKey {
   user_id: string;
   name: string;
   key_prefix: string;
+  // The Workspace the key is scoped to (ticket f9f34724, S1);
+  // null means legacy-unscoped.
+  workspace_id?: string | null;
   created_by: string | null;
   created_by_name: string | null;
   created_at: string;
@@ -449,7 +510,7 @@ export const api = {
     return request<Ticket[]>(qs ? `/api/tickets?${qs}` : '/api/tickets');
   },
   getTicket: (id: string) => request<TicketWithHistory>(`/api/tickets/${encodeURIComponent(id)}`),
-  createTicket: (payload: { title: string; description: string; source: string; project_id?: string | null; workflow_id?: string | null; reason?: string; document_id?: string | null }) =>
+  createTicket: (payload: { title: string; description: string; source: string; project_id?: string | null; workflow_id?: string | null; workspace_id?: string | null; reason?: string; document_id?: string | null }) =>
     request<Ticket>('/api/tickets', { method: 'POST', body: JSON.stringify(payload) }),
   transitionTicket: (
     id: string,
@@ -648,6 +709,57 @@ export const api = {
         method: 'POST',
         body: JSON.stringify({ workflow_id: workflowId, workflow_version_id: workflowVersionId }),
       }
+    ),
+  // Workspace management (ticket 119cbdf3, S4): the caller's own
+  // Workspaces, creation under a Project template, member and
+  // role-slot management, and scoped keys shown exactly once.
+  // Mutations are session-manager only server-side.
+  listMyWorkspaces: () =>
+    request<{ workspaces: WorkspaceSummary[] }>('/api/workspaces'),
+  listProjectWorkspaces: (projectId: string) =>
+    request<{ workspaces: WorkspaceSummary[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/workspaces`
+    ),
+  createWorkspace: (projectId: string, name: string) =>
+    request<{ workspace: WorkspaceSummary }>(
+      `/api/projects/${encodeURIComponent(projectId)}/workspaces`,
+      { method: 'POST', body: JSON.stringify({ name }) }
+    ),
+  getWorkspaceDetail: (projectId: string, workspaceId: string) =>
+    request<WorkspaceDetail>(
+      `/api/projects/${encodeURIComponent(projectId)}/workspaces/${encodeURIComponent(workspaceId)}`
+    ),
+  addWorkspaceMember: (projectId: string, workspaceId: string, userId: string) =>
+    request<{ member: { user_id: string; username: string } }>(
+      `/api/projects/${encodeURIComponent(projectId)}/workspaces/${encodeURIComponent(workspaceId)}/members`,
+      { method: 'POST', body: JSON.stringify({ user_id: userId }) }
+    ),
+  removeWorkspaceMember: (projectId: string, workspaceId: string, userId: string) =>
+    request<{ removed: boolean; revoked_keys: number }>(
+      `/api/projects/${encodeURIComponent(projectId)}/workspaces/${encodeURIComponent(workspaceId)}/members/${encodeURIComponent(userId)}`,
+      { method: 'DELETE' }
+    ),
+  assignWorkspaceRole: (projectId: string, workspaceId: string, userId: string, workflowId: string, role: string) =>
+    request<{ assignment: WorkspaceAssignment & { workspace_id: string } }>(
+      `/api/projects/${encodeURIComponent(projectId)}/workspaces/${encodeURIComponent(workspaceId)}/assignments`,
+      { method: 'POST', body: JSON.stringify({ user_id: userId, workflow_id: workflowId, role }) }
+    ),
+  unassignWorkspaceRole: (projectId: string, workspaceId: string, userId: string, workflowId: string, role: string) =>
+    request<{ removed: boolean }>(
+      `/api/projects/${encodeURIComponent(projectId)}/workspaces/${encodeURIComponent(workspaceId)}/assignments`,
+      { method: 'DELETE', body: JSON.stringify({ user_id: userId, workflow_id: workflowId, role }) }
+    ),
+  // Issue a Workspace-scoped key: the response carries the full
+  // key exactly once — copy it now.
+  issueWorkspaceKey: (projectId: string, workspaceId: string, userId: string, name?: string) =>
+    request<{ key: ApiKey }>(
+      `/api/projects/${encodeURIComponent(projectId)}/workspaces/${encodeURIComponent(workspaceId)}/keys`,
+      { method: 'POST', body: JSON.stringify({ user_id: userId, name }) }
+    ),
+  revokeWorkspaceKey: (projectId: string, workspaceId: string, keyId: string) =>
+    request<{ key: ApiKey }>(
+      `/api/projects/${encodeURIComponent(projectId)}/workspaces/${encodeURIComponent(workspaceId)}/keys/${encodeURIComponent(keyId)}/revoke`,
+      { method: 'POST' }
     ),
   // Rotate a role agent's API key (ticket 3c34953d): revokes the
   // agent's active key(s) and returns the fresh full key exactly

@@ -14,6 +14,7 @@ const {
   countTicketsByTab,
   filterTicketsByStatusGroup,
   filterTicketsByTitle,
+  filterTicketsByWorkspace,
   groupTicketsByProject,
   groupTicketsByStatus,
   isClarificationState,
@@ -528,6 +529,22 @@ const queue = [
       { from: 'in_test', to: 'needs_clarification', role: 'tester', requires_reason: false, requires_handoff: false, kind: 'forward', self_check: false },
     ];
     assert.equal(isClarificationState(mixed, 'needs_clarification'), false);
+  });
+
+  await ok('the Workspace filter keeps one Workspace, legacy only, or everything (ticket 119cbdf3)', () => {
+    const rows = [
+      { id: 'a', workspace_id: 'ws-default' },
+      { id: 'b', workspace_id: 'ws-joiner' },
+      { id: 'c', workspace_id: null },
+      { id: 'd' },
+    ];
+    assert.deepEqual(filterTicketsByWorkspace(rows, null).map((t) => t.id), ['a', 'b', 'c', 'd'],
+      'no filter is the default experience');
+    assert.deepEqual(filterTicketsByWorkspace(rows, 'all').map((t) => t.id), ['a', 'b', 'c', 'd']);
+    assert.deepEqual(filterTicketsByWorkspace(rows, 'ws-joiner').map((t) => t.id), ['b']);
+    assert.deepEqual(filterTicketsByWorkspace(rows, 'legacy').map((t) => t.id), ['c', 'd'],
+      'legacy keeps NULL-workspace rows, including older payloads without the field');
+    assert.deepEqual(filterTicketsByWorkspace(rows, 'ws-unknown'), []);
   });
 
   console.log(`\n${passed} tickets list redesign tests passed.`);

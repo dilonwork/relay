@@ -772,6 +772,187 @@ app.post('/api/projects/:id/workspaces/:workspaceId/workflow-pins', async (req, 
   }
 });
 
+// --- Workspace management (ticket 119cbdf3, S4) ---
+// Create/list/select Workspaces under a Project, manage members
+// and workflow-scoped role assignments, issue/revoke scoped keys
+// (shown once, to a manager's session only). A Workspace the
+// caller does not belong to answers the same 404 as a nonexistent
+// one — including for a maintainer/admin non-member (decision 3).
+// The service (server/projects.js) enforces the gates; these
+// routes pass the actor context through like every other route.
+
+// The caller's own Workspaces across all Projects: the selector
+// and TicketList filter source.
+app.get('/api/workspaces', async (req, res) => {
+  try {
+    const result = await projects.listMyWorkspaces(db, {
+      actor: req.actor, actorRoles: req.user.roles,
+    });
+    res.json({ workspaces: result.workspaces });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/projects/:id/workspaces', async (req, res) => {
+  try {
+    const result = await projects.listProjectWorkspaces(db, {
+      projectId: req.params.id, actor: req.actor, actorRoles: req.user.roles,
+    });
+    if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
+    res.json({ workspaces: result.workspaces });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/projects/:id/workspaces', async (req, res) => {
+  try {
+    const result = await projects.createWorkspace(db, {
+      actorId: req.user.id,
+      actorRoles: req.user.roles,
+      projectId: req.params.id,
+      name: req.body ? req.body.name : undefined,
+      actor: req.actor,
+    });
+    if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
+    res.status(201).json({ workspace: result.workspace });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/projects/:id/workspaces/:workspaceId', async (req, res) => {
+  try {
+    const result = await projects.getWorkspaceDetail(db, {
+      projectId: req.params.id,
+      workspaceId: req.params.workspaceId,
+      actor: req.actor,
+      actorRoles: req.user.roles,
+    });
+    if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
+    res.json({
+      workspace: result.workspace,
+      members: result.members,
+      assignments: result.assignments,
+      workflows: result.workflows,
+      pins: result.pins,
+      keys: result.keys,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/projects/:id/workspaces/:workspaceId/members', async (req, res) => {
+  try {
+    const result = await projects.addWorkspaceMember(db, {
+      actorId: req.user.id,
+      actorRoles: req.user.roles,
+      projectId: req.params.id,
+      workspaceId: req.params.workspaceId,
+      userId: req.body ? req.body.user_id : undefined,
+      actor: req.actor,
+    });
+    if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
+    res.json({ member: result.member });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/projects/:id/workspaces/:workspaceId/members/:userId', async (req, res) => {
+  try {
+    const result = await projects.removeWorkspaceMember(db, {
+      actorId: req.user.id,
+      actorRoles: req.user.roles,
+      projectId: req.params.id,
+      workspaceId: req.params.workspaceId,
+      userId: req.params.userId,
+      actor: req.actor,
+    });
+    if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
+    res.json({ removed: result.removed, revoked_keys: result.revoked_keys });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/projects/:id/workspaces/:workspaceId/assignments', async (req, res) => {
+  try {
+    const result = await projects.assignWorkspaceRole(db, {
+      actorId: req.user.id,
+      actorRoles: req.user.roles,
+      projectId: req.params.id,
+      workspaceId: req.params.workspaceId,
+      userId: req.body ? req.body.user_id : undefined,
+      workflowId: req.body ? req.body.workflow_id : undefined,
+      role: req.body ? req.body.role : undefined,
+      actor: req.actor,
+    });
+    if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
+    res.json({ assignment: result.assignment });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/projects/:id/workspaces/:workspaceId/assignments', async (req, res) => {
+  try {
+    const result = await projects.unassignWorkspaceRole(db, {
+      actorId: req.user.id,
+      actorRoles: req.user.roles,
+      projectId: req.params.id,
+      workspaceId: req.params.workspaceId,
+      userId: req.body ? req.body.user_id : undefined,
+      workflowId: req.body ? req.body.workflow_id : undefined,
+      role: req.body ? req.body.role : undefined,
+      actor: req.actor,
+    });
+    if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
+    res.json({ removed: result.removed });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Issue a Workspace-scoped key for a member agent: the full key is
+// in this response exactly once and never re-served.
+app.post('/api/projects/:id/workspaces/:workspaceId/keys', async (req, res) => {
+  try {
+    const result = await projects.issueWorkspaceKey(db, {
+      actorId: req.user.id,
+      actorRoles: req.user.roles,
+      projectId: req.params.id,
+      workspaceId: req.params.workspaceId,
+      userId: req.body ? req.body.user_id : undefined,
+      name: req.body ? req.body.name : undefined,
+      actor: req.actor,
+    });
+    if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
+    res.status(201).json({ key: result.key });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/projects/:id/workspaces/:workspaceId/keys/:keyId/revoke', async (req, res) => {
+  try {
+    const result = await projects.revokeWorkspaceKey(db, {
+      actorId: req.user.id,
+      actorRoles: req.user.roles,
+      projectId: req.params.id,
+      workspaceId: req.params.workspaceId,
+      keyId: req.params.keyId,
+      actor: req.actor,
+    });
+    if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
+    res.json({ key: result.key });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.delete('/api/workflows/:id', async (req, res) => {
   try {
     const result = await workflows.deleteWorkflow(db, req.params.id, {
