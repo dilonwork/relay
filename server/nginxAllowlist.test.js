@@ -16,8 +16,12 @@
 // to live. The HTTPS assertions below pin that shape — 443
 // listeners, certificate path references only (never PEM material),
 // and the ^~ acme-challenge location that must keep winning over
-// the dotfile regex block so renewal keeps working. Port 80 stays
-// dual-open until the follow-up migration.
+// the dotfile regex block so renewal keeps working.
+//
+// Ticket ad5e67f9 (2026-12-13): after every agent helper moved to
+// https, port 80 became a redirect server — acme-challenge served
+// on 80, everything else 301 to https; the full site lives on the
+// 443 server only. No HSTS (short-lived IP certificate).
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -51,7 +55,9 @@ async function main() {
   const text = fs.readFileSync(CONFIG, 'utf8');
 
   await ok('the config serves the production build from dist', async () => {
-    const block = blockAfter(text, 'location / {');
+    // Search from the 443 server: the port-80 server's location /
+    // is the https redirect (ticket ad5e67f9).
+    const block = blockAfter(text.slice(text.indexOf('listen 443')), 'location / {');
     assert.ok(block.includes('root /home/opc/relay/dist;'), 'dist root missing from location /');
     assert.ok(block.includes('try_files $uri $uri/ /index.html;'), 'SPA fallback (index.html) missing from location /');
   });
@@ -85,11 +91,17 @@ async function main() {
     assert.ok(text.includes('location = /relay-main-2026-11-12.zip {'), 'missing /relay-main zip location');
   });
 
-  await ok('the config listens on 443 with TLS and keeps 80 dual-open', async () => {
-    assert.ok(text.includes('listen 80 default_server;'), 'port 80 listener missing (dual-open until the follow-up migration)');
+  await ok('port 80 redirects to 443 and the full site listens on 443 with TLS', async () => {
+    assert.ok(text.includes('listen 80 default_server;'), 'port 80 listener missing');
+    assert.ok(text.includes('return 301 https://$host$request_uri;'), 'port 80 must 301-redirect to https');
     assert.ok(text.includes('listen 443 ssl http2;'), '443 ssl listener missing');
     assert.ok(text.includes('listen [::]:443 ssl http2;'), 'IPv6 443 ssl listener missing');
     assert.ok(text.includes('ssl_protocols TLSv1.2 TLSv1.3;'), 'ssl_protocols must pin TLSv1.2/TLSv1.3');
+    assert.ok(!text.includes('Strict-Transport-Security'), 'no HSTS with the short-lived IP certificate');
+    // The redirect server must not serve the site: exactly one dist
+    // root and one /api/ proxy, both on the 443 server.
+    assert.equal(text.split('root /home/opc/relay/dist;').length - 1, 1, 'dist root must appear once (443 server only)');
+    assert.equal(text.split('location /api/ {').length - 1, 1, '/api/ location must appear once (443 server only)');
   });
 
   await ok('the config references certificate paths only, never PEM material', async () => {
@@ -107,6 +119,9 @@ async function main() {
     const block = blockAfter(text, 'location ^~ /.well-known/acme-challenge/ {');
     assert.ok(block.includes('root /usr/share/nginx/html;'), 'acme-challenge root missing');
     assert.ok(block.includes('try_files $uri =404;'), 'acme-challenge try_files missing');
+    // Served on both servers: port 80 for HTTP-01 renewal (never
+    // redirected), 443 for parity.
+    assert.equal(text.split('location ^~ /.well-known/acme-challenge/ {').length - 1, 2, 'acme-challenge location must exist on the 80 and 443 servers');
   });
 
   console.log(`\n${passed} nginx allowlist tests passed.`);

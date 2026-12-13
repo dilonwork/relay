@@ -238,9 +238,11 @@ account or password anywhere in the code.
   the `/.well-known/acme-challenge/` location kept reachable for
   renewal. The checked-in `deploy/nginx/relay.conf` is the source
   of truth and references certificate paths only — no key or cert
-  material in the repo. External 443 still awaits OCI security
-  list ingress; port 80 stays dual-open until the follow-up
-  migration.
+  material in the repo. OCI security list 443 ingress opened
+  2026-12-13; every agent helper moved to https the same day
+  (ticket ad5e67f9), so port 80 now only serves the ACME challenge
+  path and 301-redirects everything else to https. No HSTS
+  (short-lived IP certificate).
 - **VM-level settings (dylannet-2, not in the repo):** `/home/opc` is
   `711` and `/home/opc/relay` is `2711` (setgid + 711 — traverse only,
   no listing); `.env` stays `600`; `dist/` is `2755` with the SELinux
