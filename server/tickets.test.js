@@ -65,13 +65,14 @@ class FakeDb {
   // only id, category, project and the link matter to createTicket.
   // parent_document_id marks a build plan (ticket f3642631): the
   // plan's parent prototype is the document the link belongs on.
-  seedDocument({ id, category_id = 'cat-proto', project_id = 'proj-1', implementation_ticket_id = null, parent_document_id = null }) {
+  seedDocument({ id, category_id = 'cat-proto', project_id = 'proj-1', implementation_ticket_id = null, parent_document_id = null, workspace_id = null }) {
     const row = {
       id: id || `doc-${++this.seq}`,
       category_id,
       project_id,
       implementation_ticket_id,
       parent_document_id,
+      workspace_id,
       title: 'Seed prototype',
       content: '',
       source: 'manual',
@@ -3397,6 +3398,87 @@ async function main() {
     assert.deepEqual(conflict.blocking, [{ id: 'hidden', status: 'hidden', files: [] }]);
     assert.ok(!conflict.message.includes('server/secret.js'), 'blocker files not named');
     assert.ok(!conflict.message.includes('t-b-dev'), 'blocker id not named');
+  });
+
+  await ok('S2: duplicate-implementation guard redacts a linked ticket in another Workspace', async () => {
+    const { db } = s2TwoWorkspaces();
+    db.seedActiveWorkflow('proj-1');
+    const memberA = s2Actor({ userId: 'pm-a', memberOf: ['ws-a'] });
+    // Visible prototype in ws-a whose linked ticket sits in ws-b:
+    // the duplicate still blocks, but id and status stay hidden.
+    db.seedTicket({ id: 't-b-impl', status: 'in_dev', project_id: 'proj-2', workspace_id: 'ws-b' });
+    const foreignLinked = db.seedDocument({
+      id: 'doc-foreign-linked', project_id: 'proj-1', workspace_id: 'ws-a', implementation_ticket_id: 't-b-impl',
+    });
+    const denied = await tickets.createTicket(db, {
+      actorId: 'pm-a', actorRoles: ['pm'], title: 'Implement again', description: 'Goal, scope, acceptance.',
+      projectId: 'proj-1', documentId: foreignLinked.id, actor: memberA,
+    });
+    assert.deepEqual([denied.ok, denied.status, denied.error], [false, 409, 'duplicate_implementation']);
+    assert.ok(!denied.message.includes('t-b-impl'), 'linked ticket id not named');
+    assert.ok(!denied.message.includes('in_dev'), 'linked ticket status not named');
+    // A linked ticket the actor can see is still named, as before.
+    const ownLinked = db.seedDocument({
+      id: 'doc-own-linked', project_id: 'proj-1', workspace_id: 'ws-a', implementation_ticket_id: 't-a',
+    });
+    const named = await tickets.createTicket(db, {
+      actorId: 'pm-a', actorRoles: ['pm'], title: 'Implement again', description: 'Goal, scope, acceptance.',
+      projectId: 'proj-1', documentId: ownLinked.id, actor: memberA,
+    });
+    assert.equal(named.status, 409);
+    assert.ok(named.message.includes('t-a'), 'visible linked ticket named');
+    assert.ok(named.message.includes('pending_dev'), 'visible linked status named');
+  });
+
+  await ok('S2: degraded scoped key keeps writing — claim and create survive missing Workspace tables', async () => {
+    const { db, inA } = s2TwoWorkspaces();
+    db.seedActiveWorkflow('proj-1');
+    // Migration window: every Workspace-table query throws.
+    const originalQuery = db.query.bind(db);
+    db.query = async (text, params) => {
+      if (/FROM workspaces|workspace_members|workspace_role_assignments/.test(text)) {
+        throw new Error('relation "workspaces" does not exist');
+      }
+      return originalQuery(text, params);
+    };
+    const degradedKey = {
+      user_id: 'eng-a', memberships: [], role_assignments: [],
+      key_workspace_id: 'ws-a', auth_type: 'api_key', degraded: true,
+    };
+    // Claim inside the preserved scope proceeds (gate degrades to
+    // pass); no 500.
+    const claim = await tickets.claimTicket(db, inA.id, { actorId: 'eng-a', actorRoles: ['engineer'], actor: degradedKey });
+    assert.equal(claim.ok, true, JSON.stringify(claim));
+    // Create under the Project lands in the key scope.
+    const degradedPmKey = { ...degradedKey, user_id: 'pm-a' };
+    const filed = await tickets.createTicket(db, {
+      actorId: 'pm-a', actorRoles: ['pm'], title: 'During window', description: 'Goal, scope, acceptance.',
+      projectId: 'proj-1', actor: degradedPmKey,
+    });
+    assert.equal(filed.ok, true, JSON.stringify(filed));
+    assert.equal(filed.ticket.workspace_id, 'ws-a');
+    // A degraded session has no anchor: explicit 404, never a throw.
+    const degradedSession = {
+      user_id: 'pm-a', memberships: [], role_assignments: [],
+      key_workspace_id: null, auth_type: 'session', degraded: true,
+    };
+    const denied = await tickets.createTicket(db, {
+      actorId: 'pm-a', actorRoles: ['pm'], title: 'No anchor', description: 'Goal, scope, acceptance.',
+      projectId: 'proj-1', actor: degradedSession,
+    });
+    assert.deepEqual([denied.ok, denied.status, denied.error], [false, 404, 'workspace_not_found']);
+  });
+
+  await ok('S2: a scoped PM key still creates tickets in its own Workspace (project-creation ban does not reach tickets)', async () => {
+    const { db } = s2TwoWorkspaces();
+    db.seedActiveWorkflow('proj-1');
+    const scopedPm = s2Actor({ userId: 'pm-both', memberOf: ['ws-a', 'ws-b'], keyWorkspaceId: 'ws-a', authType: 'api_key' });
+    const filed = await tickets.createTicket(db, {
+      actorId: 'pm-both', actorRoles: ['pm'], title: 'Scoped filing', description: 'Goal, scope, acceptance.',
+      projectId: 'proj-1', actor: scopedPm,
+    });
+    assert.equal(filed.ok, true, JSON.stringify(filed));
+    assert.equal(filed.ticket.workspace_id, 'ws-a');
   });
 
   console.log(`\n${passed} ticket service tests passed.`);

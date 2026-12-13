@@ -1773,6 +1773,33 @@ async function main() {
     assert.equal(own.ok, true, JSON.stringify(own));
   });
 
+  await ok('S2: degraded actor fails the admin onboarding gate closed with 404 — never a 500', async () => {
+    const db = new FakeDb();
+    const project = db.seedProject('Acme Support', 'external');
+    const agent = await auth.createAgent(db, {
+      username: 'acme-support-engineer', displayName: 'Acme Support Engineer', role: 'engineer', projectId: project.id,
+    });
+    assert.equal(agent.ok, true, JSON.stringify(agent));
+    // Migration window: Workspace-table queries throw. The admin
+    // package and key rotation are not duty paths; they fail
+    // closed with the explicit 404 instead of throwing.
+    const originalQuery = db.query.bind(db);
+    db.query = async (text, params) => {
+      if (/FROM workspaces|workspace_members|workspace_role_assignments/.test(text)) {
+        throw new Error('relation "workspaces" does not exist');
+      }
+      return originalQuery(text, params);
+    };
+    const degraded = {
+      user_id: 'admin-1', memberships: [], role_assignments: [],
+      key_workspace_id: null, auth_type: 'session', degraded: true,
+    };
+    const pkg = await onboarding.getOnboardingPackage(db, { projectId: project.id, role: 'engineer', actor: degraded });
+    assert.deepEqual([pkg.ok, pkg.status, pkg.error], [false, 404, 'project_not_found']);
+    const rotated = await onboarding.rotateOnboardingKey(db, { projectId: project.id, role: 'engineer', actorId: 'admin-1', actor: degraded });
+    assert.deepEqual([rotated.ok, rotated.status, rotated.error], [false, 404, 'project_not_found']);
+  });
+
   console.log(`\n${passed} onboarding package tests passed.`);
 }
 

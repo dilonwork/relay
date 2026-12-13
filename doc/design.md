@@ -65,6 +65,7 @@ Tickets carry project development work through a pipeline: the PM creates a requ
 43. Developer ID on the Stored Default Workflow: Pickup, Self-Check, Return, and Backfill
 44. YouTube Video Production Project: Dedicated Workflow
 45. Workspaces: Schema, Default Backfill, Membership, Workflow-Scoped Roles, Scoped Keys (S1)
+46. Workspace Enforcement: Visibility and Workflow-Scoped Roles on Every Endpoint (S2)
 - Appendix A State Code Reference
 - Appendix B Ticket Lifecycle Example
 
@@ -2240,11 +2241,12 @@ workflow-scoped (a topic-selection PM and a production PM are both
 (S3). A Project maintainer by default cannot see other Workspaces'
 private tickets.
 
-S1 is behavior-preserving: schema, backfill, membership,
+S1 was behavior-preserving: schema, backfill, membership,
 workflow-scoped role assignments, scoped keys and the actor context
-exist, but no endpoint changes behavior — visibility/role enforcement
-(404 for cross-Workspace access, never 403; lists and counts exclude
-other Workspaces) is S2.
+existed, but no endpoint changed behavior. Visibility/role
+enforcement (404 for cross-Workspace access, never 403; lists and
+counts exclude other Workspaces) landed in S2 — see ch. 46 for the
+current behavior; this chapter is the S1 record.
 
 ### Locked decisions carried by the chain
 
@@ -2356,8 +2358,8 @@ assignments, and the authenticating key's Workspace scope (null for
 sessions and legacy-unscoped keys). `server/workspaces.js` exports
 `actorWorkspaces`, `actorRoleAssignments`, `isWorkspaceMember`,
 `hasWorkflowRole`, `resolveActorContext` and the pure predicates
-`contextIsMember` / `contextHasWorkflowRole`. Nothing enforces on
-the context yet; S2 consumes it.
+`contextIsMember` / `contextHasWorkflowRole`. At S1 nothing enforced
+on the context yet; S2 consumes it (ch. 46).
 
 Actor resolution never fails authentication: if the Workspace
 tables are missing or the actor query throws (the startup window
@@ -2401,14 +2403,15 @@ WHERE k.revoked_at IS NULL AND k.workspace_id IS NULL AND u.project_id IS NULL;
 
 ### Known S1 gaps (by design, later tickets)
 
-- Ticket/document creation paths do not set `workspace_id` yet (S2);
-  rows created under a Project between S1 and S2 are picked up by the
-  backfill on the next startup.
+- Ticket/document creation paths did not set `workspace_id` at S1;
+  rows created under a Project between S1 and S2 were picked up by
+  the backfill on the next startup. S2 creation resolves the
+  Workspace (ch. 46).
 - Onboarding binding-time key minting and the admin create-key
   endpoint issue unscoped keys until the backfill scopes them
   (S3/S4 wire explicit scope).
 - No Workspace management UI/API (S4), no version pinning (S3), no
-  enforcement (S2), no YouTube merge (S5).
+  YouTube merge (S5). Enforcement landed in S2 (ch. 46).
 
 ### Tests
 
@@ -2464,8 +2467,16 @@ it to a ticket/document row.
 - Degraded actor context (Workspace tables missing, the S1
   migration window): memberships are unknown, not known-empty. A
   scoped key keeps its scope — the key row itself names it — so
-  duty keys keep working through the window; a session has no such
-  anchor and fails closed to legacy-unscoped data. Authentication
+  duty keys keep working through the window, writes included: the
+  scoped-role gate degrades to pass (visibility is already
+  governed by the preserved scope) and creation resolution lands
+  on the key scope without querying the missing tables. A session
+  or NULL-scope key has no such anchor and fails closed — legacy
+  data for reads, an explicit 404 `workspace_not_found` for
+  Project creation, never a 500 and never filing private work as
+  legacy. Admin onboarding package / key rotation and ticket
+  project assignment likewise fail closed with an explicit 404
+  under a degraded actor; they are not duty paths. Authentication
   itself never fails (ch. 45).
 - No actor (`undefined`): no enforcement. HTTP routes always pass
   `req.actor`; internal callers and pre-S2 service tests that omit
@@ -2540,6 +2551,37 @@ Topic PM is refused. The Video Production PM creating it, or an
 administrator adding membership directly in the database, are the
 workarounds; there is no membership UI until S4.
 
+### Project creation and ticket assignment (Leader ruling)
+
+Project creation is a session action. An API-key actor — scoped to
+a Workspace, or a legacy NULL-scope key — creating a Project is
+always refused with 403 `api_key_cannot_create_project`, internal
+and external alike: a key must not mint a new Project, default
+Workspace, role agents and fresh keys outside its scope. Session
+PM/Admin creation is unchanged, so external-project keys are only
+ever returned to a session. Ticket creation inside the key's own
+Workspace is unaffected.
+
+Moving a ticket between Projects (`PATCH /api/tickets/:id/project`)
+is gated on both ends. A scoped ticket requires membership in its
+Workspace (visibility already proves it) plus that workflow's `pm`
+assignment there; a session admin who is a member is also allowed,
+an admin API key is not. The target can never be
+NULL/uncategorized — a scoped ticket cannot be downgraded to
+legacy-unscoped, where every authenticated actor could read it
+(400 `uncategorized_not_allowed`; a legacy ticket assigned to
+uncategorized is unchanged). Moving into a Workspace requires
+membership plus the `pm` assignment there (session-admin-member
+exception as above), `workspace_id` updates with the move, and
+documents linked to the ticket — the prototype it implements and
+that prototype's attached plans — follow from the source Workspace
+so the link stays consistent; a linked document in some other
+Workspace is left in place, covered by the extras/duplicate-guard
+redaction below. A legacy ticket moving in requires the target
+`pm` assignment the same way. Moving into a Workspace the actor
+does not belong to answers the same 404 `workspace_not_found` as a
+nonexistent Workspace.
+
 ### Endpoint coverage
 
 Enforced with `req.actor`: tickets list/detail/transitions
@@ -2578,7 +2620,13 @@ keys.
 Claim-block details redact blockers the actor cannot see: a hidden
 dependency or file-conflict blocker reports
 `{ id: 'hidden', status: 'hidden' }` (files `[]`) and the message
-names no id, status or files. `depends_on` ids on a visible ticket
+names no id, status or files. Document read extras filter by the
+same predicate: an attached plan filed into another Workspace
+yields `attached_plan: null` (the earliest visible plan attaches),
+a linked implementation ticket in another Workspace yields a null
+badge, and the duplicate-implementation 409 still blocks but
+redacts the linked ticket's id and status when the actor cannot
+see it. `depends_on` ids on a visible ticket
 are not redacted — opaque references declared by someone with
 access. Queue and next-step display filter by visibility but still
 use account roles to decide claimability, so a member may see a
@@ -2587,19 +2635,25 @@ assignment; that is a display wart, not a data leak.
 
 ### Tests
 
-27 new tests (769 -> 796), all two-Workspace isolation in both
-directions where the ticket asks for it: `workspaces.test.js` +7
+37 new tests (769 -> 806), all two-Workspace isolation in both
+directions where the ticket asks for it: `workspaces.test.js` +9
 (visible-set matrix incl. scoped/revoked/NULL-scope/degraded,
 legacy visibility, scoped-role provisioned refusal and fallbacks,
-creation resolution), `tickets.test.js` +7 (list/detail/history/
-queue isolation, cross-Workspace claim/transition/plan 404 with no
-history, scoped and NULL-scope keys, non-member maintainer,
-Topic-vs-Production PM both directions for claim/transition/
-create, creation resolution, claim-block redaction),
-`documents.test.js` +3, `projects.test.js` +2 (count leakage,
-assign gates), `onboarding.test.js` +2, `auth.test.js` +2 (key
-default scope, auth_type/degraded), `monitor.test.js` +1,
-`admin.test.js` +1, `workflows.test.js` +1, `tasks.test.js` +1.
+creation resolution, degraded gate/creation write paths),
+`tickets.test.js` +10 (list/detail/history/queue isolation,
+cross-Workspace claim/transition/plan 404 with no history, scoped
+and NULL-scope keys, non-member maintainer, Topic-vs-Production PM
+both directions for claim/transition/create, creation resolution,
+claim-block redaction, duplicate-guard redaction, degraded claim/
+create, scoped PM key filing in its own Workspace),
+`documents.test.js` +4 (incl. extras isolation), `projects.test.js`
++5 (count leakage, assign visibility/membership, API-key project
+creation ban, assign source/target pm gates with no legacy
+downgrade and linked documents following, legacy move-in gate),
+`onboarding.test.js` +3 (incl. degraded admin gate fail-closed),
+`auth.test.js` +2 (key default scope, auth_type/degraded),
+`monitor.test.js` +1, `admin.test.js` +1, `workflows.test.js` +1,
+`tasks.test.js` +1.
 Existing fakes gained Workspace tables/handlers; one seed changed
 (`operatingRules.test.js`: the seeded admin agent is now a member
 of the Project default Workspace with its key scoped there, the

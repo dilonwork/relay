@@ -615,7 +615,12 @@ async function createTicket(db, { actorId, actorRoles, title, description, sourc
       const { rows: linkedRows } = await db.query('SELECT * FROM tickets WHERE id = $1', [documentRow.implementation_ticket_id]);
       const linked = linkedRows[0];
       if (linked && linked.status !== 'cancelled') {
-        return { ok: false, status: 409, error: 'duplicate_implementation', message: `This prototype already has an implementation ticket (${linked.id}, ${linked.status}).` };
+        // The document is visible but its linked ticket may sit in
+        // another Workspace (ticket fdc8d948, S2, locked decision
+        // 4): the 409 still blocks the duplicate, but id and status
+        // are redacted exactly like a hidden claim blocker.
+        const detail = workspaces.rowVisibleTo(actor, linked) ? ` (${linked.id}, ${linked.status})` : '';
+        return { ok: false, status: 409, error: 'duplicate_implementation', message: `This prototype already has an implementation ticket${detail}.` };
       }
     }
   }

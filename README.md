@@ -338,8 +338,8 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-796 tests in total: state machine 22, tickets 103, tasks 13, projects 39, workspaces 16, onboarding 49, agent-readable operating rules 13, public base URL 5, auth 38,
-admin 9, API keys 10, monitor 19, workflows 35, quick-create builder 12, documents 39, document tickets 16, document render 18, gantt helpers 35, admin nav 5, view hash 8, migrations 56, role lists 6, title bar 11, dashboard redesign 17, ticket detail redesign 20, projects redesign 22, tickets list redesign 24, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 7, admin users 3, theme tints 12, new ticket redesign 11, admin overview redesign 9, admin users redesign 11.
+806 tests in total: state machine 22, tickets 106, tasks 13, projects 42, workspaces 18, onboarding 50, agent-readable operating rules 13, public base URL 5, auth 38,
+admin 9, API keys 10, monitor 19, workflows 35, quick-create builder 12, documents 40, document tickets 16, document render 18, gantt helpers 35, admin nav 5, view hash 8, migrations 56, role lists 6, title bar 11, dashboard redesign 17, ticket detail redesign 20, projects redesign 22, tickets list redesign 24, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 7, admin users 3, theme tints 12, new ticket redesign 11, admin overview redesign 9, admin users redesign 11.
 
 ## Accounts & authentication
 
@@ -713,8 +713,14 @@ each sub-page owns its own form state and handlers.
   explicit `workspace_id` is validated against membership; a
   foreign or nonexistent Workspace is the same 404). Keys issued
   without an explicit scope default to the owner Project's default
-  Workspace. Multi-workflow provisioning and version pinning are
-  S3, management UI/API S4. See the design doc, ch. 45-46.
+  Workspace. Project creation is session-only — an API key (scoped
+  or legacy NULL-scope) cannot create Projects, internal or
+  external — and moving a ticket between Projects requires the
+  `pm` assignment in both Workspaces (a member session Admin may
+  also move); a Workspace ticket can never move back to
+  uncategorized, and its linked documents follow the move.
+  Multi-workflow provisioning and version pinning are S3,
+  management UI/API S4. See the design doc, ch. 45-46.
 - **Single-project view:** the ticket list has a project filter (all
   projects / uncategorized / one project). Picking a project shows only
   its tickets, with a one-line chip in the toolbar — the project name
