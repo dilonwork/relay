@@ -3031,13 +3031,14 @@ otherwise the server default applies as before.
 
 ### Tests
 
-13 new tests (835 -> 848): `workspaces.test.js` +7 (joiner
+14 new tests (835 -> 849): `workspaces.test.js` +8 (joiner
 create/staffed/pinned with no default visibility and the
 session/name refusals; detail member-only with non-member admin
 404; explicit staffing gates; keys shown-once, prefix-only
 listing, foreign-key revoke 404; removal durability against a
 simulated backfill re-insert, re-add, and both removal guards;
-pm-manager pin upgrade; my-Workspaces listing),
+pm-manager pin upgrade; pin upgrade session-only, API-key
+manager refused with the pin unmoved; my-Workspaces listing),
 `ticketsList.test.js` +1 (Workspace filter helper),
 `migrations.test.js` +1 (038 tombstone/triggers/cleanup shape),
 `projectsRedesign.test.js` +4 (panel wiring, App/list/form

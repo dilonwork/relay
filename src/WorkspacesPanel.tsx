@@ -94,6 +94,16 @@ export default function WorkspacesPanel(props: WorkspacesPanelProps) {
   }, [loadList]);
 
   useEffect(() => {
+    // Inline confirms and the shown-once key box are armed for one
+    // Workspace only: switching the selector disarms them, so a
+    // confirmation armed in one Workspace can never execute in
+    // another on a single click (member/workflow ids are shared
+    // across Workspaces).
+    setConfirmRemove(null);
+    setConfirmRevoke(null);
+    setConfirmUpgrade(null);
+    setIssuedKey(null);
+    setCopied(false);
     if (selectedId) void loadDetail(selectedId);
     else setDetail(null);
   }, [selectedId, loadDetail]);
