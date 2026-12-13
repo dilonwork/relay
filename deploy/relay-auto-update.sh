@@ -68,7 +68,10 @@ if [ "$(systemctl is-active relay)" != "active" ]; then
   rollback
   exit 1
 fi
-FRONT_CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 http://127.0.0.1/ || echo 000)
+# Port 80 redirects to 443 (ticket ad5e67f9); check the frontend over
+# HTTPS against the local nginx, keeping TLS verification (the
+# certificate is for the public IP, resolved to localhost here).
+FRONT_CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 --resolve 129.146.97.44:443:127.0.0.1 https://129.146.97.44/ || echo 000)
 if [ "$FRONT_CODE" != "200" ]; then
   log "ERROR: verification failed, frontend returned $FRONT_CODE (expected 200), rolling back"
   rollback
