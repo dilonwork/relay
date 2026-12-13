@@ -789,6 +789,39 @@ async function main() {
     assert.equal(db.users.length, 8);
   });
 
+  await ok('external creation with a long project name fits usernames and key names (ticket 68d55f2d)', async () => {
+    const db = new FakeDb();
+    db.seedActor('pm-1', ['pm']);
+    const res = await projects.createProject(db, {
+      actorId: 'pm-1', actorRoles: ['pm'],
+      name: 'A Very Long External Project Name For Length Testing',
+      description: '', type: 'external',
+    });
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(res.agents.length, 6);
+    const usernames = res.agents.map((a) => a.user.username);
+    assert.equal(new Set(usernames).size, 6, 'usernames unique under truncation');
+    for (const a of res.agents) {
+      assert.ok(a.user.username.length <= 60,
+        `username ${a.user.username} (${a.user.username.length}) fits the generated cap`);
+      assert.ok(a.user.username.endsWith(`-${a.user.roles[0]}`), 'role tail stays readable');
+      const keyRow = db.apiKeys.find((k) => k.user_id === a.user.id);
+      assert.ok(keyRow.name.length <= 64, `key name ${keyRow.name} fits the limit`);
+    }
+    // Fitting is deterministic and leaves short bases untouched.
+    assert.equal(projects.fitAgentUsernameBase('acme-support-engineer', 60), 'acme-support-engineer');
+    const longBase = 'youtube-onboarding-verify-20261213-video-production-video_producer';
+    const fitted = projects.fitAgentUsernameBase(longBase, 60);
+    assert.ok(fitted.length <= 60);
+    assert.ok(fitted.endsWith('-video_producer'));
+    assert.equal(projects.fitAgentUsernameBase(longBase, 60), fitted, 'deterministic');
+    assert.notEqual(
+      projects.fitAgentUsernameBase(longBase.replace(/.$/, 'x'), 60),
+      fitted,
+      'distinct long bases fit to distinct usernames',
+    );
+  });
+
   await ok('external creation rolls back when no free username exists for a role', async () => {
     const db = new FakeDb();
     db.seedActor('pm-1', ['pm']);

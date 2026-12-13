@@ -250,7 +250,7 @@ async function createAgentTx(client, { username, displayName, role, roles, proje
   if (skipKey) {
     return { ok: true, status: 201, user: created.user };
   }
-  const key = await createApiKey(client, { userId: created.user.id, name: `${created.user.username} key`, createdBy, workspaceId });
+  const key = await createApiKey(client, { userId: created.user.id, name: defaultApiKeyName(created.user.username), createdBy, workspaceId });
   if (!key.ok) return key;
   return { ok: true, status: 201, user: created.user, key: key.key.key };
 }
@@ -327,12 +327,24 @@ async function createAgent(db, { username, displayName, role, roles, projectId, 
     const created = await createAgentTx(client, {
       username, displayName, roles: roleList, projectId: cleanProjectId, createdBy: actorId, workspaceId,
     });
-    if (!created.ok || !workspaceId) return created;
+    if (!created.ok) {
+      // Abort, do not return: createAgentTx may already have
+      // inserted the user before the failing step, and returning
+      // an error object from inside withTransaction would commit
+      // that half-created agent (ticket 68d55f2d atomicity audit).
+      const err = new Error(created.message || created.error);
+      err.result = created;
+      throw err;
+    }
+    if (!workspaceId) return created;
     await workspaces.addWorkspaceMember(client, workspaceId, created.user.id);
     await workspaces.addRoleAssignments(client, {
       workspaceId, workflowIds: slotWorkflowIds, userId: created.user.id, roles: roleList,
     });
     return created;
+  }).catch((err) => {
+    if (err.result) return err.result;
+    throw err;
   });
 }
 
@@ -524,6 +536,29 @@ function parseBearerToken(req) {
 const API_KEY_PREFIX = 'rl_';
 const API_KEY_PREFIX_CHARS = 4;
 const MAX_API_KEY_NAME_LENGTH = 64;
+
+// The default name for a generated API key: "<username> key",
+// deterministically fitted to the key-name limit (ticket
+// 68d55f2d). Every generated-name minting path composes through
+// here — createAgentTx (provisioning, external project agents),
+// issueWorkspaceKey's default, onboarding key rotation — so a
+// long username (generated slugs once reached 66 chars, and a
+// manually created agent may carry a 64-char username) can never
+// overflow the limit and fail the mint. Short names are
+// unchanged. A name that would overflow keeps a readable head
+// plus a short hash of the full username, so distinct long
+// usernames still get distinct key names and re-issuing for the
+// same agent reproduces the same name. A user-supplied over-long
+// name is NOT fitted: createApiKey keeps answering the clean
+// 400 for those; only generated names are auto-fitted.
+function defaultApiKeyName(username) {
+  const name = `${username} key`;
+  if (name.length <= MAX_API_KEY_NAME_LENGTH) return name;
+  const hash = crypto.createHash('sha256').update(String(username)).digest('hex').slice(0, 6);
+  const headBudget = MAX_API_KEY_NAME_LENGTH - ' key'.length - hash.length - 1;
+  const head = String(username).slice(0, headBudget).replace(/-+$/, '');
+  return `${head}-${hash} key`;
+}
 
 function newApiKey() {
   return API_KEY_PREFIX + crypto.randomBytes(16).toString('hex');
@@ -854,6 +889,8 @@ module.exports = {
   newApiKey,
   apiKeyPrefix,
   publicApiKey,
+  MAX_API_KEY_NAME_LENGTH,
+  defaultApiKeyName,
   createApiKey,
   listApiKeys,
   listAllApiKeys,

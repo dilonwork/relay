@@ -3270,6 +3270,65 @@ free username, onboarding document build) aborts the
 transaction and nothing is created. That is the chosen
 semantics; there are no per-slot partial results.
 
+### Generated username and key-name length fitting (ticket 68d55f2d)
+
+Live verification of this action failed on a long Workspace
+name: the composed username
+`youtube-onboarding-verify-20261213-video-production-video_producer`
+is 66 characters, so the first key mint — named
+`<username> key` — exceeded the 64-character key-name limit
+(`MAX_API_KEY_NAME_LENGTH`) and aborted the whole package. The
+username itself also exceeded the 64-char username rule, which
+the transactional creation core does not re-validate. Tests had
+used short names.
+
+The fitting rule, enforced centrally so every provisioning
+path inherits it:
+
+- Generated usernames are capped at **60 characters** inside
+  `uniqueAgentUsername` (`projects.js`), the single funnel for
+  external createProject agents, type flip, pre-provisioning,
+  `provisionWorkflowAgents` and `provisionWorkspaceSlots`.
+  60 leaves room for the ` key` suffix inside the key-name
+  limit, and the cap reserves room for the `-2`..`-10`
+  collision suffixes. A base that fits passes through
+  unchanged (existing provisioning keeps its names, nobody is
+  renamed); a long base keeps a readable head and its role
+  tail joined by a 6-hex hash of the full base
+  (`fitAgentUsernameBase`), so distinct long bases stay
+  distinct and re-running reproduces the same username.
+- Generated key names compose through one helper,
+  `auth.defaultApiKeyName(username)`: `<username> key` when it
+  fits, otherwise a fitted head plus the same style of hash.
+  All three generated-name minting paths use it —
+  `createAgentTx` (first key), `issueWorkspaceKey`'s default
+  name, and onboarding key rotation — so even a manually
+  created agent with a 64-char username can be issued and
+  rotated keys. A user-supplied over-long key name is not
+  fitted: `createApiKey` keeps the clean 400. Both guarantees
+  are kept (username cap on generated paths *and* key-name
+  fitting), because pre-existing long usernames are not
+  renamed.
+- Audit of the other generated-name paths: username
+  composition exists only at the five `uniqueAgentUsername`
+  call sites above; key-name composition only at the three
+  sites above; display names are unbounded TEXT with no app
+  limit; document download filenames are already capped at 80
+  (`slugifyTitle`).
+
+Atomicity finding: the failed live attempts left nothing
+behind. Read-only live checks after the failure showed no
+users created that day, no username over 60 chars, and the
+verify Workspace holding only its creator; the nine agent
+accounts seen in the Add member dropdown were the pre-existing
+YouTube slot agents (created 2026-12-10/12, members of the
+default Workspace, not of the verify Workspace). The package
+transaction rolled back as designed. One adjacent leak was
+found and fixed in the same ticket: manual `createAgent`
+returned a `createAgentTx` failure from inside its transaction,
+which would have committed a half-created agent; it now aborts
+and rolls back.
+
 ### The shown-once package
 
 The response carries, per provisioned slot: username, workflow,
@@ -3314,7 +3373,20 @@ nothing created — the workspaces FakeDb learned user inserts
 and username lookup), `projectsRedesign.test.js` +1 (panel
 button/confirm/package copy+download, route and client wiring;
 the S4 disarm assertion now also covers the provision confirm
-and package).
+and package). Ticket 68d55f2d adds 5 (867 -> 872, counting the
+nginx-config sync tests that landed between):
+`workspaces.test.js` +3 (the live long-name shape provisions
+nine slots with fitted usernames/key names, deterministic and
+idempotent; extreme names still provision; a forced
+mid-package failure leaves zero users/memberships/assignments/
+keys/documents and the retry succeeds — the workspaces FakeDb
+gained snapshot/rollback transaction semantics),
+`projects.test.js` +1 (long-name external creation fits;
+`fitAgentUsernameBase` unit checks), `auth.test.js` +1
+(`defaultApiKeyName` fitting, 64-char-username agent creation,
+manual over-long key name still 400). The onboarding rotation
+test that pinned the old over-long-name 400 now pins the fitted
+rotation succeeding, keeping its return-path atomicity half.
 
 ### Known gaps deferred
 

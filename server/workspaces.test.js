@@ -412,7 +412,29 @@ class FakeDb {
   }
 
   async withTransaction(fn) {
-    return fn(this);
+    // Faithful transaction semantics (ticket 68d55f2d): snapshot
+    // every table, restore on throw — the same all-or-nothing the
+    // real BEGIN/ROLLBACK gives, so a forced mid-package failure
+    // can prove no half-provisioned state remains. Returning a
+    // value (even an error object) commits, exactly like the
+    // real client.
+    const tables = [
+      'projects', 'workflows', 'users', 'tickets', 'documents',
+      'apiKeys', 'workspaces', 'workspaceMembers',
+      'workspaceRoleAssignments', 'workflowVersions',
+      'workspacePins', 'workspaceMemberRemovals',
+    ];
+    const snapshot = Object.fromEntries(
+      tables.map((t) => [t, structuredClone(this[t])]),
+    );
+    const seq = this.seq;
+    try {
+      return await fn(this);
+    } catch (err) {
+      for (const t of tables) this[t] = snapshot[t];
+      this.seq = seq;
+      throw err;
+    }
   }
 }
 
@@ -1357,9 +1379,12 @@ async function main() {
   // Production (pm/engineer/video_producer/reviewer/ui_ux/
   // deployer) — nine slots, two PMs. A joiner PM creates their own
   // Workspace (staffed with their own pm slots only).
-  const s6Seed = async ({ type = 'external' } = {}) => {
+  const s6Seed = async ({
+    type = 'external', projectName = 'YouTube', workspaceName = 'Partner Team',
+    topicName = 'Topic Selection', prodName = 'Video Production',
+  } = {}) => {
     const db = new FakeDb();
-    db.seedProject('proj-yt', 'wf-prod', { name: 'YouTube', type });
+    db.seedProject('proj-yt', 'wf-prod', { name: projectName, type });
     const def = (pairs) => ({
       states: [
         ...pairs.map(([code, label], i) => ({
@@ -1378,14 +1403,14 @@ async function main() {
       })),
     });
     const topic = db.seedWorkflow('wf-topic', 'proj-yt');
-    topic.name = 'Topic Selection';
+    topic.name = topicName;
     Object.assign(topic, def([
       ['scanning', 'Scanning', 'worker'],
       ['scoring', 'Scoring', 'planner'],
       ['decision', 'Decision', 'pm'],
     ]));
     const prod = db.seedWorkflow('wf-prod', 'proj-yt');
-    prod.name = 'Video Production';
+    prod.name = prodName;
     Object.assign(prod, def([
       ['script', 'Script', 'pm'],
       ['production', 'Production', 'engineer'],
@@ -1399,7 +1424,7 @@ async function main() {
     db.seedUser('member-eng', { kind: 'human', roles: ['engineer'] });
     const defaultWs = await workspaces.ensureDefaultWorkspace(db, { projectId: 'proj-yt', createdBy: 'dylan' });
     const created = await projects.createWorkspace(db, {
-      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-yt', name: 'Partner Team',
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-yt', name: workspaceName,
       actor: s4Actor(db, 'joiner'),
     });
     assert.equal(created.ok, true, JSON.stringify(created));
@@ -1499,6 +1524,100 @@ async function main() {
     for (const slot of first.provisioned) {
       assert.ok(!second.package_markdown.includes(slot.key), 're-run package carries no keys');
     }
+  });
+
+  await ok('long names: the live shape provisions nine slots with fitted usernames and key names (ticket 68d55f2d)', async () => {
+    // The exact live failure: YouTube + onboarding-verify-20261213
+    // + Video Production + video_producer composed a 66-char
+    // username and the first key mint failed the whole package
+    // with "Key name must be at most 64 characters".
+    const seedOpts = { workspaceName: 'onboarding-verify-20261213' };
+    const { db, ws } = await s6Seed(seedOpts);
+    const result = await provision(db, ws, s4Actor(db, 'joiner'));
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.status, 201);
+    assert.equal(result.provisioned.length, 9, 'all nine slots provision');
+    const usernames = result.provisioned.map((s) => s.username);
+    assert.equal(new Set(usernames).size, 9, 'usernames unique');
+    for (const slot of result.provisioned) {
+      assert.ok(slot.username.length <= 60,
+        `username ${slot.username} (${slot.username.length}) fits the generated cap`);
+      assert.ok(slot.username.endsWith(`-${slot.role}`), 'role tail stays readable');
+      const keyRow = db.apiKeys.find((k) => k.user_id === slot.user_id);
+      assert.ok(keyRow.name.length <= 64,
+        `key name ${keyRow.name} (${keyRow.name.length}) fits the limit`);
+      assert.equal(keyRow.name, `${slot.username} key`, 'short-enough usernames keep the plain key name');
+    }
+    // Deterministic: a fresh seed with the same names reproduces
+    // the same usernames (no random component in the fitting).
+    const again = await s6Seed(seedOpts);
+    const rerun = await provision(again.db, again.ws, s4Actor(again.db, 'joiner'));
+    assert.deepEqual(
+      rerun.provisioned.map((s) => s.username).sort(),
+      [...usernames].sort(),
+      'fitted usernames are deterministic across runs',
+    );
+    // Idempotent re-run on the first seed provisions nothing.
+    const second = await provision(db, ws, s4Actor(db, 'joiner'));
+    assert.equal(second.status, 200);
+    assert.deepEqual(second.provisioned, []);
+    assert.equal(second.skipped.length, 9);
+  });
+
+  await ok('long names: extreme project/workspace/workflow names still provision (ticket 68d55f2d)', async () => {
+    const { db, ws } = await s6Seed({
+      projectName: 'A Very Long Project Name For Length Testing Purposes',
+      workspaceName: 'an-extremely-long-partner-workspace-name-20261213',
+      topicName: 'Topic Selection And Candidate Scoring Workflow',
+      prodName: 'Video Production And Publishing Workflow',
+    });
+    const result = await provision(db, ws, s4Actor(db, 'joiner'));
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.provisioned.length, 9);
+    const usernames = result.provisioned.map((s) => s.username);
+    assert.equal(new Set(usernames).size, 9, 'usernames unique under truncation');
+    for (const slot of result.provisioned) {
+      assert.ok(slot.username.length <= 60, `username ${slot.username} fits`);
+      assert.ok(slot.username.endsWith(`-${slot.role}`), 'role tail stays readable');
+      const keyRow = db.apiKeys.find((k) => k.user_id === slot.user_id);
+      assert.ok(keyRow.name.length <= 64, `key name ${keyRow.name} fits`);
+    }
+  });
+
+  await ok('atomicity: a forced mid-package failure leaves no half-provisioned state (ticket 68d55f2d)', async () => {
+    const { db, ws } = await s6Seed({ workspaceName: 'onboarding-verify-20261213' });
+    const before = {
+      users: db.users.length,
+      members: db.workspaceMembers.length,
+      assignments: db.workspaceRoleAssignments.length,
+      keys: db.apiKeys.length,
+      documents: db.documents.length,
+    };
+    // Fail the fifth key mint: four slots are fully created
+    // inside the transaction when the failure hits.
+    const realQuery = db.query.bind(db);
+    let keyInserts = 0;
+    db.query = async (text, params) => {
+      if (String(text).includes('INSERT INTO api_keys')) {
+        keyInserts++;
+        if (keyInserts === 5) throw new Error('forced mid-package failure');
+      }
+      return realQuery(text, params);
+    };
+    await assert.rejects(
+      provision(db, ws, s4Actor(db, 'joiner')),
+      /forced mid-package failure/,
+    );
+    db.query = realQuery;
+    assert.equal(db.users.length, before.users, 'no agent accounts remain');
+    assert.equal(db.workspaceMembers.length, before.members, 'no memberships remain');
+    assert.equal(db.workspaceRoleAssignments.length, before.assignments, 'no assignments remain');
+    assert.equal(db.apiKeys.length, before.keys, 'no keys remain');
+    assert.equal(db.documents.length, before.documents, 'no onboarding documents remain');
+    // And the package can simply be retried afterwards.
+    const retry = await provision(db, ws, s4Actor(db, 'joiner'));
+    assert.equal(retry.ok, true, JSON.stringify(retry));
+    assert.equal(retry.provisioned.length, 9, 'retry provisions all nine slots');
   });
 
   await ok('S6: a slot held by an active agent is skipped; a deactivated holder does not fill it (ticket 9f8086c9)', async () => {

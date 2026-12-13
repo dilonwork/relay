@@ -351,7 +351,7 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-867 tests in total: state machine 22, tickets 113, tasks 13, projects 49, workspaces 36, onboarding 55, agent-readable operating rules 13, public base URL 5, auth 39,
+872 tests in total: state machine 22, tickets 113, tasks 13, projects 50, workspaces 39, onboarding 55, agent-readable operating rules 13, public base URL 5, auth 40,
 admin 9, API keys 10, monitor 19, workflows 42, quick-create builder 12, documents 41, document tickets 16, document render 18, gantt helpers 35, admin nav 5, view hash 8, migrations 61, role lists 6, title bar 11, dashboard redesign 17, ticket detail redesign 20, projects redesign 27, tickets list redesign 25, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 10, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 9, admin users redesign 11.
 
 ## Accounts & authentication
@@ -795,8 +795,12 @@ each sub-page owns its own form state and handlers.
   documents, downloadable as one Markdown file) to hand to a
   partner PM agent. Slots held by an active agent are skipped,
   so re-running provisions nothing and mints no keys; a human
-  holder does not fill a slot. See the design doc, ch. 45-50
-  and `deploy/youtube-merge/README.md`.
+  holder does not fill a slot. Generated agent usernames are
+  capped at 60 characters and generated key names fitted to
+  the 64-character limit (ticket 68d55f2d), deterministically
+  with a short hash, so long project/workspace/workflow names
+  cannot fail provisioning; short names are unchanged. See the
+  design doc, ch. 45-50 and `deploy/youtube-merge/README.md`.
 - **Single-project view:** the ticket list has a project filter (all
   projects / uncategorized / one project). Picking a project shows only
   its tickets, with a one-line chip in the toolbar — the project name
