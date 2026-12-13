@@ -311,17 +311,19 @@ export default function App() {
         detailUsersLoadedRef.current = true;
         api.listUsers().then(setDetailUsers).catch(() => {});
       }
-      // The transition table follows the ticket's own workflow (ch. 15):
-      // the built-in table for a ticket with no workflow, that
-      // workflow's table otherwise.
-      const key = data.workflow_id || '__builtin__';
+      // The transition table follows the ticket's own workflow (ch. 15)
+      // and the version snapshot it was created under (ch. 47): the
+      // built-in table for a ticket with no workflow, that version's
+      // table otherwise — publishing a new version never changes the
+      // transitions an in-flight ticket's detail page offers.
+      const key = `${data.workflow_id || '__builtin__'}:${data.workflow_version_id || ''}`;
       const cached = metaCacheRef.current[key];
       if (cached) {
         setDetailMeta(cached);
       } else {
         setDetailMetaLoading(true);
         try {
-          const m = await api.metaTransitions(data.workflow_id);
+          const m = await api.metaTransitions(data.workflow_id, data.workflow_version_id);
           metaCacheRef.current[key] = m;
           setDetailMeta(m);
         } catch {

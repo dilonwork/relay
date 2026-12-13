@@ -658,6 +658,19 @@ async function updateWorkflow(db, id, { actorId, actorRoles, name, projectId, ro
   }
   const moveTo = projectId === undefined ? undefined : cleanProjectId(projectId);
   if (moveTo !== undefined) {
+    // Workspace enforcement (ticket fdc8d948, S2; move path closed
+    // in the S3 fix, ticket 0dec4b81): moving a workflow into a
+    // Project requires membership in one of its Workspaces, like
+    // creating one there or setting its chosen workflow — no admin
+    // break-glass (locked decision 3). Without this, a non-member
+    // admin could move a Global workflow into a foreign external
+    // Project and collect the freshly provisioned role-agent keys.
+    // A foreign target answers exactly like a nonexistent Project,
+    // before any pin, assignment or key is provisioned. Moving to
+    // Global (null) stays open to any admin.
+    if (moveTo && actor && !workspaces.actorProjectIds(actor).has(moveTo)) {
+      return { ok: false, status: 404, error: 'project_not_found', message: 'Project not found.' };
+    }
     const { rows: chosenBy } = await db.query(
       'SELECT id, name FROM projects WHERE workflow_id = $1 LIMIT 1',
       [row.id]

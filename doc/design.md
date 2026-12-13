@@ -2705,9 +2705,12 @@ locked.
 - `tickets.workflow_version_id`: the version the ticket was
   created under. `definitionForTicket` resolves the snapshot
   first, so transitions, claim gates, queue next-steps, monitor
-  stall checks and claim-block terminal states all run the
-  snapshot, never a later publish. The role map for built-in-flow
-  tickets comes from the Workspace's pinned chosen workflow.
+  stall checks, claim-block terminal states, the ticket detail
+  page's transition table (the UI passes `workflow_version_id`
+  and caches per version) and the document upload anchor all run
+  the snapshot, never a later publish. The role map for
+  built-in-flow tickets comes from the Workspace's pinned chosen
+  workflow.
 - Migration 037 is ensure-style and idempotent like 036: version 1
   from the current definition where none exists, pins for every
   Workspace/included-workflow pair `ON CONFLICT DO NOTHING` (an
@@ -2756,8 +2759,13 @@ workflow's slot.
   Workspace-scoped key shown once and the workflow's onboarding
   document; only a signed-in session mints agents (the S2
   API-key rule), and a provisioning failure is reported beside the
-  created workflow, never uncreating it. Moving a workflow out
-  leaves inert pins behind; ticket snapshots are untouched.
+  created workflow, never uncreating it. Moving a workflow into a
+  Project requires membership in one of its Workspaces, like
+  creating one there: a non-member admin gets the same 404
+  `project_not_found` as a nonexistent Project, before any pin,
+  assignment or key is provisioned (no break-glass key mint).
+  Moving a workflow out leaves inert pins behind; ticket
+  snapshots are untouched.
 - External Project creation: agents hold the chosen workflow's
   slot only. Type flip to external provisions every missing slot
   across all included workflows (the chosen slot is also filled by
@@ -2766,11 +2774,16 @@ workflow's slot.
   nothing.
 - Pre-provisioning accepts `workflow_id`: the duplicate check is
   per slot, so a second workflow's PM can be provisioned while
-  the first exists. Unaddressed pre-provisioning grants the role's
-  slots across included workflows.
+  the first exists. Unaddressed pre-provisioning grants the
+  role's slot only when exactly one included workflow uses the
+  role; when several do it is rejected `400 ambiguous_workflow`,
+  like ticket creation, and creates nothing.
 - Admin agent creation accepts `workflow_id`; unaddressed it
   grants the chosen workflow's slot (or the sole included
-  workflow's), never every workflow's.
+  workflow's), never every workflow's. An explicit `workflow_id`
+  the Project does not include is rejected 404
+  `workflow_not_found` before any agent or key is created — no
+  silent fallback to another workflow's slot.
 - S2's unprovisioned-workflow scoped-role fallback is retired for
   included workflows (assignments now exist); it remains for
   workflows a Project does not include, e.g. a Global Prototype
@@ -2784,6 +2797,9 @@ included, the role gate is that workflow's flow roles, the chat
 room names the workflow in multi-workflow Projects ("YouTube
 Topic Selection PM"), and the package names the agent holding
 that workflow's slot rather than the oldest agent with the role.
+An addressed slot with no active holder answers 404
+`agent_not_found` for both package and rotation — never another
+workflow's agent, whose key a rotation would wrongly revoke.
 Rotation keeps the rotated key's Workspace scope. The bundle
 carries one `## Workflow:` section per included workflow; a
 single-workflow bundle is byte-identical to before. Definitions
@@ -2830,7 +2846,14 @@ version/pin tables and handlers; two source-shape assertions
 follow the panel/api changes. No assertion was weakened: the
 pre-S3 live-edit onboarding tests seed no Workspace pin, so they
 still exercise the live-definition fallback, and pinned behavior
-is covered by the new tests.
+is covered by the new tests. First-round review fix +5
+(830 -> 835): `workflows.test.js` +1 (foreign-Project move 404,
+zero provisioning), `documents.test.js` +1 (upload anchor judged
+by the snapshot definition, both directions), `projects.test.js`
++1 (unaddressed pre-provisioning ambiguity), `auth.test.js` +1
+(explicit non-included `workflow_id` rejected, nothing created),
+`onboarding.test.js` +1 (addressed absent slot 404s, other
+workflow's key untouched).
 
 ### Known gaps deferred
 

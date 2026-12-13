@@ -744,24 +744,27 @@ async function requireDefaultWorkspaceMembership(db, actor, projectId) {
 // deactivated agent is skipped even when it is the oldest one for
 // the role — e.g. after a type flip replaced it with a fresh agent.
 // Among active agents the oldest wins, as before — except when a
-// workflow is addressed (ticket 0dec4b81, S3): then the agent
-// holding that workflow's slot assignment in the Workspace wins,
+// workflow is addressed (ticket 0dec4b81, S3): then only the agent
+// holding that workflow's slot assignment in the Workspace counts,
 // because a multi-workflow Project has a different PM per workflow
-// and the oldest PM overall may be the other workflow's.
+// and the oldest PM overall may be the other workflow's. An
+// addressed slot with no active holder answers null (callers 404
+// agent_not_found) — never another workflow's agent, whose package
+// would be misnamed and whose key a rotation would wrongly revoke
+// (S3 review fix).
 async function findRoleAgent(db, { projectId, role, workflowId, workspaceId }) {
   const { rows: agents } = await db.query(
     `SELECT * FROM users WHERE kind = 'agent' AND project_id = $1 ORDER BY created_at ASC, id ASC`,
     [projectId]
   );
   const active = agents.filter((u) => u.is_active && (u.roles || []).includes(role));
-  if (workflowId && workspaceId && active.length > 1) {
+  if (workflowId && workspaceId) {
     const { rows: assignments } = await db.query(
       'SELECT * FROM workspace_role_assignments WHERE workspace_id = $1 AND workflow_id = $2 AND role = $3',
       [workspaceId, workflowId, role]
     );
     const assigned = new Set(assignments.map((a) => a.user_id));
-    const preferred = active.find((u) => assigned.has(u.id));
-    if (preferred) return preferred;
+    return active.find((u) => assigned.has(u.id)) || null;
   }
   return active[0] || null;
 }

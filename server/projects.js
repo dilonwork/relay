@@ -501,7 +501,10 @@ async function preprovisionProjectAgent(db, { actorId, actorRoles, projectId, ro
     // role; the duplicate check is then per slot, so a second
     // workflow's PM can be provisioned while the first workflow's
     // PM exists. Unaddressed keeps the pre-S3 per-role check and
-    // grants the role's slots across every included workflow.
+    // grants the role's slot only when exactly one included
+    // workflow uses the role; when several do, the slot is
+    // ambiguous and the caller must name the workflow — one PM is
+    // never silently made every workflow's PM (S3 review fix).
     const cleanWorkflowId = workflowId === undefined || workflowId === null || !String(workflowId).trim()
       ? null
       : String(workflowId).trim();
@@ -521,6 +524,16 @@ async function preprovisionProjectAgent(db, { actorId, actorRoles, projectId, ro
       slots = [{ workflowId: cleanWorkflowId, role }];
     } else {
       slots = slotsForRole(entries, role);
+      if (slots.length > 1) {
+        const names = entries
+          .filter((e) => slots.some((s) => s.workflowId === e.workflow.id))
+          .map((e) => e.workflow.name)
+          .join(', ');
+        return {
+          ok: false, status: 400, error: 'ambiguous_workflow',
+          message: `This project includes ${slots.length} workflows using the ${onboarding.roleLabel(role)} role (${names}) — choose one explicitly with workflow_id.`,
+        };
+      }
     }
     const { rows: existingRows } = await client.query(
       'SELECT * FROM users WHERE project_id = $1 AND kind = $2',
