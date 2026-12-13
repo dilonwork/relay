@@ -232,6 +232,15 @@ account or password anywhere in the code.
   (ticket b5149295; see the design doc, ch. 35). No Vite dev server
   runs and `:3000` no longer listens. The `/@fs/` and `/@id/` blocks
   and the dotfile block stay as defense in depth, returning 404.
+  HTTPS is live on the VM (2026-12-13, ticket b6e3c619): a Let's
+  Encrypt IP certificate (shortlived profile, ~6-day lifetime,
+  auto-renewed by acme.sh via opc cron) on the 443 listener, with
+  the `/.well-known/acme-challenge/` location kept reachable for
+  renewal. The checked-in `deploy/nginx/relay.conf` is the source
+  of truth and references certificate paths only — no key or cert
+  material in the repo. External 443 still awaits OCI security
+  list ingress; port 80 stays dual-open until the follow-up
+  migration.
 - **VM-level settings (dylannet-2, not in the repo):** `/home/opc` is
   `711` and `/home/opc/relay` is `2711` (setgid + 711 — traverse only,
   no listing); `.env` stays `600`; `dist/` is `2755` with the SELinux
@@ -342,8 +351,8 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-864 tests in total: state machine 22, tickets 113, tasks 13, projects 49, workspaces 36, onboarding 55, agent-readable operating rules 13, public base URL 5, auth 39,
-admin 9, API keys 10, monitor 19, workflows 42, quick-create builder 12, documents 41, document tickets 16, document render 18, gantt helpers 35, admin nav 5, view hash 8, migrations 61, role lists 6, title bar 11, dashboard redesign 17, ticket detail redesign 20, projects redesign 27, tickets list redesign 25, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 7, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 9, admin users redesign 11.
+867 tests in total: state machine 22, tickets 113, tasks 13, projects 49, workspaces 36, onboarding 55, agent-readable operating rules 13, public base URL 5, auth 39,
+admin 9, API keys 10, monitor 19, workflows 42, quick-create builder 12, documents 41, document tickets 16, document render 18, gantt helpers 35, admin nav 5, view hash 8, migrations 61, role lists 6, title bar 11, dashboard redesign 17, ticket detail redesign 20, projects redesign 27, tickets list redesign 25, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 10, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 9, admin users redesign 11.
 
 ## Accounts & authentication
 
