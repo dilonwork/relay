@@ -297,6 +297,32 @@ async function main() {
     assert.equal(missing.error, 'task_not_found');
   });
 
+
+  await ok('S2: Tasks follow the parent ticket Workspace — invisible parent is 404 (ticket fdc8d948)', async () => {
+    const db = new FakeDb();
+    db.tickets.push({ id: 'ticket-b', title: 'Beta ticket', status: 'in_dev', project_id: 'proj-2', workspace_id: 'ws-b' });
+    const foreign = db.seedTask({ ticket_id: 'ticket-b', title: 'Beta task' });
+    const memberA = {
+      user_id: 'leader-1',
+      memberships: [{ workspace_id: 'ws-a', project_id: 'proj-1', name: 'Default', is_default: true }],
+      role_assignments: [], key_workspace_id: null, auth_type: 'session',
+    };
+    const listed = await tasks.listTasks(db, 'ticket-b', { ...LEADER, actor: memberA });
+    assert.deepEqual([listed.ok, listed.status, listed.error], [false, 404, 'ticket_not_found']);
+    const created = await tasks.createTask(db, 'ticket-b', { ...LEADER, title: 'Sneaky', actor: memberA });
+    assert.deepEqual([created.ok, created.status, created.error], [false, 404, 'ticket_not_found']);
+    const updated = await tasks.updateTask(db, foreign.id, { ...LEADER, status: 'Completed', actor: memberA });
+    assert.deepEqual([updated.ok, updated.status, updated.error], [false, 404, 'task_not_found']);
+    const deleted = await tasks.deleteTask(db, foreign.id, { ...LEADER, actor: memberA });
+    assert.deepEqual([deleted.ok, deleted.status, deleted.error], [false, 404, 'task_not_found']);
+    assert.ok(db.tasks.some((t) => t.id === foreign.id), 'foreign task untouched');
+    // Member of ws-b works normally.
+    const memberB = { ...memberA, memberships: [{ workspace_id: 'ws-b', project_id: 'proj-2', name: 'Default', is_default: true }] };
+    const ownList = await tasks.listTasks(db, 'ticket-b', { ...LEADER, actor: memberB });
+    assert.equal(ownList.ok, true, JSON.stringify(ownList));
+    assert.deepEqual(ownList.tasks.map((t) => t.title), ['Beta task']);
+  });
+
   console.log(`\n${passed} task service tests passed.`);
 }
 

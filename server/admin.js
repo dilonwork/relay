@@ -2,25 +2,63 @@
 // Design doc ch. 11 (locked). Admin sees counts and recent audit rows,
 // never password hashes. Admin is an account-management role only: it
 // does not bypass the workflow role checks on ticket transitions.
+//
+// Workspace enforcement (ticket fdc8d948, S2): ticket aggregates,
+// the transition total, recent audit rows and the onboarding-sync
+// section cover only Workspaces the admin belongs to (plus legacy
+// rows) — no admin break-glass into a Workspace's private data
+// (locked decision 3). Human admins are members of every default
+// Workspace, so Dylan's overview is unchanged; a non-default
+// Workspace he has not joined contributes nothing, not even a
+// count. The user list is account management, not Workspace data,
+// and stays complete. Without an actor (internal callers, pre-S2
+// tests) the overview is the full one, as before.
 const { publicUser } = require('./auth');
 const onboarding = require('./onboarding');
+const workspaces = require('./workspaces');
 
-async function getOverview(db) {
+async function getOverview(db, actor) {
   // Database health probe: if this fails the request fails with it.
   const health = await db.query('SELECT 1 AS ok');
   if (!health.rows[0] || health.rows[0].ok !== 1) {
     throw new Error('Database health check failed.');
   }
   const users = await db.query('SELECT * FROM users ORDER BY created_at ASC, id ASC');
-  const ticketTotal = await db.query('SELECT COUNT(*) AS count FROM tickets');
-  const byStatus = await db.query('SELECT status, COUNT(*) AS count FROM tickets GROUP BY status');
-  const transitionTotal = await db.query('SELECT COUNT(*) AS count FROM ticket_transitions');
-  const recent = await db.query(
-    'SELECT * FROM ticket_transitions ORDER BY created_at DESC, id DESC LIMIT 10'
-  );
-  const byStatusMap = {};
-  for (const row of byStatus.rows) {
-    byStatusMap[row.status] = parseInt(row.count, 10);
+  let ticketTotalCount;
+  let byStatusMap = {};
+  let transitionTotalCount;
+  let recentRows;
+  if (!actor) {
+    const ticketTotal = await db.query('SELECT COUNT(*) AS count FROM tickets');
+    const byStatus = await db.query('SELECT status, COUNT(*) AS count FROM tickets GROUP BY status');
+    const transitionTotal = await db.query('SELECT COUNT(*) AS count FROM ticket_transitions');
+    const recent = await db.query(
+      'SELECT * FROM ticket_transitions ORDER BY created_at DESC, id DESC LIMIT 10'
+    );
+    ticketTotalCount = parseInt(ticketTotal.rows[0].count, 10);
+    for (const row of byStatus.rows) {
+      byStatusMap[row.status] = parseInt(row.count, 10);
+    }
+    transitionTotalCount = parseInt(transitionTotal.rows[0].count, 10);
+    recentRows = recent.rows;
+  } else {
+    const { rows: ticketRows } = await db.query('SELECT id, status, workspace_id FROM tickets');
+    const visibleTickets = workspaces.filterVisible(actor, ticketRows);
+    const visibleTicketIds = new Set(visibleTickets.map((t) => t.id));
+    ticketTotalCount = visibleTickets.length;
+    for (const t of visibleTickets) {
+      byStatusMap[t.status] = (byStatusMap[t.status] || 0) + 1;
+    }
+    const { rows: transitionTicketRows } = await db.query('SELECT ticket_id FROM ticket_transitions');
+    transitionTotalCount = transitionTicketRows.filter((r) => visibleTicketIds.has(r.ticket_id)).length;
+    // Recent audit rows: fetch a generous window and keep the
+    // first 10 that belong to visible tickets, so a burst of
+    // activity in an invisible Workspace cannot push visible rows
+    // out of the list or leak through it.
+    const recent = await db.query(
+      'SELECT * FROM ticket_transitions ORDER BY created_at DESC, id DESC LIMIT 200'
+    );
+    recentRows = recent.rows.filter((r) => visibleTicketIds.has(r.ticket_id)).slice(0, 10);
   }
   // Onboarding sync (ticket 474f772a, D4): per project, the current
   // onboarding version and the agents whose recorded version is
@@ -28,8 +66,12 @@ async function getOverview(db) {
   // Staleness is derived at read time (a recorded version that
   // differs from the current fingerprint); a NULL recorded version
   // means never recorded, which counts as never-recorded, not stale.
-  // Every project is listed, even one with no recorded agents yet.
+  // Every project is listed, even one with no recorded agents yet —
+  // except, under Workspace enforcement (ticket fdc8d948, S2),
+  // projects in whose Workspaces the admin holds no membership:
+  // their agent sync state is Workspace data like any other.
   const projects = await db.query('SELECT * FROM projects ORDER BY name ASC, id ASC');
+  const visibleProjectIds = workspaces.actorProjectIds(actor);
   const { rows: syncRows } = await db.query(
     'SELECT * FROM agent_onboarding_sync ORDER BY project_id ASC, user_id ASC, role ASC'
   );
@@ -41,6 +83,7 @@ async function getOverview(db) {
   }
   const onboardingSync = { projects: [] };
   for (const project of projects.rows) {
+    if (visibleProjectIds && !visibleProjectIds.has(project.id)) continue;
     const rows = rowsByProject.get(project.id) || [];
     const current = await onboarding.computeOnboardingVersion(db, project.id);
     const version = current.ok ? current.version : null;
@@ -73,12 +116,12 @@ async function getOverview(db) {
       list: users.rows.map(publicUser),
     },
     tickets: {
-      total: parseInt(ticketTotal.rows[0].count, 10),
+      total: ticketTotalCount,
       byStatus: byStatusMap,
     },
     transitions: {
-      total: parseInt(transitionTotal.rows[0].count, 10),
-      recent: recent.rows,
+      total: transitionTotalCount,
+      recent: recentRows,
     },
     onboarding_sync: onboardingSync,
     db: { ok: true },

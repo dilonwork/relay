@@ -338,8 +338,8 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-769 tests in total: state machine 22, tickets 96, tasks 12, projects 37, workspaces 9, onboarding 47, agent-readable operating rules 13, public base URL 5, auth 36,
-admin 8, API keys 10, monitor 18, workflows 34, quick-create builder 12, documents 36, document tickets 16, document render 18, gantt helpers 35, admin nav 5, view hash 8, migrations 56, role lists 6, title bar 11, dashboard redesign 17, ticket detail redesign 20, projects redesign 22, tickets list redesign 24, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 7, admin users 3, theme tints 12, new ticket redesign 11, admin overview redesign 9, admin users redesign 11.
+796 tests in total: state machine 22, tickets 103, tasks 13, projects 39, workspaces 16, onboarding 49, agent-readable operating rules 13, public base URL 5, auth 38,
+admin 9, API keys 10, monitor 19, workflows 35, quick-create builder 12, documents 39, document tickets 16, document render 18, gantt helpers 35, admin nav 5, view hash 8, migrations 56, role lists 6, title bar 11, dashboard redesign 17, ticket detail redesign 20, projects redesign 22, tickets list redesign 24, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 7, admin users 3, theme tints 12, new ticket redesign 11, admin overview redesign 9, admin users redesign 11.
 
 ## Accounts & authentication
 
@@ -695,10 +695,26 @@ each sub-page owns its own form state and handlers.
   workflows is two assignments that never substitute for each other.
   Provisioned agent keys are scoped to their Project's default
   Workspace, and the authenticated actor context carries memberships,
-  role assignments and key scope. S1 is behavior-preserving —
-  visibility/role enforcement (cross-Workspace access answers 404) is
-  S2, multi-workflow provisioning and version pinning S3, management
-  UI/API S4. See the design doc, ch. 45.
+  role assignments and key scope. Enforcement is live (ticket
+  fdc8d948, S2): tickets, documents, queue, monitor, counts, Gantt
+  data and admin aggregates only ever include Workspaces the actor
+  belongs to — cross-Workspace direct-ID access answers the same 404
+  as a nonexistent row, never 403, with no existence or count
+  leakage; a non-member maintainer/admin gets the same 404 (no
+  break-glass). Claim, transition, plan and creation additionally
+  require the workflow-scoped role assignment for the ticket's
+  workflow, so the Topic Selection PM cannot act as the Video
+  Production PM or vice versa. A scoped API key reaches only its
+  Workspace even when its user belongs to several; a legacy
+  NULL-scope key reaches legacy-unscoped data only, and
+  NULL-project tickets/documents keep today's visibility for every
+  authenticated actor. Creating a ticket or document under a
+  Project files it into the Project's default Workspace (an
+  explicit `workspace_id` is validated against membership; a
+  foreign or nonexistent Workspace is the same 404). Keys issued
+  without an explicit scope default to the owner Project's default
+  Workspace. Multi-workflow provisioning and version pinning are
+  S3, management UI/API S4. See the design doc, ch. 45-46.
 - **Single-project view:** the ticket list has a project filter (all
   projects / uncategorized / one project). Picking a project shows only
   its tickets, with a one-line chip in the toolbar — the project name

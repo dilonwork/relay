@@ -33,11 +33,32 @@ class FakeDb {
       { id: 'cat-undef', name: 'Undefined', created_by: 'system', created_at: '2026-11-12T00:00:01.000Z' },
     ];
     this.projects = [
-      { id: 'proj-1', name: 'WebTracker', description: '', type: 'external', workflow_id: null },
-      { id: 'proj-2', name: 'Drydock', description: '', type: 'external', workflow_id: null },
+      { id: 'proj-1', name: 'WebTracker', description: 'Goal, scope, acceptance.', type: 'external', workflow_id: null },
+      { id: 'proj-2', name: 'Drydock', description: 'Goal, scope, acceptance.', type: 'external', workflow_id: null },
     ];
     this.syncRows = [];
+    this.workspaces = [];
+    this.workspaceMembers = [];
+    this.workspaceRoleAssignments = [];
     this.seq = 0;
+  }
+
+  // Seed a Workspace (ticket fdc8d948, S2): default unless told
+  // otherwise. Memberships and role assignments are seeded directly
+  // into workspaceMembers / workspaceRoleAssignments by the S2
+  // isolation tests, which build actor contexts by hand.
+  seedWorkspace({ id, project_id = 'proj-1', is_default = true, name = 'Default' } = {}) {
+    const row = {
+      id: id || `ws-${++this.seq}`,
+      project_id,
+      name,
+      is_default,
+      created_by: 'system',
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+    this.workspaces.push(row);
+    return row;
   }
 
   // Seed a document for the Implement-link tests (ticket b14207c5):
@@ -66,18 +87,19 @@ class FakeDb {
   // ticket): only id and status matter to the duplicate check.
   // depends_on / files default to empty (ticket d9f355b4): a seeded
   // ticket carries no plan unless the test says so.
-  seedTicket({ id, status = 'requirement', depends_on = [], files = [], workflow_id = null, project_id = null }) {
+  seedTicket({ id, status = 'requirement', depends_on = [], files = [], workflow_id = null, project_id = null, workspace_id = null, assignee_id = null, developer_id = null }) {
     const row = {
       id: id || `ticket-${++this.seq}`,
       title: 'Seed ticket',
       source: 'project',
       status,
       creator_id: 'pm-1',
-      assignee_id: null,
-      developer_id: null,
-      description: '',
+      assignee_id,
+      developer_id,
+      description: 'Goal, scope, acceptance.',
       project_id,
       workflow_id,
+      workspace_id,
       depends_on: [...depends_on],
       files: [...files],
       created_at: new Date().toISOString(),
@@ -239,6 +261,7 @@ class FakeDb {
         workflow_id: params[6] === undefined ? null : params[6],
         depends_on: params[7] === undefined ? [] : params[7],
         files: params[8] === undefined ? [] : params[8],
+        workspace_id: params[9] === undefined ? null : params[9],
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
       };
@@ -350,11 +373,28 @@ class FakeDb {
       }
       return { rows: [{ ...row }] };
     }
+    // Workspace lookups (ticket fdc8d948, S2): creation resolution
+    // and the scoped-role gate's provisioned check.
+    if (sql.startsWith('SELECT * FROM workspaces WHERE project_id = $1 AND is_default')) {
+      const w = this.workspaces.find((x) => x.project_id === params[0] && x.is_default);
+      return { rows: w ? [{ ...w }] : [] };
+    }
+    if (sql.startsWith('SELECT * FROM workspaces WHERE id = $1')) {
+      const w = this.workspaces.find((x) => x.id === params[0]);
+      return { rows: w ? [{ ...w }] : [] };
+    }
+    if (sql.startsWith('SELECT role FROM workspace_role_assignments WHERE workspace_id = $1')) {
+      const rows = this.workspaceRoleAssignments
+        .filter((a) => a.workspace_id === params[0] && a.workflow_id === params[1])
+        .slice(0, 1)
+        .map((a) => ({ role: a.role }));
+      return { rows };
+    }
     throw new Error(`FakeDb: unhandled query: ${sql}`);
   }
 
   async withTransaction(fn) {
-    const snap = JSON.stringify({ tickets: this.tickets, transitions: this.transitions, documents: this.documents, tasks: this.tasks, syncRows: this.syncRows });
+    const snap = JSON.stringify({ tickets: this.tickets, transitions: this.transitions, documents: this.documents, tasks: this.tasks, syncRows: this.syncRows, workspaces: this.workspaces, workspaceMembers: this.workspaceMembers, workspaceRoleAssignments: this.workspaceRoleAssignments });
     try {
       return await fn(this);
     } catch (err) {
@@ -364,6 +404,9 @@ class FakeDb {
       this.documents = restored.documents;
       this.tasks = restored.tasks;
       this.syncRows = restored.syncRows;
+      this.workspaces = restored.workspaces;
+      this.workspaceMembers = restored.workspaceMembers;
+      this.workspaceRoleAssignments = restored.workspaceRoleAssignments;
       throw err;
     }
   }
@@ -3084,6 +3127,276 @@ async function main() {
     assert.equal(detailAfter.ticket.task_completed, 2);
     assert.equal(detailAfter.ticket.task_total, 2);
     assert.equal(done.status, 'Completed');
+  });
+
+
+  // ---- S2 Workspace enforcement (ticket fdc8d948) ----------------
+  // Actor contexts are built by hand (the shape resolveActorContext
+  // returns); HTTP routes pass req.actor into every call below.
+  const s2Actor = ({ userId = 'user-1', memberOf = [], assignments = [], keyWorkspaceId = null, authType = 'session' } = {}) => ({
+    user_id: userId,
+    memberships: memberOf.map((id) => ({ workspace_id: id, project_id: 'proj-1', name: 'Default', is_default: true })),
+    role_assignments: assignments,
+    key_workspace_id: keyWorkspaceId,
+    auth_type: authType,
+  });
+  // Two Workspaces in two Projects, one ticket each, plus a legacy
+  // NULL-workspace ticket (decision 1: visible to everyone).
+  const s2TwoWorkspaces = () => {
+    const db = new FakeDb();
+    db.seedWorkspace({ id: 'ws-a', project_id: 'proj-1' });
+    db.seedWorkspace({ id: 'ws-b', project_id: 'proj-2' });
+    const inA = db.seedTicket({ id: 't-a', status: 'pending_dev', project_id: 'proj-1', workspace_id: 'ws-a' });
+    const inB = db.seedTicket({ id: 't-b', status: 'pending_dev', project_id: 'proj-2', workspace_id: 'ws-b' });
+    const legacy = db.seedTicket({ id: 't-legacy', status: 'pending_dev' });
+    return { db, inA, inB, legacy };
+  };
+
+  await ok('S2: two-Workspace isolation — list, detail, history and queue exclude the other Workspace, both directions', async () => {
+    const { db, inA, inB, legacy } = s2TwoWorkspaces();
+    const memberA = s2Actor({ userId: 'eng-a', memberOf: ['ws-a'] });
+    const memberB = s2Actor({ userId: 'eng-b', memberOf: ['ws-b'] });
+    const ids = (rows) => rows.map((r) => r.id).sort();
+    assert.deepEqual(ids(await tickets.listTickets(db, null, null, null, memberA)), ['t-a', 't-legacy']);
+    assert.deepEqual(ids(await tickets.listTickets(db, null, null, null, memberB)), ['t-b', 't-legacy']);
+    // Queue (claimable) is filtered the same way.
+    assert.deepEqual(ids(await tickets.listClaimable(db, ['engineer'], null, null, memberA)), ['t-a', 't-legacy']);
+    assert.deepEqual(ids(await tickets.listClaimable(db, ['engineer'], null, null, memberB)), ['t-b', 't-legacy']);
+    // Direct-ID detail/history: cross-Workspace is the same 404 as a
+    // ticket that does not exist — never 403, no existence leak.
+    for (const [actor, foreign, own] of [[memberA, inB, inA], [memberB, inA, inB]]) {
+      const denied = await tickets.getTicketDetail(db, foreign.id, { actorId: actor.user_id, actorRoles: ['engineer'], actor });
+      assert.deepEqual([denied.ok, denied.status, denied.error], [false, 404, 'ticket_not_found']);
+      const missing = await tickets.getTicketDetail(db, 't-missing', { actorId: actor.user_id, actorRoles: ['engineer'], actor });
+      assert.deepEqual([missing.status, missing.error], [denied.status, denied.error]);
+      const deniedHistory = await tickets.getTicketTransitions(db, foreign.id, { actorId: actor.user_id, actorRoles: ['engineer'], actor });
+      assert.deepEqual([deniedHistory.ok, deniedHistory.status], [false, 404]);
+      const ownDetail = await tickets.getTicketDetail(db, own.id, { actorId: actor.user_id, actorRoles: ['engineer'], actor });
+      assert.equal(ownDetail.ok, true);
+      const legacyDetail = await tickets.getTicketDetail(db, legacy.id, { actorId: actor.user_id, actorRoles: ['engineer'], actor });
+      assert.equal(legacyDetail.ok, true, 'legacy ticket stays readable (decision 1)');
+    }
+  });
+
+  await ok('S2: cross-Workspace claim, transition and plan are 404 and write no history', async () => {
+    const { db, inA, inB } = s2TwoWorkspaces();
+    const memberA = s2Actor({ userId: 'eng-a', memberOf: ['ws-a'] });
+    const claim = await tickets.claimTicket(db, inB.id, { actorId: 'eng-a', actorRoles: ['engineer'], actor: memberA });
+    assert.deepEqual([claim.ok, claim.status, claim.error], [false, 404, 'ticket_not_found']);
+    const move = await tickets.transitionTicket(db, inB.id, {
+      actorId: 'eng-a', actorRoles: ['engineer'], toStatus: 'in_dev', reason: 'pickup', actor: memberA,
+    });
+    assert.deepEqual([move.ok, move.status, move.error], [false, 404, 'ticket_not_found']);
+    const plan = await tickets.updateTicketPlan(db, inB.id, {
+      actorId: 'lead-a', actorRoles: ['leader'], dependsOn: [], files: [], actor: memberA,
+    });
+    assert.deepEqual([plan.ok, plan.status, plan.error], [false, 404, 'ticket_not_found']);
+    assert.equal(db.transitions.length, 0, 'no history row for a refused cross-Workspace act');
+    assert.equal(db.tickets.find((t) => t.id === inB.id).assignee_id, null);
+    // Own Workspace still works end to end (default-Workspace
+    // regression: claim then pickup, two verified steps).
+    const ownClaim = await tickets.claimTicket(db, inA.id, { actorId: 'eng-a', actorRoles: ['engineer'], actor: memberA });
+    assert.equal(ownClaim.ok, true, JSON.stringify(ownClaim));
+    const ownMove = await tickets.transitionTicket(db, inA.id, {
+      actorId: 'eng-a', actorRoles: ['engineer'], toStatus: 'in_dev', reason: 'pickup', actor: memberA,
+    });
+    assert.equal(ownMove.ok, true, JSON.stringify(ownMove));
+  });
+
+  await ok('S2: a scoped key cannot read or act in another Workspace even when its user belongs to both (decision 6)', async () => {
+    const { db, inA, inB, legacy } = s2TwoWorkspaces();
+    const scopedA = s2Actor({ userId: 'eng-both', memberOf: ['ws-a', 'ws-b'], keyWorkspaceId: 'ws-a', authType: 'api_key' });
+    const ids = (await tickets.listTickets(db, null, null, null, scopedA)).map((r) => r.id).sort();
+    assert.deepEqual(ids, ['t-a', 't-legacy']);
+    const denied = await tickets.getTicketDetail(db, inB.id, { actorId: 'eng-both', actorRoles: ['engineer'], actor: scopedA });
+    assert.equal(denied.status, 404);
+    const claim = await tickets.claimTicket(db, inB.id, { actorId: 'eng-both', actorRoles: ['engineer'], actor: scopedA });
+    assert.equal(claim.status, 404);
+    const ownClaim = await tickets.claimTicket(db, inA.id, { actorId: 'eng-both', actorRoles: ['engineer'], actor: scopedA });
+    assert.equal(ownClaim.ok, true, JSON.stringify(ownClaim));
+    // Legacy NULL-scope key reaches legacy-unscoped data only.
+    const nullKey = s2Actor({ userId: 'eng-legacy', memberOf: ['ws-a', 'ws-b'], keyWorkspaceId: null, authType: 'api_key' });
+    assert.deepEqual((await tickets.listTickets(db, null, null, null, nullKey)).map((r) => r.id), ['t-legacy']);
+    assert.equal((await tickets.getTicketDetail(db, inA.id, { actorId: 'eng-legacy', actorRoles: ['engineer'], actor: nullKey })).status, 404);
+    const legacyClaim = await tickets.claimTicket(db, legacy.id, { actorId: 'eng-legacy', actorRoles: ['engineer'], actor: nullKey });
+    assert.equal(legacyClaim.ok, true, JSON.stringify(legacyClaim));
+  });
+
+  await ok('S2: a non-member maintainer/admin gets the same 404 as anyone else — no break-glass (decision 3)', async () => {
+    const { db, inA } = s2TwoWorkspaces();
+    // Admin account role, member of nothing: Workspace-private data
+    // is invisible. (Dylan's human admin is backfilled into every
+    // default Workspace, so his session is unaffected.)
+    const maintainer = s2Actor({ userId: 'maintainer-1', memberOf: [] });
+    assert.deepEqual((await tickets.listTickets(db, null, null, null, maintainer)).map((r) => r.id), ['t-legacy']);
+    const denied = await tickets.getTicketDetail(db, inA.id, { actorId: 'maintainer-1', actorRoles: ['admin'], actor: maintainer });
+    assert.deepEqual([denied.ok, denied.status, denied.error], [false, 404, 'ticket_not_found']);
+    const move = await tickets.transitionTicket(db, inA.id, {
+      actorId: 'maintainer-1', actorRoles: ['admin'], toStatus: 'cancelled', reason: 'cleanup', actor: maintainer,
+    });
+    assert.equal(move.status, 404);
+  });
+
+  await ok('S2: Topic Selection PM cannot act as Video Production PM and vice versa — claim, transition, create', async () => {
+    const db = new FakeDb();
+    db.seedWorkspace({ id: 'ws-yt', project_id: 'proj-1' });
+    // One Workspace, two workflows (the merged YouTube shape S5
+    // produces), each with a PM-owned claimable state.
+    const topicWf = db.seedCustomWorkflow({
+      name: 'YouTube Topic Selection',
+      states: [
+        { code: 'scanning', is_start: true, is_terminal: false },
+        { code: 'decision', is_start: false, is_terminal: false },
+        { code: 'feedback', is_start: false, is_terminal: true },
+      ],
+      transitions: [
+        { from: 'scanning', to: 'decision', role: 'worker' },
+        { from: 'decision', to: 'feedback', role: 'pm' },
+        { from: 'decision', to: 'cancelled', role: 'pm' },
+      ],
+      roles: {
+        scanning: { role: 'worker', responsibilities: 'Scan' },
+        decision: { role: 'pm', responsibilities: 'Decide' },
+        feedback: { role: null, responsibilities: 'Done' },
+      },
+    }, 'proj-1');
+    const prodWf = db.seedCustomWorkflow({
+      name: 'YouTube Video Production',
+      states: [
+        { code: 'topic_selection', is_start: true, is_terminal: false },
+        { code: 'script', is_start: false, is_terminal: false },
+        { code: 'published', is_start: false, is_terminal: true },
+      ],
+      transitions: [
+        { from: 'topic_selection', to: 'script', role: 'pm' },
+        { from: 'topic_selection', to: 'cancelled', role: 'pm' },
+        { from: 'script', to: 'published', role: 'engineer' },
+      ],
+      roles: {
+        topic_selection: { role: 'pm', responsibilities: 'Confirm topic' },
+        script: { role: 'engineer', responsibilities: 'Write' },
+        published: { role: null, responsibilities: 'Done' },
+      },
+    }, 'proj-1');
+    db.workspaceRoleAssignments.push(
+      { workspace_id: 'ws-yt', workflow_id: topicWf.id, user_id: 'pm-topic', role: 'pm' },
+      { workspace_id: 'ws-yt', workflow_id: prodWf.id, user_id: 'pm-prod', role: 'pm' },
+    );
+    const topicPm = s2Actor({
+      userId: 'pm-topic', memberOf: ['ws-yt'],
+      assignments: [{ workspace_id: 'ws-yt', workflow_id: topicWf.id, role: 'pm' }],
+    });
+    const prodPm = s2Actor({
+      userId: 'pm-prod', memberOf: ['ws-yt'],
+      assignments: [{ workspace_id: 'ws-yt', workflow_id: prodWf.id, role: 'pm' }],
+    });
+    const topicTicket = db.seedTicket({
+      id: 't-topic', status: 'decision', project_id: 'proj-1', workspace_id: 'ws-yt', workflow_id: topicWf.id,
+    });
+    const prodTicket = db.seedTicket({
+      id: 't-prod', status: 'topic_selection', project_id: 'proj-1', workspace_id: 'ws-yt', workflow_id: prodWf.id,
+    });
+    // Claim: each PM is refused on the other's workflow (403 — the
+    // ticket is visible, the scoped role is what is missing).
+    const crossClaim1 = await tickets.claimTicket(db, prodTicket.id, { actorId: 'pm-topic', actorRoles: ['pm'], actor: topicPm });
+    assert.deepEqual([crossClaim1.ok, crossClaim1.status, crossClaim1.error], [false, 403, 'wrong_role']);
+    const crossClaim2 = await tickets.claimTicket(db, topicTicket.id, { actorId: 'pm-prod', actorRoles: ['pm'], actor: prodPm });
+    assert.deepEqual([crossClaim2.ok, crossClaim2.status, crossClaim2.error], [false, 403, 'wrong_role']);
+    assert.equal((await tickets.claimTicket(db, topicTicket.id, { actorId: 'pm-topic', actorRoles: ['pm'], actor: topicPm })).ok, true);
+    assert.equal((await tickets.claimTicket(db, prodTicket.id, { actorId: 'pm-prod', actorRoles: ['pm'], actor: prodPm })).ok, true);
+    // Transition (PM cancel): same refusal both directions.
+    const topicReq = db.seedTicket({ id: 't-topic-req', status: 'decision', project_id: 'proj-1', workspace_id: 'ws-yt', workflow_id: topicWf.id });
+    const prodReq = db.seedTicket({ id: 't-prod-req', status: 'topic_selection', project_id: 'proj-1', workspace_id: 'ws-yt', workflow_id: prodWf.id });
+    const crossMove1 = await tickets.transitionTicket(db, prodReq.id, {
+      actorId: 'pm-topic', actorRoles: ['pm'], toStatus: 'cancelled', reason: 'not mine', actor: topicPm,
+    });
+    assert.deepEqual([crossMove1.ok, crossMove1.status, crossMove1.error], [false, 403, 'wrong_role']);
+    const crossMove2 = await tickets.transitionTicket(db, topicReq.id, {
+      actorId: 'pm-prod', actorRoles: ['pm'], toStatus: 'cancelled', reason: 'not mine', actor: prodPm,
+    });
+    assert.deepEqual([crossMove2.ok, crossMove2.status, crossMove2.error], [false, 403, 'wrong_role']);
+    assert.equal((await tickets.transitionTicket(db, topicReq.id, {
+      actorId: 'pm-topic', actorRoles: ['pm'], toStatus: 'cancelled', reason: 'mine', actor: topicPm,
+    })).ok, true);
+    // Create: naming the other's workflow is refused; own workflow
+    // files into the Workspace.
+    const crossCreate = await tickets.createTicket(db, {
+      actorId: 'pm-topic', actorRoles: ['pm'], title: 'Production ticket', description: 'Goal, scope, acceptance.',
+      projectId: 'proj-1', workflowId: prodWf.id, actor: topicPm,
+    });
+    assert.deepEqual([crossCreate.ok, crossCreate.status, crossCreate.error], [false, 403, 'wrong_role']);
+    const ownCreate = await tickets.createTicket(db, {
+      actorId: 'pm-prod', actorRoles: ['pm'], title: 'Production ticket', description: 'Goal, scope, acceptance.',
+      projectId: 'proj-1', workflowId: prodWf.id, actor: prodPm,
+    });
+    assert.equal(ownCreate.ok, true, JSON.stringify(ownCreate));
+    assert.equal(ownCreate.ticket.workspace_id, 'ws-yt');
+  });
+
+  await ok('S2: creation resolves the Workspace per decision 1 — default for members, identical 404 otherwise', async () => {
+    const { db } = s2TwoWorkspaces();
+    db.seedActiveWorkflow('proj-1');
+    db.seedActiveWorkflow('proj-2');
+    const memberA = s2Actor({ userId: 'pm-a', memberOf: ['ws-a'] });
+    // Member filing under the Project lands in its default Workspace.
+    const filed = await tickets.createTicket(db, {
+      actorId: 'pm-a', actorRoles: ['pm'], title: 'In A', description: 'Goal, scope, acceptance.', projectId: 'proj-1', actor: memberA,
+    });
+    assert.equal(filed.ok, true, JSON.stringify(filed));
+    assert.equal(filed.ticket.workspace_id, 'ws-a');
+    // Non-member filing under proj-2, explicit foreign Workspace,
+    // and a Workspace that does not exist: one identical refusal.
+    const attempts = [
+      { projectId: 'proj-2' },
+      { workspaceId: 'ws-b' },
+      { workspaceId: 'ws-missing' },
+      { projectId: 'proj-2', workspaceId: 'ws-a' },
+    ];
+    for (const extra of attempts) {
+      const denied = await tickets.createTicket(db, {
+        actorId: 'pm-a', actorRoles: ['pm'], title: 'Nope', description: 'Goal, scope, acceptance.', actor: memberA, ...extra,
+      });
+      assert.deepEqual([denied.ok, denied.status, denied.error], [false, 404, 'workspace_not_found'], JSON.stringify(extra));
+    }
+    assert.equal(db.tickets.filter((t) => t.title === 'Nope').length, 0, 'nothing filed by a refused create');
+    // Legacy create (no Project) stays legacy and readable.
+    const legacyFiled = await tickets.createTicket(db, {
+      actorId: 'pm-a', actorRoles: ['pm'], title: 'Legacy', description: 'Goal, scope, acceptance.', actor: memberA,
+    });
+    assert.equal(legacyFiled.ok, true, JSON.stringify(legacyFiled));
+    assert.equal(legacyFiled.ticket.workspace_id, null);
+  });
+
+  await ok('S2: claim blocks redact blockers in other Workspaces — no id, status or files leak', async () => {
+    const { db } = s2TwoWorkspaces();
+    const memberA = s2Actor({ userId: 'eng-a', memberOf: ['ws-a'] });
+    // Dependency on a ticket in ws-b.
+    const dependent = db.seedTicket({
+      id: 't-dep', status: 'pending_dev', project_id: 'proj-1', workspace_id: 'ws-a', depends_on: ['t-b'],
+    });
+    const claim = await tickets.claimTicket(db, dependent.id, { actorId: 'eng-a', actorRoles: ['engineer'], actor: memberA });
+    assert.equal(claim.ok, false);
+    assert.equal(claim.error, 'dependency_unmet');
+    assert.deepEqual(claim.blocking, [{ id: 'hidden', status: 'hidden' }]);
+    assert.ok(!claim.message.includes('t-b'), 'blocker id not named');
+    assert.ok(!claim.message.includes('pending_dev'), 'blocker status not named');
+    // The queue view redacts the same way.
+    const queue = await tickets.listClaimable(db, ['engineer'], null, null, memberA);
+    const row = queue.find((r) => r.id === 't-dep');
+    assert.deepEqual(row.claim_blocked.blocking, [{ id: 'hidden', status: 'hidden' }]);
+    // File overlap with an in_dev ticket in ws-b.
+    db.seedTicket({
+      id: 't-b-dev', status: 'in_dev', project_id: 'proj-2', workspace_id: 'ws-b', files: ['server/secret.js'],
+    });
+    const overlapping = db.seedTicket({
+      id: 't-overlap', status: 'pending_dev', project_id: 'proj-1', workspace_id: 'ws-a', files: ['server/secret.js'],
+    });
+    const conflict = await tickets.claimTicket(db, overlapping.id, { actorId: 'eng-a', actorRoles: ['engineer'], actor: memberA });
+    assert.equal(conflict.ok, false);
+    assert.equal(conflict.error, 'file_conflict');
+    assert.deepEqual(conflict.blocking, [{ id: 'hidden', status: 'hidden', files: [] }]);
+    assert.ok(!conflict.message.includes('server/secret.js'), 'blocker files not named');
+    assert.ok(!conflict.message.includes('t-b-dev'), 'blocker id not named');
   });
 
   console.log(`\n${passed} ticket service tests passed.`);

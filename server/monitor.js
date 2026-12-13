@@ -19,6 +19,7 @@
 const sm = require('./stateMachine');
 const tickets = require('./tickets');
 const workflows = require('./workflows');
+const workspaces = require('./workspaces');
 
 // Working states plus the one waiting state the spec counts as
 // stalled. Deliberately NOT included: requirement, pending_dev,
@@ -111,13 +112,15 @@ async function loadReminderRow(db, ticketId) {
 // last reminder at least 15 minutes ago); needs_escalation —
 // reminded 3 times for this episode and not yet escalated. Tickets
 // that are not stalled are not listed.
-async function listStalled(db, { assignedProjectId, now = new Date() } = {}) {
+async function listStalled(db, { assignedProjectId, actor, now = new Date() } = {}) {
   const current = toDate(now);
   // The stalled states are workflow-dependent, so the candidate set
   // cannot be pre-filtered in SQL; all in-scope tickets are read and
   // filtered here (the monitor polls every 15 minutes and the ticket
-  // count is small).
-  const all = await tickets.listTickets(db, null, undefined, assignedProjectId);
+  // count is small). Workspace visibility (ticket fdc8d948, S2)
+  // filters inside listTickets: a stalled ticket in a Workspace the
+  // polling PM cannot see is never listed, title and all.
+  const all = await tickets.listTickets(db, null, undefined, assignedProjectId, actor);
   // One definition lookup per workflow: tickets on the same workflow
   // share it (ch. 15). One role-map lookup per project: tickets of
   // the same project share their chosen workflow (ch. 19).
@@ -212,7 +215,7 @@ async function listStalled(db, { assignedProjectId, now = new Date() } = {}) {
 // stalled. The stalled check is re-read here, so an ack for a ticket
 // that moved between the poll and the ack is refused instead of
 // recording a reminder for an episode that already ended.
-async function loadTicketForAck(db, ticketId, { actorId, actorRoles, assignedProjectId, now }) {
+async function loadTicketForAck(db, ticketId, { actorId, actorRoles, assignedProjectId, actor, now }) {
   const roles = Array.isArray(actorRoles) ? actorRoles : [];
   if (!actorId || !String(actorId).trim()) {
     return { ok: false, status: 400, error: 'bad_request', message: 'actor_id is required.' };
@@ -221,7 +224,10 @@ async function loadTicketForAck(db, ticketId, { actorId, actorRoles, assignedPro
     return { ok: false, status: 403, error: 'wrong_role', message: 'Only the PM records reminders and escalations.' };
   }
   const ticket = await tickets.getTicket(db, ticketId);
-  if (!ticket) {
+  // Workspace visibility (ticket fdc8d948, S2): acknowledging a
+  // ticket in a Workspace the PM cannot see answers exactly like a
+  // nonexistent ticket — 404, never 403.
+  if (!ticket || !workspaces.rowVisibleTo(actor, ticket)) {
     return { ok: false, status: 404, error: 'ticket_not_found', message: 'Ticket not found.' };
   }
   const scope = sm.checkProjectScope(ticket, roles, assignedProjectId);
@@ -241,8 +247,8 @@ async function loadTicketForAck(db, ticketId, { actorId, actorRoles, assignedPro
 // of the same episode increment it. A reminder for a new episode
 // (the ticket moved and stalled again) resets the count to 1 and
 // clears the escalation.
-async function acknowledgeReminder(db, ticketId, { actorId, actorRoles, assignedProjectId, now = new Date() } = {}) {
-  const loaded = await loadTicketForAck(db, ticketId, { actorId, actorRoles, assignedProjectId, now });
+async function acknowledgeReminder(db, ticketId, { actorId, actorRoles, assignedProjectId, actor, now = new Date() } = {}) {
+  const loaded = await loadTicketForAck(db, ticketId, { actorId, actorRoles, assignedProjectId, actor, now });
   if (!loaded.ok) return loaded;
   const { ticket, info, current } = loaded;
   const stamp = current.toISOString();
@@ -275,8 +281,8 @@ async function acknowledgeReminder(db, ticketId, { actorId, actorRoles, assigned
 
 // Record that the PM agent escalated this ticket to the main chat:
 // only once per stalled episode, and only after 3 reminders.
-async function acknowledgeEscalation(db, ticketId, { actorId, actorRoles, assignedProjectId, now = new Date() } = {}) {
-  const loaded = await loadTicketForAck(db, ticketId, { actorId, actorRoles, assignedProjectId, now });
+async function acknowledgeEscalation(db, ticketId, { actorId, actorRoles, assignedProjectId, actor, now = new Date() } = {}) {
+  const loaded = await loadTicketForAck(db, ticketId, { actorId, actorRoles, assignedProjectId, actor, now });
   if (!loaded.ok) return loaded;
   const { ticket, info, current } = loaded;
   const row = await loadReminderRow(db, ticket.id);

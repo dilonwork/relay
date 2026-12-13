@@ -190,11 +190,11 @@ class FakeDb {
 
 // Seed a ticket whose latest applied transition was
 // `transitionMinutesAgo` minutes before NOW.
-function seedTicket(db, { title = 't', status, project_id = null, assignee_id = null, workflow_id = null, transitionMinutesAgo = 60 }) {
+function seedTicket(db, { title = 't', status, project_id = null, assignee_id = null, workflow_id = null, workspace_id = null, transitionMinutesAgo = 60 }) {
   const ticketId = `ticket-${++db.seq}`;
   const transitionId = `transition-${++db.seq}`;
   db.tickets.push({
-    id: ticketId, title, status, project_id, assignee_id, workflow_id,
+    id: ticketId, title, status, project_id, assignee_id, workflow_id, workspace_id,
     developer_id: null, description: '',
     created_at: iso(-180), updated_at: iso(-transitionMinutesAgo),
   });
@@ -528,6 +528,32 @@ async function main() {
     assert.equal(monitor.isStalledState(custom, true, 'user_requirement'), false);
     assert.equal(monitor.isStalledState(custom, true, 'delivered'), false);
     assert.equal(monitor.isStalledState(custom, true, 'cancelled'), false);
+  });
+
+
+  // ---- S2 Workspace enforcement (ticket fdc8d948) ----------------
+  const s2Actor = ({ userId = 'pm-1', memberOf = [] } = {}) => ({
+    user_id: userId,
+    memberships: memberOf.map((id) => ({ workspace_id: id, project_id: 'proj-1', name: 'Default', is_default: true })),
+    role_assignments: [],
+    key_workspace_id: null,
+    auth_type: 'session',
+  });
+
+  await ok('S2: stalled list excludes other Workspaces; acknowledging one is the same 404 as missing', async () => {
+    const db = new FakeDb();
+    const inA = seedTicket(db, { title: 'stuck in A', status: 'in_dev', workspace_id: 'ws-a', transitionMinutesAgo: 60 });
+    const inB = seedTicket(db, { title: 'stuck in B', status: 'in_dev', workspace_id: 'ws-b', transitionMinutesAgo: 60 });
+    seedTicket(db, { title: 'stuck legacy', status: 'in_dev', transitionMinutesAgo: 60 });
+    const memberA = s2Actor({ memberOf: ['ws-a'] });
+    const rows = await monitor.listStalled(db, { now: NOW, actor: memberA });
+    assert.deepEqual(rows.map((r) => r.title).sort(), ['stuck in A', 'stuck legacy']);
+    const denied = await monitor.acknowledgeReminder(db, inB.ticketId, { ...PM, now: NOW, actor: memberA });
+    assert.deepEqual([denied.ok, denied.status, denied.error], [false, 404, 'ticket_not_found']);
+    const deniedEsc = await monitor.acknowledgeEscalation(db, inB.ticketId, { ...PM, now: NOW, actor: memberA });
+    assert.equal(deniedEsc.status, 404);
+    const own = await monitor.acknowledgeReminder(db, inA.ticketId, { ...PM, now: NOW, actor: memberA });
+    assert.equal(own.ok, true, JSON.stringify(own));
   });
 
   console.log(`\n${passed} PM stall monitor tests passed.`);

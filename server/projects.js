@@ -70,8 +70,8 @@ function abort(result) {
 // S1 (ticket f9f34724): a provisioned role agent joins the
 // Project's default Workspace with a role assignment for each of
 // the Project's workflows — the same state the migration 036
-// backfill produces for pre-existing agents. Nothing enforces
-// membership yet (S2); this keeps the data model converged.
+// backfill produces for pre-existing agents. S2 enforces
+// membership, so provisioning must keep the data model converged.
 async function joinDefaultWorkspace(client, { projectId, workspaceId, userId, roles }) {
   const workflowIds = await workspaces.projectWorkflowIds(client, projectId);
   await workspaces.addWorkspaceMember(client, workspaceId, userId);
@@ -380,7 +380,7 @@ async function updateProjectOnboardingMode(db, { actorId, actorRoles, projectId,
 // dead — so provisioning proceeds and the username takes a numeric
 // suffix when the plain form is taken, exactly like the type flip.
 // The response carries the account and NO key property at all.
-async function preprovisionProjectAgent(db, { actorId, actorRoles, projectId, role }) {
+async function preprovisionProjectAgent(db, { actorId, actorRoles, projectId, role, actor }) {
   if (!actorRoles || !actorRoles.includes('admin')) {
     return { ok: false, status: 403, error: 'wrong_role', message: 'Only an Admin may pre-provision a project agent.' };
   }
@@ -401,6 +401,18 @@ async function preprovisionProjectAgent(db, { actorId, actorRoles, projectId, ro
     }
     if (project.type !== 'external') {
       return { ok: false, status: 400, error: 'not_external', message: 'Pre-provisioning is for external projects only.' };
+    }
+    // Workspace enforcement (ticket fdc8d948, S2): provisioning an
+    // agent into a Project's default Workspace requires membership
+    // in it — no admin break-glass (locked decision 3). Human
+    // admins are members of every default Workspace, so Dylan's
+    // flow is unchanged; a non-member admin gets the same 404 as a
+    // nonexistent Project.
+    if (actor) {
+      const workspace = await workspaces.defaultWorkspaceForProject(client, project.id);
+      if (!workspace || !workspaces.visibleWorkspaceIds(actor).has(workspace.id)) {
+        return { ok: false, status: 404, error: 'project_not_found', message: 'Project not found.' };
+      }
     }
     const { rows: existingRows } = await client.query(
       'SELECT * FROM users WHERE project_id = $1 AND kind = $2',
@@ -428,8 +440,8 @@ async function preprovisionProjectAgent(db, { actorId, actorRoles, projectId, ro
     if (!created.ok) return created;
     // S1 (ticket f9f34724): the pre-provisioned agent joins the
     // Project's default Workspace with its role assignment now; the
-    // key minted later at binding time is scoped by the backfill
-    // (or explicitly, once S3/S4 wire the binding flow).
+    // key minted later at binding time is scoped to the default
+    // Workspace by createApiKey (ticket fdc8d948, S2).
     const workspace = await workspaces.ensureDefaultWorkspace(client, {
       projectId: project.id, createdBy: actorId,
     });
@@ -445,14 +457,31 @@ async function preprovisionProjectAgent(db, { actorId, actorRoles, projectId, ro
 // pg bigint strings. agent_count counts agent-kind accounts assigned
 // to the project (the role agents of an external project, plus any
 // agent assigned later).
-async function listProjects(db) {
+//
+// Workspace enforcement (ticket fdc8d948, S2): the Project itself is
+// a flow template and stays listed for everyone (template editing
+// rights are separate from data access, locked decision 3), but
+// ticket_count counts only tickets the actor can see — a Project
+// whose Workspaces the actor does not belong to reports the legacy
+// tickets in it and nothing else, so the count leaks neither
+// existence nor volume of private work. agent_count is template
+// metadata (how many role agents the flow provisions) and is not
+// filtered. Without an actor the counts are the full ones, as
+// before S2.
+async function listProjects(db, actor) {
   const { rows } = await db.query(
-    `SELECT p.*, COUNT(t.id)::int AS ticket_count,
+    `SELECT p.*,
             (SELECT COUNT(*)::int FROM users u WHERE u.project_id = p.id AND u.kind = 'agent') AS agent_count
-     FROM projects p LEFT JOIN tickets t ON t.project_id = p.id
-     GROUP BY p.id ORDER BY p.created_at ASC, p.id ASC`
+     FROM projects p ORDER BY p.created_at ASC, p.id ASC`
   );
-  return rows;
+  const { rows: ticketRows } = await db.query(
+    'SELECT project_id, workspace_id FROM tickets WHERE project_id IS NOT NULL'
+  );
+  const counts = new Map();
+  for (const t of workspaces.filterVisible(actor, ticketRows)) {
+    counts.set(t.project_id, (counts.get(t.project_id) || 0) + 1);
+  }
+  return rows.map((p) => ({ ...p, ticket_count: counts.get(p.id) || 0 }));
 }
 
 async function getProject(db, id) {
@@ -463,7 +492,7 @@ async function getProject(db, id) {
 // Move a ticket into a project, or back to uncategorized (projectId null
 // or blank). The ticket row is locked for the check-then-update so two
 // assignments cannot race.
-async function assignTicketProject(db, { actorId, actorRoles, ticketId, projectId }) {
+async function assignTicketProject(db, { actorId, actorRoles, ticketId, projectId, actor }) {
   if (!actorRoles || !actorRoles.includes('pm')) {
     return { ok: false, status: 403, error: 'wrong_role', message: 'Only the PM may assign a ticket to a project.' };
   }
@@ -480,7 +509,10 @@ async function assignTicketProject(db, { actorId, actorRoles, ticketId, projectI
       [String(ticketId).trim()]
     );
     const ticket = rows[0];
-    if (!ticket) {
+    // Workspace visibility (ticket fdc8d948, S2): moving a ticket
+    // the actor cannot see answers exactly like a nonexistent
+    // ticket — 404, never 403 (locked decision 4).
+    if (!ticket || !workspaces.rowVisibleTo(actor, ticket)) {
       return { ok: false, status: 404, error: 'ticket_not_found', message: 'Ticket not found.' };
     }
     if (target) {
@@ -494,13 +526,18 @@ async function assignTicketProject(db, { actorId, actorRoles, ticketId, projectI
     }
     // S1 (ticket f9f34724): the ticket's Workspace follows its
     // Project — the target Project's default Workspace, or NULL
-    // (legacy unscoped) when it goes back to uncategorized. A
-    // Project with no default Workspace yet leaves the ticket
-    // unscoped until the backfill runs; assignment never fails
-    // over Workspace bookkeeping in S1.
+    // (legacy unscoped) when it goes back to uncategorized.
+    // S2 (ticket fdc8d948): the actor must belong to the target
+    // Workspace — filing a ticket into a Workspace you cannot see
+    // answers the same 404 as a nonexistent Workspace, and a
+    // Project with no default Workspace yet fails closed for an
+    // enforcing actor instead of filing private work as legacy.
     let workspaceId = null;
     if (target) {
       const workspace = await workspaces.defaultWorkspaceForProject(client, target);
+      if (actor && (!workspace || !workspaces.visibleWorkspaceIds(actor).has(workspace.id))) {
+        return { ok: false, status: 404, error: 'workspace_not_found', message: 'Workspace not found.' };
+      }
       workspaceId = workspace ? workspace.id : null;
     }
     const { rows: updatedRows } = await client.query(

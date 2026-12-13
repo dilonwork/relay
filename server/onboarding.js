@@ -28,6 +28,7 @@ const auth = require('./auth');
 const { WORK_MODE_RULES, STANDING_RULES, COMMUNICATION_RULES } = require('./operatingRules');
 const { resolvePublicUrl } = require('./publicUrl');
 const workflows = require('./workflows');
+const workspaces = require('./workspaces');
 
 const ROLE_LABELS = {
   pm: 'PM',
@@ -618,9 +619,27 @@ async function buildProjectPromptBundle(db, { projectId, baseUrl, origin }) {
 // project prompt bundle (the whole project context, same bundle for
 // every role agent), and the chat-room recommendation. The project
 // must be external and must have a role agent for this role.
-async function getOnboardingPackage(db, { projectId, role, baseUrl, origin }) {
+// Workspace enforcement (ticket fdc8d948, S2): the admin
+// onboarding package and key rotation act on a Project's default
+// Workspace (its agents, their keys), so they require membership
+// in it — no admin break-glass (locked decision 3). Human admins
+// are members of every default Workspace, so Dylan's flow is
+// unchanged; a non-member admin gets the same 404 as a nonexistent
+// Project. No actor (internal callers, pre-S2 tests) skips the gate.
+async function requireDefaultWorkspaceMembership(db, actor, projectId) {
+  if (!actor) return { ok: true };
+  const workspace = await workspaces.defaultWorkspaceForProject(db, projectId);
+  if (!workspace || !workspaces.visibleWorkspaceIds(actor).has(workspace.id)) {
+    return { ok: false, status: 404, error: 'project_not_found', message: 'Project not found.' };
+  }
+  return { ok: true };
+}
+
+async function getOnboardingPackage(db, { projectId, role, baseUrl, origin, actor }) {
   const doc = await buildOnboardingDocument(db, { projectId, role });
   if (!doc.ok) return doc;
+  const gate = await requireDefaultWorkspaceMembership(db, actor, doc.project.id);
+  if (!gate.ok) return gate;
   const bundle = await buildProjectPromptBundle(db, { projectId, baseUrl, origin });
   if (!bundle.ok) return bundle;
   const { rows: agents } = await db.query(
@@ -708,9 +727,11 @@ function abort(result) {
 // button IS recorded (ticket 46af7899): actorId, the acting admin,
 // is stored as the new key's created_by and shown on the dedicated
 // key page; omitted, the key is recorded without an issuer.
-async function rotateOnboardingKey(db, { projectId, role, actorId }) {
+async function rotateOnboardingKey(db, { projectId, role, actorId, actor }) {
   const doc = await buildOnboardingDocument(db, { projectId, role });
   if (!doc.ok) return doc;
+  const gate = await requireDefaultWorkspaceMembership(db, actor, doc.project.id);
+  if (!gate.ok) return gate;
   try {
     return await db.withTransaction(async (client) => {
       const { rows: agents } = await client.query(
@@ -773,9 +794,18 @@ function getOperatingRules() {
 // a key, not the full key, not a masked prefix, not a hash. A
 // caller with no project assignment, or asking for another project
 // or a role it does not hold, is 403 out_of_scope.
-async function getOwnOnboardingPackage(db, { actor, projectId, role, baseUrl, origin }) {
+async function getOwnOnboardingPackage(db, { actor, actorContext, projectId, role, baseUrl, origin }) {
   const actorRoles = (actor && actor.roles) || [];
   if (!actor || !actor.project_id || actor.project_id !== projectId || !actorRoles.includes(role)) {
+    return { ok: false, status: 403, error: 'out_of_scope', message: 'You can only read your own onboarding package: your assigned project and a role you hold.' };
+  }
+  // Workspace enforcement (ticket fdc8d948, S2): the caller must
+  // also belong to a Workspace of the Project — and a scoped key
+  // only reaches its own Workspace's Project. An agent provisioned
+  // into the Project joined its default Workspace (S1), so duty
+  // agents are unaffected; an assigned account with no membership
+  // (or a key scoped elsewhere) is out of scope.
+  if (actorContext && !workspaces.actorProjectIds(actorContext).has(projectId)) {
     return { ok: false, status: 403, error: 'out_of_scope', message: 'You can only read your own onboarding package: your assigned project and a role you hold.' };
   }
   const result = await getOnboardingPackage(db, { projectId, role, baseUrl, origin });

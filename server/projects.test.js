@@ -37,8 +37,12 @@ class FakeDb {
     return sql.replace(/\s+/g, ' ').trim();
   }
 
-  seedTicket(id, projectId) {
-    const t = { id, project_id: projectId === undefined ? null : projectId };
+  seedTicket(id, projectId, workspaceId) {
+    const t = {
+      id,
+      project_id: projectId === undefined ? null : projectId,
+      workspace_id: workspaceId === undefined ? null : workspaceId,
+    };
     this.tickets.push(t);
     return t;
   }
@@ -133,13 +137,22 @@ class FakeDb {
       this.projects.push(p);
       return { rows: [{ ...p }] };
     }
-    if (sql.startsWith('SELECT p.*, COUNT')) {
+    if (sql.startsWith('SELECT p.*,')) {
+      // Project list (ticket fdc8d948, S2): agent_count from SQL,
+      // ticket_count computed by the service from the ticket rows
+      // below so Workspace visibility can filter it.
       return {
         rows: this.projects.map((p) => ({
           ...p,
-          ticket_count: this.tickets.filter((t) => t.project_id === p.id).length,
           agent_count: this.users.filter((u) => u.project_id === p.id && u.kind === 'agent').length,
         })),
+      };
+    }
+    if (sql === 'SELECT project_id, workspace_id FROM tickets WHERE project_id IS NOT NULL') {
+      return {
+        rows: this.tickets
+          .filter((t) => t.project_id)
+          .map((t) => ({ project_id: t.project_id, workspace_id: t.workspace_id ?? null })),
       };
     }
     if (sql.startsWith('SELECT * FROM users WHERE LOWER(username) = LOWER($1)')) {
@@ -1301,6 +1314,69 @@ async function main() {
     assert.ok(db.workspaceRoleAssignments.some((a) => a.user_id === agent.id && a.role === 'engineer'));
     // No key is issued at pre-provision time (skipKey); the binding
     // flow mints it later and the backfill scopes it.
+  });
+
+
+  // ---- S2 Workspace enforcement (ticket fdc8d948) ----------------
+  const s2Actor = ({ userId = 'user-1', memberOf = [], keyWorkspaceId = null, authType = 'session' } = {}) => ({
+    user_id: userId,
+    memberships: memberOf.map((id) => ({ workspace_id: id, project_id: 'proj-x', name: 'Default', is_default: true })),
+    role_assignments: [],
+    key_workspace_id: keyWorkspaceId,
+    auth_type: authType,
+  });
+
+  await ok('S2: project list ticket_count counts only tickets the actor can see — no count leakage', async () => {
+    const db = new FakeDb();
+    const a = await projects.createProject(db, { actorId: 'pm-1', actorRoles: ['pm'], name: 'Alpha', description: '' });
+    const b = await projects.createProject(db, { actorId: 'pm-1', actorRoles: ['pm'], name: 'Beta', description: '' });
+    const wsA = db.workspaces.find((w) => w.project_id === a.project.id && w.is_default);
+    const wsB = db.workspaces.find((w) => w.project_id === b.project.id && w.is_default);
+    db.seedTicket('t-a1', a.project.id, wsA.id);
+    db.seedTicket('t-a2', a.project.id, wsA.id);
+    db.seedTicket('t-b1', b.project.id, wsB.id);
+    db.seedTicket('t-b2', b.project.id, wsB.id);
+    db.seedTicket('t-b3', b.project.id, wsB.id);
+    // Member of Alpha only: Beta is listed as a template, but its
+    // ticket count reads 0 — the 3 private tickets do not leak.
+    const memberA = s2Actor({ memberOf: [wsA.id] });
+    const listed = await projects.listProjects(db, memberA);
+    assert.equal(listed.find((p) => p.id === a.project.id).ticket_count, 2);
+    assert.equal(listed.find((p) => p.id === b.project.id).ticket_count, 0);
+    // Member of both, key scoped to Alpha: same filtered counts.
+    const scoped = s2Actor({ memberOf: [wsA.id, wsB.id], keyWorkspaceId: wsA.id, authType: 'api_key' });
+    const scopedList = await projects.listProjects(db, scoped);
+    assert.equal(scopedList.find((p) => p.id === b.project.id).ticket_count, 0);
+    // No actor (internal caller): full counts, as before S2.
+    const full = await projects.listProjects(db);
+    assert.equal(full.find((p) => p.id === b.project.id).ticket_count, 3);
+  });
+
+  await ok('S2: assignTicketProject requires ticket visibility and target Workspace membership', async () => {
+    const db = new FakeDb();
+    const a = await projects.createProject(db, { actorId: 'pm-1', actorRoles: ['pm'], name: 'Alpha', description: '' });
+    const b = await projects.createProject(db, { actorId: 'pm-1', actorRoles: ['pm'], name: 'Beta', description: '' });
+    const wsA = db.workspaces.find((w) => w.project_id === a.project.id && w.is_default);
+    const wsB = db.workspaces.find((w) => w.project_id === b.project.id && w.is_default);
+    db.seedTicket('t-in-b', b.project.id, wsB.id);
+    db.seedTicket('t-legacy', null, null);
+    const memberA = s2Actor({ userId: 'pm-a', memberOf: [wsA.id] });
+    // Ticket in Beta is invisible: same 404 as a missing ticket.
+    const invisible = await projects.assignTicketProject(db, {
+      actorId: 'pm-a', actorRoles: ['pm'], ticketId: 't-in-b', projectId: a.project.id, actor: memberA,
+    });
+    assert.deepEqual([invisible.ok, invisible.status, invisible.error], [false, 404, 'ticket_not_found']);
+    // Filing a visible ticket into Beta (not a member): 404.
+    const foreign = await projects.assignTicketProject(db, {
+      actorId: 'pm-a', actorRoles: ['pm'], ticketId: 't-legacy', projectId: b.project.id, actor: memberA,
+    });
+    assert.deepEqual([foreign.ok, foreign.status, foreign.error], [false, 404, 'workspace_not_found']);
+    // Filing into Alpha works and syncs the Workspace.
+    const filed = await projects.assignTicketProject(db, {
+      actorId: 'pm-a', actorRoles: ['pm'], ticketId: 't-legacy', projectId: a.project.id, actor: memberA,
+    });
+    assert.equal(filed.ok, true, JSON.stringify(filed));
+    assert.equal(filed.ticket.workspace_id, wsA.id);
   });
 
   console.log(`\n${passed} project service tests passed.`);

@@ -1067,6 +1067,71 @@ async function main() {
     assert.equal(unscoped.key.workspace_id, null, 'omitted scope stays legacy-unscoped until backfill');
   });
 
+
+  await ok('S2: createApiKey defaults the scope to the owner Project default Workspace (ticket fdc8d948)', async () => {
+    // Since S2 a NULL-scope key reaches legacy-unscoped data only,
+    // so a key issued without an explicit scope for a Project agent
+    // must land scoped to that Project's default Workspace —
+    // otherwise admin-issued and rotated duty keys would lock the
+    // agent out of its own Workspace.
+    const db = new FakeDb();
+    db.projects.push({ id: 'proj-1', name: 'Relay', workflow_id: 'wf-default' });
+    db.workflows.push({ id: 'wf-default', project_id: null, name: 'Default' });
+    const created = await auth.createAgent(db, {
+      username: 'relay-engineer', displayName: 'Relay Engineer', role: 'engineer', projectId: 'proj-1',
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    const second = await auth.createApiKey(db, { userId: created.user.id, name: 'second' });
+    assert.equal(second.ok, true, JSON.stringify(second));
+    assert.equal(second.key.workspace_id, db.workspaces[0].id, 'default scope is the Project default Workspace');
+    // Owner with no Project: still legacy-unscoped (decision 6).
+    const drifter = await auth.createUser(db, {
+      username: 'drifter', displayName: 'Drifter', roles: ['engineer'], kind: 'agent',
+    });
+    const drifterKey = await auth.createApiKey(db, { userId: drifter.user.id, name: '' });
+    assert.equal(drifterKey.key.workspace_id, null);
+  });
+
+  await ok('S2: actor context carries auth_type, and degraded only when resolution failed (ticket fdc8d948)', async () => {
+    const db = new FakeDb();
+    await auth.createFirstAdmin(db, { username: 'dylan', password: 'correct horse battery staple', displayName: 'Dylan' });
+    const logged = await auth.login(db, { username: 'dylan', password: 'correct horse battery staple' });
+    db.projects.push({ id: 'proj-1', name: 'Relay', workflow_id: 'wf-default' });
+    db.workflows.push({ id: 'wf-default', project_id: null, name: 'Default' });
+    const created = await auth.createAgent(db, {
+      username: 'relay-engineer', displayName: 'Relay Engineer', role: 'engineer', projectId: 'proj-1',
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    const middleware = auth.requireAuth(db);
+    const sessionReq = fakeReq(logged.token);
+    await middleware(sessionReq, fakeRes(), () => {});
+    assert.equal(sessionReq.actor.auth_type, 'session');
+    assert.equal(sessionReq.actor.degraded, undefined);
+    const keyReq = { headers: { 'x-api-key': created.key } };
+    await middleware(keyReq, fakeRes(), () => {});
+    assert.equal(keyReq.actor.auth_type, 'api_key');
+    assert.equal(keyReq.actor.degraded, undefined);
+    // Missing Workspace tables: degraded flag set, auth still works.
+    const realQuery = db.query.bind(db);
+    db.query = async (text, params) => {
+      if (/workspace_members|workspace_role_assignments/.test(text)) {
+        throw new Error('relation "workspace_members" does not exist');
+      }
+      return realQuery(text, params);
+    };
+    const realConsoleError = console.error;
+    console.error = () => {};
+    try {
+      const degradedReq = { headers: { 'x-api-key': created.key } };
+      await middleware(degradedReq, fakeRes(), () => {});
+      assert.equal(degradedReq.actor.auth_type, 'api_key');
+      assert.equal(degradedReq.actor.degraded, true);
+      assert.equal(degradedReq.actor.key_workspace_id, db.workspaces[0].id);
+    } finally {
+      console.error = realConsoleError;
+    }
+  });
+
   console.log(`\n${passed} auth service tests passed.`);
 }
 

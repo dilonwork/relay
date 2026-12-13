@@ -96,7 +96,15 @@ app.get('/api/meta/transitions', async (req, res) => {
   try {
     const workflowId = req.query.workflow_id ? String(req.query.workflow_id).trim() : '';
     if (!workflowId) return res.json(legalTransitions());
-    const definition = await workflows.getWorkflowDefinition(db, workflowId);
+    // Workspace visibility (ticket fdc8d948, S2): a workflow of a
+    // Project whose Workspaces the caller does not belong to
+    // answers exactly like a nonexistent workflow.
+    const found = await workflows.getWorkflow(db, workflowId, {
+      assignedProjectId: req.user.project_id,
+      actor: req.actor,
+    });
+    if (!found.ok) return res.status(404).json({ error: 'workflow_not_found', message: 'Workflow not found.' });
+    const definition = workflows.definitionFromRow(found.workflow);
     if (!definition) return res.status(404).json({ error: 'workflow_not_found', message: 'Workflow not found.' });
     res.json(legalTransitionsFor(definition));
   } catch (err) {
@@ -136,6 +144,11 @@ app.post('/api/tickets', async (req, res) => {
       // on and which files it will touch, declared at creation.
       dependsOn: req.body ? req.body.depends_on : undefined,
       files: req.body ? req.body.files : undefined,
+      // Workspace enforcement (ticket fdc8d948, S2): explicit
+      // workspace_id validated against the actor's memberships,
+      // else the Project default Workspace.
+      workspaceId: req.body ? req.body.workspace_id : undefined,
+      actor: req.actor,
     });
     if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
     res.status(201).json(result.ticket);
@@ -154,11 +167,11 @@ app.get('/api/tickets', async (req, res) => {
     // assigned to one project only ever sees that project's tickets:
     // the assignment overrides the query filter.
     const projectFilter = req.query.project_id ? String(req.query.project_id).trim() : undefined;
-    const rows = await tickets.listTickets(db, statuses, projectFilter || undefined, req.user.project_id);
+    const rows = await tickets.listTickets(db, statuses, projectFilter || undefined, req.user.project_id, req.actor);
     // Every row carries the caller's next step (ticket 7da410a5): the
     // list shows the Next-step column on all tabs, and the Gantt and
     // Dashboard callers ignore the extra field.
-    res.json(await tickets.attachNextTransitions(db, rows, req.user.roles));
+    res.json(await tickets.attachNextTransitions(db, rows, req.user.roles, req.actor));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -172,6 +185,9 @@ app.get('/api/tickets/:id', async (req, res) => {
       // An account assigned to one project may not read other projects'
       // tickets (403 out_of_scope, audited) — same scope as transitions.
       assignedProjectId: req.user.project_id,
+      // Workspace visibility (ticket fdc8d948, S2): cross-Workspace
+      // reads answer 404, never 403.
+      actor: req.actor,
     });
     if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
     res.json(result.ticket);
@@ -187,6 +203,7 @@ app.get('/api/tickets/:id/transitions', async (req, res) => {
       actorRoles: req.user.roles,
       // Same project scope as the ticket detail above.
       assignedProjectId: req.user.project_id,
+      actor: req.actor,
     });
     if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
     res.json(result.transitions);
@@ -211,6 +228,9 @@ app.post('/api/tickets/:id/transitions', async (req, res) => {
       // of any other project (403 out_of_scope, no history row is
       // written for the refusal).
       assignedProjectId: req.user.project_id,
+      // Workspace membership + workflow-scoped role (ticket
+      // fdc8d948, S2).
+      actor: req.actor,
     });
     // A pickup blocked by sequencing or files (ticket 09495bf3)
     // carries the structured block, the same spread the claim route
@@ -244,6 +264,7 @@ app.post('/api/tickets/:id/claim', async (req, res) => {
       // An account assigned to one project may not claim tickets of
       // any other project (403 out_of_scope).
       assignedProjectId: req.user.project_id,
+      actor: req.actor,
     });
     if (!result.ok) {
       // A claim blocked by sequencing or files (ticket d9f355b4)
@@ -276,6 +297,7 @@ app.get('/api/tickets/:id/tasks', async (req, res) => {
       actorId: req.user.id,
       actorRoles: req.user.roles,
       assignedProjectId: req.user.project_id,
+      actor: req.actor,
     });
     if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
     res.json(result.tasks);
@@ -291,6 +313,7 @@ app.post('/api/tickets/:id/tasks', async (req, res) => {
       actorRoles: req.user.roles,
       title: req.body ? req.body.title : undefined,
       assignedProjectId: req.user.project_id,
+      actor: req.actor,
     });
     if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
     res.status(201).json(result.task);
@@ -307,6 +330,7 @@ app.patch('/api/tasks/:taskId', async (req, res) => {
       title: req.body && req.body.title !== undefined ? req.body.title : undefined,
       status: req.body && req.body.status !== undefined ? req.body.status : undefined,
       assignedProjectId: req.user.project_id,
+      actor: req.actor,
     });
     if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
     res.json(result.task);
@@ -321,6 +345,7 @@ app.delete('/api/tasks/:taskId', async (req, res) => {
       actorId: req.user.id,
       actorRoles: req.user.roles,
       assignedProjectId: req.user.project_id,
+      actor: req.actor,
     });
     if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
     res.status(204).end();
@@ -336,7 +361,7 @@ app.get('/api/queue', async (req, res) => {
     const projectFilter = req.query.project_id ? String(req.query.project_id).trim() : undefined;
     // An account assigned to one project only ever sees that project's
     // queue, whatever project filter it passes.
-    res.json(await tickets.listClaimable(db, req.user.roles, projectFilter || undefined, req.user.project_id));
+    res.json(await tickets.listClaimable(db, req.user.roles, projectFilter || undefined, req.user.project_id, req.actor));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -350,7 +375,7 @@ app.get('/api/queue', async (req, res) => {
 // assigned project, like the ticket reads.
 app.get('/api/monitor/stalled', async (req, res) => {
   try {
-    res.json(await monitor.listStalled(db, { assignedProjectId: req.user.project_id }));
+    res.json(await monitor.listStalled(db, { assignedProjectId: req.user.project_id, actor: req.actor }));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -362,6 +387,7 @@ app.post('/api/monitor/stalled/:id/reminded', async (req, res) => {
       actorId: req.user.id,
       actorRoles: req.user.roles,
       assignedProjectId: req.user.project_id,
+      actor: req.actor,
     });
     if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
     res.json({ ticket: result.ticket, reminder: result.reminder });
@@ -376,6 +402,7 @@ app.post('/api/monitor/stalled/:id/escalated', async (req, res) => {
       actorId: req.user.id,
       actorRoles: req.user.roles,
       assignedProjectId: req.user.project_id,
+      actor: req.actor,
     });
     if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
     res.json({ ticket: result.ticket, reminder: result.reminder });
@@ -389,7 +416,7 @@ app.post('/api/monitor/stalled/:id/escalated', async (req, res) => {
 
 app.get('/api/projects', async (req, res) => {
   try {
-    res.json(await projects.listProjects(db));
+    res.json(await projects.listProjects(db, req.actor));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -498,6 +525,7 @@ app.post('/api/admin/projects/:id/agents', async (req, res) => {
       actorRoles: req.user.roles,
       projectId: req.params.id,
       role: req.body ? req.body.role : undefined,
+      actor: req.actor,
     });
     if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
     res.status(201).json({ user: result.user });
@@ -515,6 +543,7 @@ app.patch('/api/tickets/:id/project', async (req, res) => {
       actorRoles: req.user.roles,
       ticketId: req.params.id,
       projectId: req.body ? req.body.project_id : undefined,
+      actor: req.actor,
     });
     if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
     res.json(result.ticket);
@@ -536,6 +565,7 @@ app.patch('/api/tickets/:id/plan', async (req, res) => {
       dependsOn: req.body ? req.body.depends_on : undefined,
       files: req.body ? req.body.files : undefined,
       assignedProjectId: req.user.project_id,
+      actor: req.actor,
     });
     if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
     res.json(result.ticket);
@@ -559,6 +589,7 @@ app.get('/api/workflows', async (req, res) => {
     res.json(await workflows.listWorkflows(db, {
       projectId,
       assignedProjectId: req.user.project_id,
+      actor: req.actor,
     }));
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -581,6 +612,7 @@ app.get('/api/workflows/:id', async (req, res) => {
   try {
     const result = await workflows.getWorkflow(db, req.params.id, {
       assignedProjectId: req.user.project_id,
+      actor: req.actor,
     });
     if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
     res.json(result.workflow);
@@ -599,6 +631,7 @@ app.post('/api/workflows', async (req, res) => {
       roles: req.body ? req.body.roles : undefined,
       states: req.body ? req.body.states : undefined,
       transitions: req.body ? req.body.transitions : undefined,
+      actor: req.actor,
     });
     if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
     res.status(201).json(result.workflow);
@@ -618,6 +651,7 @@ app.patch('/api/workflows/:id', async (req, res) => {
       states: req.body ? req.body.states : undefined,
       transitions: req.body ? req.body.transitions : undefined,
       assignedProjectId: req.user.project_id,
+      actor: req.actor,
     });
     if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
     res.json(result.workflow);
@@ -632,6 +666,7 @@ app.delete('/api/workflows/:id', async (req, res) => {
       actorId: req.user.id,
       actorRoles: req.user.roles,
       assignedProjectId: req.user.project_id,
+      actor: req.actor,
     });
     if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
     res.json(result.workflow);
@@ -647,6 +682,7 @@ app.get('/api/projects/:id/active-workflow', async (req, res) => {
   try {
     const result = await workflows.getActiveWorkflow(db, req.params.id, {
       assignedProjectId: req.user.project_id,
+      actor: req.actor,
     });
     if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
     res.json({ workflow: result.workflow });
@@ -663,6 +699,7 @@ app.post('/api/projects/:id/active-workflow', async (req, res) => {
       projectId: req.params.id,
       workflowId: req.body ? req.body.workflow_id : undefined,
       assignedProjectId: req.user.project_id,
+      actor: req.actor,
     });
     if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
     res.json({ workflow: result.workflow });
@@ -711,6 +748,7 @@ app.get('/api/documents', async (req, res) => {
       projectId,
       categoryId,
       assignedProjectId: req.user.project_id,
+      actor: req.actor,
     }));
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -728,6 +766,8 @@ app.post('/api/documents', async (req, res) => {
       content: req.body ? req.body.content : undefined,
       source: req.body ? req.body.source : undefined,
       parentDocumentId: req.body ? req.body.parent_document_id : undefined,
+      workspaceId: req.body ? req.body.workspace_id : undefined,
+      actor: req.actor,
     });
     if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
     res.status(201).json(result.document);
@@ -757,6 +797,7 @@ app.post('/api/documents/upload', async (req, res) => {
       projectId: req.body ? req.body.project_id : undefined,
       contentBase64: req.body ? req.body.content_base64 : undefined,
       parentDocumentId: req.body ? req.body.parent_document_id : undefined,
+      actor: req.actor,
     });
     if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
     res.status(201).json(result.document);
@@ -772,6 +813,7 @@ app.get('/api/documents/:id/download', async (req, res) => {
   try {
     const result = await documents.downloadDocument(db, req.params.id, {
       assignedProjectId: req.user.project_id,
+      actor: req.actor,
     });
     if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
     res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
@@ -789,6 +831,7 @@ app.get('/api/documents/:id', async (req, res) => {
   try {
     const result = await documents.getDocument(db, req.params.id, {
       assignedProjectId: req.user.project_id,
+      actor: req.actor,
     });
     if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
     res.json(result.document);
@@ -803,6 +846,7 @@ app.delete('/api/documents/:id', async (req, res) => {
       actorId: req.user.id,
       actorRoles: req.user.roles,
       assignedProjectId: req.user.project_id,
+      actor: req.actor,
     });
     if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
     res.json(result.document);
@@ -817,7 +861,7 @@ app.delete('/api/documents/:id', async (req, res) => {
 
 app.get('/api/admin/overview', async (req, res) => {
   try {
-    res.json(await admin.getOverview(db));
+    res.json(await admin.getOverview(db, req.actor));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -993,6 +1037,7 @@ app.get('/api/projects/:id/onboarding/:role', async (req, res) => {
   try {
     const result = await onboarding.getOwnOnboardingPackage(db, {
       actor: req.user,
+      actorContext: req.actor,
       projectId: req.params.id,
       role: req.params.role,
       // The origin the request came in on: the prompt bundle prints
@@ -1022,6 +1067,7 @@ app.get('/api/admin/projects/:id/onboarding/:role', async (req, res) => {
     const result = await onboarding.getOnboardingPackage(db, {
       projectId: req.params.id,
       role: req.params.role,
+      actor: req.actor,
       // The origin the request came in on: the prompt bundle prints
       // it as the platform's base URL (PUBLIC_URL env wins when it
       // is set; see server/publicUrl.js).
@@ -1049,6 +1095,7 @@ app.post('/api/admin/projects/:id/onboarding/:role/rotate-key', async (req, res)
     const result = await onboarding.rotateOnboardingKey(db, {
       projectId: req.params.id,
       role: req.params.role,
+      actor: req.actor,
       // Ticket 46af7899: the acting admin is recorded as the new
       // key's created_by (who rotated it).
       actorId: req.user.id,

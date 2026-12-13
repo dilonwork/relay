@@ -21,9 +21,20 @@
 // project creation. The Prototype "implement" button reuses the
 // existing ticket creation (POST /api/tickets, PM only); this service
 // has no ticket-creation logic of its own.
+//
+// Workspace enforcement (ticket fdc8d948, S2): a document in a
+// Workspace the actor cannot see is excluded from lists and answers
+// the same 404 as a nonexistent document on direct access (locked
+// decision 4) — including for a maintainer/admin who is not a
+// member (decision 3). Legacy-unscoped documents (workspace_id
+// NULL) keep today's visibility (decision 1). New documents under a
+// Project land in a Workspace the actor belongs to (explicit
+// workspace_id, else the Project default); an agent upload lands in
+// its anchor ticket's Workspace.
 
 const sm = require('./stateMachine');
 const workflows = require('./workflows');
+const workspaces = require('./workspaces');
 
 function cleanProjectId(projectId) {
   return projectId === undefined || projectId === null || !String(projectId).trim()
@@ -152,15 +163,21 @@ function responsibleRoleFor(definition, status) {
 // the only anchor that can match. Either anchor suffices; a caller
 // who is neither the assignee nor the responsible role does not hold
 // the ticket.
-async function hasInProgressTicketInProject(db, actorId, actorRoles, projectId) {
+// The anchor ticket for an agent upload, or null: an in-progress
+// ticket in the project that the caller holds (assignee or
+// responsible role, as above) and can see — a ticket in a Workspace
+// the actor cannot see cannot anchor an upload (ticket fdc8d948,
+// S2), and the upload lands in the anchor's Workspace.
+async function findInProgressTicketInProject(db, actorId, actorRoles, projectId, actor) {
   const { rows } = await db.query(
-    'SELECT status, workflow_id, assignee_id FROM tickets WHERE project_id = $1',
+    'SELECT status, workflow_id, assignee_id, workspace_id FROM tickets WHERE project_id = $1',
     [projectId]
   );
   const definitions = new Map();
   const cleanActor = String(actorId).trim();
   const roles = Array.isArray(actorRoles) ? actorRoles : [];
   for (const ticket of rows) {
+    if (!workspaces.rowVisibleTo(actor, ticket)) continue;
     const key = ticket.workflow_id || '';
     if (!definitions.has(key)) {
       definitions.set(
@@ -170,11 +187,11 @@ async function hasInProgressTicketInProject(db, actorId, actorRoles, projectId) 
     }
     const definition = definitions.get(key);
     if (!definition || !isInProgressStatus(definition, ticket.status)) continue;
-    if (ticket.assignee_id && String(ticket.assignee_id).trim() === cleanActor) return true;
+    if (ticket.assignee_id && String(ticket.assignee_id).trim() === cleanActor) return ticket;
     const responsible = responsibleRoleFor(definition, ticket.status);
-    if (responsible && roles.includes(responsible)) return true;
+    if (responsible && roles.includes(responsible)) return ticket;
   }
-  return false;
+  return null;
 }
 
 async function projectExists(db, projectId) {
@@ -315,7 +332,12 @@ async function createDocumentCategory(db, { actorId, actorRoles, name }) {
 // every list query excludes documents with a parent set, so an
 // attached build plan never appears as its own row — the prototype
 // row carries it as attached_plan (see attachAttachedPlans above).
-async function listDocuments(db, { projectId, categoryId, assignedProjectId } = {}) {
+//
+// Workspace visibility (ticket fdc8d948, S2) filters the rows
+// before the extras attach, so a document in a Workspace the actor
+// cannot see never appears — and neither does its attached plan's
+// title or its implementation status.
+async function listDocuments(db, { projectId, categoryId, assignedProjectId, actor } = {}) {
   const effectiveProject = assignedProjectId || cleanProjectId(projectId);
   if (assignedProjectId && projectId && cleanProjectId(projectId) !== assignedProjectId) {
     return [];
@@ -330,44 +352,47 @@ async function listDocuments(db, { projectId, categoryId, assignedProjectId } = 
         `SELECT * FROM documents WHERE category_id = $1 AND project_id IS NULL AND parent_document_id IS NULL ${order}`,
         [cleanCategoryId]
       );
-      return attachDocumentExtras(db, rows);
+      return attachDocumentExtras(db, workspaces.filterVisible(actor, rows));
     }
     const { rows } = await db.query(
       `SELECT * FROM documents WHERE category_id = $1 AND project_id = $2 AND parent_document_id IS NULL ${order}`,
       [cleanCategoryId, effectiveProject]
     );
-    return attachDocumentExtras(db, rows);
+    return attachDocumentExtras(db, workspaces.filterVisible(actor, rows));
   }
   if (cleanCategoryId) {
     const { rows } = await db.query(
       `SELECT * FROM documents WHERE category_id = $1 AND parent_document_id IS NULL ${order}`,
       [cleanCategoryId]
     );
-    return attachDocumentExtras(db, rows);
+    return attachDocumentExtras(db, workspaces.filterVisible(actor, rows));
   }
   if (effectiveProject) {
     if (effectiveProject === 'none') {
       const { rows } = await db.query(
         `SELECT * FROM documents WHERE project_id IS NULL AND parent_document_id IS NULL ${order}`
       );
-      return attachDocumentExtras(db, rows);
+      return attachDocumentExtras(db, workspaces.filterVisible(actor, rows));
     }
     const { rows } = await db.query(
       `SELECT * FROM documents WHERE project_id = $1 AND parent_document_id IS NULL ${order}`,
       [effectiveProject]
     );
-    return attachDocumentExtras(db, rows);
+    return attachDocumentExtras(db, workspaces.filterVisible(actor, rows));
   }
   const { rows } = await db.query(`SELECT * FROM documents WHERE parent_document_id IS NULL ${order}`);
-  return attachDocumentExtras(db, rows);
+  return attachDocumentExtras(db, workspaces.filterVisible(actor, rows));
 }
 
-async function getDocument(db, id, { assignedProjectId } = {}) {
+async function getDocument(db, id, { assignedProjectId, actor } = {}) {
   if (!id || !String(id).trim()) {
     return { ok: false, status: 400, error: 'bad_request', message: 'document id is required.' };
   }
   const row = await getDocumentRow(db, String(id).trim());
-  if (!row) {
+  // Workspace visibility first (ticket fdc8d948, S2): a document
+  // in a Workspace the actor cannot see answers exactly like a
+  // nonexistent document — 404, never 403 (locked decision 4).
+  if (!row || !workspaces.rowVisibleTo(actor, row)) {
     return { ok: false, status: 404, error: 'document_not_found', message: 'Document not found.' };
   }
   if (!documentVisibleTo(row, assignedProjectId)) {
@@ -385,13 +410,15 @@ async function getDocument(db, id, { assignedProjectId } = {}) {
 // { error } with the { ok, status, error, message } failure to
 // return. The caller passes the child's project (already resolved
 // to null when unassigned).
-async function validateParentDocument(db, parentDocumentId, projectId) {
+async function validateParentDocument(db, parentDocumentId, projectId, actor) {
   const clean = parentDocumentId === undefined || parentDocumentId === null || !String(parentDocumentId).trim()
     ? null
     : String(parentDocumentId).trim();
   if (!clean) return { parentId: null };
   const parent = await getDocumentRow(db, clean);
-  if (!parent) {
+  // A parent in a Workspace the actor cannot see answers exactly
+  // like a parent that does not exist (ticket fdc8d948, S2).
+  if (!parent || !workspaces.rowVisibleTo(actor, parent)) {
     return { error: { ok: false, status: 400, error: 'unknown_parent_document', message: `Unknown parent document: ${clean}.` } };
   }
   if ((parent.project_id || null) !== (projectId || null)) {
@@ -410,10 +437,10 @@ async function validateParentDocument(db, parentDocumentId, projectId) {
 // Shared insert for the two filing paths (hand-filed and agent
 // upload): same row, same columns; only the validation and the
 // permission rule in front of it differ.
-async function insertDocumentRow(db, { title, categoryId, projectId, content, source, actorId, parentDocumentId }) {
+async function insertDocumentRow(db, { title, categoryId, projectId, content, source, actorId, parentDocumentId, workspaceId }) {
   const { rows } = await db.query(
-    'INSERT INTO documents (title, category_id, project_id, content, source, created_by, parent_document_id) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *',
-    [String(title).trim(), categoryId, projectId, content, source, String(actorId).trim(), parentDocumentId || null]
+    'INSERT INTO documents (title, category_id, project_id, content, source, created_by, parent_document_id, workspace_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *',
+    [String(title).trim(), categoryId, projectId, content, source, String(actorId).trim(), parentDocumentId || null, workspaceId || null]
   );
   return rows[0];
 }
@@ -426,7 +453,7 @@ async function insertDocumentRow(db, { title, categoryId, projectId, content, so
 // with its own source value). `parentDocumentId` is optional: a build
 // plan filed with its prototype's id is attached to it (ticket
 // 6df4ba74) and no longer appears as its own row.
-async function createDocument(db, { actorId, actorRoles, title, categoryId, projectId, content, source, parentDocumentId }) {
+async function createDocument(db, { actorId, actorRoles, title, categoryId, projectId, content, source, parentDocumentId, actor, workspaceId }) {
   if (!requirePmOrAdmin(actorRoles)) {
     return { ok: false, status: 403, error: 'wrong_role', message: 'Only the PM or an Admin may file a document.' };
   }
@@ -446,11 +473,21 @@ async function createDocument(db, { actorId, actorRoles, title, categoryId, proj
   if (!category) {
     return { ok: false, status: 400, error: 'unknown_category', message: `Unknown category: ${cleanCategoryId}.` };
   }
-  const target = cleanProjectId(projectId);
+  let target = cleanProjectId(projectId);
   if (target && !(await projectExists(db, target))) {
     return { ok: false, status: 400, error: 'unknown_project', message: `Unknown project: ${target}.` };
   }
-  const { parentId, error } = await validateParentDocument(db, parentDocumentId, target);
+  // Workspace resolution (ticket fdc8d948, S2, locked decision 1),
+  // same rule as ticket creation: explicit workspace_id validated
+  // against the actor's visible set, else the Project default when
+  // the actor belongs to it; filing into a Workspace the actor does
+  // not belong to answers the same 404 as a nonexistent Workspace.
+  const resolvedWorkspace = await workspaces.resolveCreationWorkspace(db, actor, {
+    projectId: target, workspaceId,
+  });
+  if (!resolvedWorkspace.ok) return resolvedWorkspace;
+  target = resolvedWorkspace.projectId;
+  const { parentId, error } = await validateParentDocument(db, parentDocumentId, target, actor);
   if (error) return error;
   const cleanContent = content === undefined || content === null ? '' : String(content);
   const cleanSource = source === undefined || source === null || !String(source).trim()
@@ -464,6 +501,7 @@ async function createDocument(db, { actorId, actorRoles, title, categoryId, proj
     source: cleanSource,
     actorId,
     parentDocumentId: parentId,
+    workspaceId: resolvedWorkspace.workspaceId,
   });
   return { ok: true, status: 201, document };
 }
@@ -487,7 +525,7 @@ async function createDocument(db, { actorId, actorRoles, title, categoryId, proj
 // provenance is not caller-chosen. `parentDocumentId` is optional: a
 // build plan uploaded with its prototype's id is attached to it
 // (ticket 6df4ba74) instead of appearing as its own row.
-async function uploadDocument(db, { actorId, actorRoles, title, categoryId, projectId, contentBase64, parentDocumentId }) {
+async function uploadDocument(db, { actorId, actorRoles, title, categoryId, projectId, contentBase64, parentDocumentId, actor }) {
   if (!actorId || !String(actorId).trim()) {
     return { ok: false, status: 400, error: 'bad_request', message: 'actor_id is required.' };
   }
@@ -514,7 +552,7 @@ async function uploadDocument(db, { actorId, actorRoles, title, categoryId, proj
   if (target && !(await projectExists(db, target))) {
     return { ok: false, status: 400, error: 'unknown_project', message: `Unknown project: ${target}.` };
   }
-  const { parentId, error } = await validateParentDocument(db, parentDocumentId, target);
+  const { parentId, error } = await validateParentDocument(db, parentDocumentId, target, actor);
   if (error) return error;
   // Agent upload rule (ticket d8fced2a): a project must be named, it
   // must be the project of an in-progress ticket the caller holds,
@@ -528,7 +566,13 @@ async function uploadDocument(db, { actorId, actorRoles, title, categoryId, proj
   if (category.name !== 'Prototype') {
     return { ok: false, status: 403, error: 'wrong_category', message: 'Agent uploads are only allowed to the Prototype category.' };
   }
-  if (!(await hasInProgressTicketInProject(db, String(actorId).trim(), actorRoles, target))) {
+  // The anchor ticket must also be visible to the actor (ticket
+  // fdc8d948, S2): holding a ticket in a Workspace you cannot see
+  // does not authorize filing into it, and the document lands in
+  // the anchor's Workspace so the team working the ticket can read
+  // it.
+  const anchor = await findInProgressTicketInProject(db, String(actorId).trim(), actorRoles, target, actor);
+  if (!anchor) {
     return { ok: false, status: 403, error: 'no_in_progress_ticket', message: 'Only agents with an in-progress ticket in a project may upload prototype documents to that project.' };
   }
   const decoded = decodeBase64Content(contentBase64);
@@ -546,11 +590,12 @@ async function uploadDocument(db, { actorId, actorRoles, title, categoryId, proj
     source: 'agent',
     actorId,
     parentDocumentId: parentId,
+    workspaceId: anchor.workspace_id || null,
   });
   return { ok: true, status: 201, document };
 }
 
-async function deleteDocument(db, id, { actorId, actorRoles, assignedProjectId } = {}) {
+async function deleteDocument(db, id, { actorId, actorRoles, assignedProjectId, actor } = {}) {
   if (!requirePmOrAdmin(actorRoles)) {
     return { ok: false, status: 403, error: 'wrong_role', message: 'Only the PM or an Admin may delete a document.' };
   }
@@ -558,7 +603,10 @@ async function deleteDocument(db, id, { actorId, actorRoles, assignedProjectId }
     return { ok: false, status: 400, error: 'bad_request', message: 'actor_id is required.' };
   }
   const row = await getDocumentRow(db, id);
-  if (!row) {
+  // Workspace visibility first (ticket fdc8d948, S2): deleting a
+  // document in a Workspace the actor cannot see answers exactly
+  // like a nonexistent document — 404, never 403.
+  if (!row || !workspaces.rowVisibleTo(actor, row)) {
     return { ok: false, status: 404, error: 'document_not_found', message: 'Document not found.' };
   }
   if (!documentVisibleTo(row, assignedProjectId)) {
@@ -571,8 +619,8 @@ async function deleteDocument(db, id, { actorId, actorRoles, assignedProjectId }
 // Download is a read with a filename: the stored markdown content
 // rendered as a .md file. The route sets the Content-Type and
 // Content-Disposition headers; the filename comes from the title.
-async function downloadDocument(db, id, { assignedProjectId } = {}) {
-  const found = await getDocument(db, id, { assignedProjectId });
+async function downloadDocument(db, id, { assignedProjectId, actor } = {}) {
+  const found = await getDocument(db, id, { assignedProjectId, actor });
   if (!found.ok) return found;
   return {
     ok: true,

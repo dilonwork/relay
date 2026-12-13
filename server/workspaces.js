@@ -1,14 +1,16 @@
 // Relay Workspace service: default Workspace provisioning, membership
 // and workflow-scoped role queries, actor context, backfill
-// verification (ticket f9f34724, S1 of the Workspace split, design
-// doc ch. 45).
+// verification, and the S2 enforcement predicates (ticket f9f34724
+// S1, ticket fdc8d948 S2 of the Workspace split, design doc ch. 45).
 //
 // A Project is the flow template; a Workspace under it is the
 // tenant/team instance that owns members, tickets, documents and
-// scoped API keys. S1 lands the data/auth model behavior-preserving:
-// this module provisions default Workspaces and exposes membership /
-// role / key-scope context, but nothing enforces it yet — visibility
-// and role enforcement is S2. No endpoint behavior changes here.
+// scoped API keys. S1 landed the data/auth model
+// behavior-preserving; S2 turns enforcement on: every endpoint
+// filters by the visibility predicate below, cross-Workspace
+// direct-ID access answers 404 (never 403, locked decision 4), and
+// claim/transition additionally require the workflow-scoped role
+// assignment for the ticket's workflow.
 //
 // Takes a `db` object with the same interface as server/database.js
 // (db.query / db.withTransaction); tests inject an in-memory fake.
@@ -118,7 +120,7 @@ async function ensureDefaultWorkspace(db, { projectId, createdBy }) {
   return workspace;
 }
 
-// --- Actor context (S1: exposed, not enforced) ---
+// --- Actor context (S1: exposed; S2: enforced below) ---
 
 // Every Workspace the user is a member of, with its Project.
 async function actorWorkspaces(db, userId) {
@@ -167,12 +169,15 @@ async function hasWorkflowRole(db, { userId, workspaceId, workflowId, role }) {
 }
 
 // The actor context auth resolution attaches to every request:
-// memberships, workflow-scoped role assignments, and the API key's
+// memberships, workflow-scoped role assignments, the API key's
 // Workspace scope (null for a session, and for a legacy-unscoped
-// key whose owner has no project). A scoped key restricts its actor
-// to that Workspace even when the user is a member of several —
-// S2 enforces that; S1 only carries the fact.
-async function resolveActorContext(db, user, keyWorkspaceId) {
+// key whose owner has no project), and how the caller authenticated
+// ('session' | 'api_key' — S2 needs it to tell a legacy-unscoped
+// key, which reaches legacy data only, from a session, which
+// reaches every Workspace the user is a member of). A scoped key
+// restricts its actor to that Workspace even when the user is a
+// member of several (locked decision 6, enforced in S2).
+async function resolveActorContext(db, user, keyWorkspaceId, authType) {
   const [memberships, roleAssignments] = await Promise.all([
     actorWorkspaces(db, user.id),
     actorRoleAssignments(db, user.id),
@@ -182,6 +187,7 @@ async function resolveActorContext(db, user, keyWorkspaceId) {
     memberships,
     role_assignments: roleAssignments,
     key_workspace_id: keyWorkspaceId || null,
+    auth_type: authType || null,
   };
 }
 
@@ -197,6 +203,162 @@ function contextHasWorkflowRole(context, { workspaceId, workflowId, role }) {
   return context.role_assignments.some(
     (a) => a.workspace_id === workspaceId && a.workflow_id === workflowId && a.role === role
   );
+}
+
+// --- S2 enforcement (ticket fdc8d948, design doc ch. 45) ---
+//
+// Every service entry point takes the actor context requireAuth
+// resolved (`req.actor`) as an optional `actor` argument. An absent
+// actor means "no Workspace enforcement" — internal callers and the
+// pre-S2 service tests keep today's behavior, exactly like a null
+// assignedProjectId skips the project-scope check. The HTTP layer
+// always passes the context, so every endpoint enforces.
+//
+// The visible Workspace set for an actor:
+// - session: every Workspace the user is a member of;
+// - scoped API key: its one Workspace, and only while the owner is
+//   still a member of it (removing the membership kills the key's
+//   reach; locked decision 6). In the degraded context (Workspace
+//   tables missing, memberships unknown rather than known-empty)
+//   the key's scope alone decides, so a scoped key keeps working
+//   through the migration window S1 made safe;
+// - legacy-unscoped API key (NULL scope): no Workspace at all —
+//   legacy-unscoped data only, until explicitly scoped (decision 6).
+// A row with workspace_id NULL is legacy-unscoped and stays visible
+// to every authenticated actor (decision 1: today's visibility, no
+// regression — duty agents keep seeing pre-Workspace tickets). A
+// row in a Workspace is visible only when that Workspace is in the
+// actor's visible set; anything else is indistinguishable from
+// nonexistent (404, decision 4) — including for a Project
+// maintainer or admin who is not a member (decision 3, no
+// break-glass; human admins are members of every default Workspace,
+// so Dylan's access is unchanged).
+function visibleWorkspaceIds(actor) {
+  if (!actor) return null;
+  if (actor.key_workspace_id) {
+    if (actor.degraded || contextIsMember(actor, actor.key_workspace_id)) {
+      return new Set([actor.key_workspace_id]);
+    }
+    return new Set();
+  }
+  if (actor.auth_type === 'api_key') return new Set();
+  return new Set((actor.memberships || []).map((m) => m.workspace_id));
+}
+
+function rowVisibleTo(actor, row) {
+  if (!actor) return true;
+  if (!row || !row.workspace_id) return true;
+  return visibleWorkspaceIds(actor).has(row.workspace_id);
+}
+
+function filterVisible(actor, rows) {
+  if (!actor) return rows;
+  const visible = visibleWorkspaceIds(actor);
+  return (rows || []).filter((row) => !row.workspace_id || visible.has(row.workspace_id));
+}
+
+// Projects in which the actor can see Workspace data (a visible
+// Workspace belongs to the Project). Null when there is no actor
+// (no enforcement). Template-level reads (project list/detail,
+// workflow definitions) stay visible to everyone — template editing
+// rights are separate from data access (decision 3) — but counts
+// and project-scoped template rows use this set so nothing about a
+// Workspace the actor cannot see leaks through an aggregate.
+function actorProjectIds(actor) {
+  if (!actor) return null;
+  const visible = visibleWorkspaceIds(actor);
+  const projects = new Set();
+  for (const m of actor.memberships || []) {
+    if (visible.has(m.workspace_id)) projects.add(m.project_id);
+  }
+  return projects;
+}
+
+// Whether any workflow-scoped assignment exists for a Workspace +
+// workflow pair — i.e. whether that workflow was provisioned into
+// the Workspace (backfill covers a Project's owned + chosen
+// workflows; S3/S4 provision the rest).
+async function hasAnyRoleAssignment(db, workspaceId, workflowId) {
+  const { rows } = await db.query(
+    'SELECT role FROM workspace_role_assignments WHERE workspace_id = $1 AND workflow_id = $2 LIMIT 1',
+    [workspaceId, workflowId]
+  );
+  return rows.length > 0;
+}
+
+// The workflow-scoped role gate for claim / transition / create /
+// plan (ticket fdc8d948): acting on a Workspace ticket requires the
+// assignment (workspace + the ticket's workflow + the role the
+// state requires), so a topic-selection PM cannot act as a
+// production PM and vice versa. The account-role check has already
+// passed when this runs; this gate only narrows it.
+//
+// Two deliberate fallbacks keep existing duty working where scoped
+// assignments cannot exist yet:
+// - a legacy ticket (no Workspace) or a ticket whose effective
+//   workflow is unknown (built-in flow, Project chose no workflow)
+//   has nothing to scope to — membership (visibility) plus the
+//   account role decide, as before S2;
+// - a workflow that was never provisioned into the Workspace (no
+//   assignment rows at all for the pair — e.g. a Global workflow
+//   like Prototype flow used inside a Project whose backfill
+//   covered only owned + chosen workflows) falls back to the
+//   account role instead of locking every member out. Once S3/S4
+//   provision assignments for the pair, the gate bites. The
+//   visibility boundary (membership, 404) applies either way.
+async function checkScopedRole(db, actor, { workspaceId, workflowId, role }) {
+  if (!actor || !workspaceId || !workflowId || !role) return { ok: true };
+  if (contextHasWorkflowRole(actor, { workspaceId, workflowId, role })) return { ok: true };
+  if (!(await hasAnyRoleAssignment(db, workspaceId, workflowId))) return { ok: true };
+  return {
+    ok: false,
+    status: 403,
+    error: 'wrong_role',
+    message: `This action requires the ${role} role assignment for this ticket's workflow in its Workspace, which you do not hold.`,
+  };
+}
+
+// Resolve which Workspace a new ticket/document lands in (locked
+// decision 1): an explicit workspace_id validated against the
+// actor's visible set (and against the named Project, when one is
+// named), else the Project's default Workspace when the actor can
+// see it, else legacy-unscoped when no Project is named. Creating
+// in a Workspace the actor does not belong to is rejected exactly
+// like a Workspace that does not exist — 404 workspace_not_found
+// either way — so the response leaks neither existence nor
+// membership. A Project with no default Workspace yet (migration
+// 036 not run) also answers 404 for an enforcing actor: fail
+// closed through the migration window rather than filing private
+// work as legacy. Without an actor (internal callers, pre-S2
+// tests) resolution is bookkeeping only: the default Workspace
+// when one exists, legacy otherwise, never a refusal.
+async function resolveCreationWorkspace(db, actor, { projectId, workspaceId }) {
+  const cleanWorkspaceId = workspaceId === undefined || workspaceId === null || !String(workspaceId).trim()
+    ? null
+    : String(workspaceId).trim();
+  const cleanProjectId = projectId === undefined || projectId === null || !String(projectId).trim()
+    ? null
+    : String(projectId).trim();
+  const notFound = {
+    ok: false, status: 404, error: 'workspace_not_found', message: 'Workspace not found.',
+  };
+  if (cleanWorkspaceId) {
+    const workspace = await getWorkspace(db, cleanWorkspaceId);
+    if (!workspace) return notFound;
+    if (cleanProjectId && workspace.project_id !== cleanProjectId) return notFound;
+    if (actor && !visibleWorkspaceIds(actor).has(workspace.id)) return notFound;
+    return { ok: true, workspaceId: workspace.id, projectId: workspace.project_id };
+  }
+  if (!cleanProjectId) {
+    return { ok: true, workspaceId: null, projectId: null };
+  }
+  const workspace = await defaultWorkspaceForProject(db, cleanProjectId);
+  if (!workspace) {
+    if (!actor) return { ok: true, workspaceId: null, projectId: cleanProjectId };
+    return notFound;
+  }
+  if (actor && !visibleWorkspaceIds(actor).has(workspace.id)) return notFound;
+  return { ok: true, workspaceId: workspace.id, projectId: cleanProjectId };
 }
 
 // --- Backfill verification ---
@@ -302,5 +464,12 @@ module.exports = {
   resolveActorContext,
   contextIsMember,
   contextHasWorkflowRole,
+  visibleWorkspaceIds,
+  rowVisibleTo,
+  filterVisible,
+  actorProjectIds,
+  hasAnyRoleAssignment,
+  checkScopedRole,
+  resolveCreationWorkspace,
   verifyBackfill,
 };

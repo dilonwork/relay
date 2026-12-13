@@ -38,6 +38,7 @@
 // 'cancelled' state must be terminal.
 const sm = require('./stateMachine');
 const examples = require('./workflowExamples');
+const workspaces = require('./workspaces');
 
 // Built-in example workflows for the editor's one-click templates
 // (design doc ch. 15): the single source of truth for the three
@@ -407,7 +408,7 @@ async function definitionForTicket(db, ticket) {
   return { definition: definitionFromRow(row), workflow: normalizeWorkflow(row), missing: false };
 }
 
-async function createWorkflow(db, { actorId, actorRoles, name, projectId, roles, states, transitions }) {
+async function createWorkflow(db, { actorId, actorRoles, name, projectId, roles, states, transitions, actor }) {
   if (!requireAdmin(actorRoles)) {
     return { ok: false, status: 403, error: 'wrong_role', message: 'Only an Admin may create a workflow.' };
   }
@@ -434,6 +435,14 @@ async function createWorkflow(db, { actorId, actorRoles, name, projectId, roles,
   if (target && !(await projectExists(db, target))) {
     return { ok: false, status: 400, error: 'unknown_project', message: `Unknown project: ${target}.` };
   }
+  // Workspace enforcement (ticket fdc8d948, S2): creating a
+  // workflow inside a Project requires membership in one of its
+  // Workspaces — no admin break-glass (locked decision 3). Global
+  // workflows stay creatable by any admin; human admins are
+  // members of every default Workspace.
+  if (target && actor && !workspaces.actorProjectIds(actor).has(target)) {
+    return { ok: false, status: 404, error: 'project_not_found', message: 'Project not found.' };
+  }
   try {
     const { rows } = await db.query(
       'INSERT INTO workflows (name, project_id, roles, states, transitions, created_by) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *',
@@ -452,22 +461,27 @@ async function createWorkflow(db, { actorId, actorRoles, name, projectId, roles,
 // project's workflows plus the global workflows (project_id NULL),
 // which are visible to everyone. An account assigned to one project
 // only ever sees that project's workflows plus the global workflows.
-async function listWorkflows(db, { projectId, assignedProjectId } = {}) {
+// Workspace enforcement (ticket fdc8d948, S2) narrows further: a
+// project workflow is listed only when the actor belongs to a
+// Workspace of that Project (global workflows stay visible to
+// everyone — they are shared templates).
+async function listWorkflows(db, { projectId, assignedProjectId, actor } = {}) {
   const effectiveProject = assignedProjectId || cleanProjectId(projectId);
   if (assignedProjectId && projectId && cleanProjectId(projectId) !== assignedProjectId) {
     return [];
   }
+  let rows;
   if (effectiveProject) {
-    const { rows } = await db.query(
+    ({ rows } = await db.query(
       'SELECT * FROM workflows WHERE project_id = $1 OR project_id IS NULL ORDER BY created_at ASC, id ASC',
       [effectiveProject]
-    );
-    return rows.map(normalizeWorkflow);
+    ));
+  } else {
+    ({ rows } = await db.query(
+      'SELECT * FROM workflows ORDER BY created_at ASC, id ASC'
+    ));
   }
-  const { rows } = await db.query(
-    'SELECT * FROM workflows ORDER BY created_at ASC, id ASC'
-  );
-  return rows.map(normalizeWorkflow);
+  return rows.filter((row) => workflowVisibleToActor(row, actor)).map(normalizeWorkflow);
 }
 
 // A global workflow (project_id NULL) is visible to everyone; a
@@ -477,12 +491,25 @@ function workflowVisibleTo(workflow, assignedProjectId) {
   return !assignedProjectId || !workflow.project_id || workflow.project_id === assignedProjectId;
 }
 
-async function getWorkflow(db, id, { assignedProjectId } = {}) {
+// Workspace visibility for a workflow (ticket fdc8d948, S2): global
+// workflows are shared templates, visible to every authenticated
+// actor; a project workflow is visible only to actors who belong
+// to a Workspace of that Project (a scoped key reaches only its
+// own Workspace's Project). No actor means no enforcement.
+function workflowVisibleToActor(workflow, actor) {
+  if (!actor || !workflow.project_id) return true;
+  return workspaces.actorProjectIds(actor).has(workflow.project_id);
+}
+
+async function getWorkflow(db, id, { assignedProjectId, actor } = {}) {
   if (!id || !String(id).trim()) {
     return { ok: false, status: 400, error: 'bad_request', message: 'workflow id is required.' };
   }
   const row = await getWorkflowRow(db, String(id).trim());
-  if (!row) {
+  // Workspace visibility first (ticket fdc8d948, S2): a workflow
+  // of a Project whose Workspaces the actor does not belong to
+  // answers exactly like a nonexistent workflow — 404, never 403.
+  if (!row || !workflowVisibleToActor(row, actor)) {
     return { ok: false, status: 404, error: 'workflow_not_found', message: 'Workflow not found.' };
   }
   if (!workflowVisibleTo(row, assignedProjectId)) {
@@ -497,7 +524,7 @@ async function getWorkflow(db, id, { assignedProjectId } = {}) {
 // is a project's chosen workflow cannot be moved: change that
 // project's workflow first, or the project would be left pointing at
 // a workflow that belongs to another project.
-async function updateWorkflow(db, id, { actorId, actorRoles, name, projectId, roles, states, transitions, assignedProjectId } = {}) {
+async function updateWorkflow(db, id, { actorId, actorRoles, name, projectId, roles, states, transitions, assignedProjectId, actor } = {}) {
   if (!requireAdmin(actorRoles)) {
     return { ok: false, status: 403, error: 'wrong_role', message: 'Only an Admin may update a workflow.' };
   }
@@ -505,7 +532,10 @@ async function updateWorkflow(db, id, { actorId, actorRoles, name, projectId, ro
     return { ok: false, status: 400, error: 'bad_request', message: 'actor_id is required.' };
   }
   const row = await getWorkflowRow(db, id);
-  if (!row) {
+  // Workspace visibility (ticket fdc8d948, S2): mutating a
+  // workflow of a Project whose Workspaces the actor does not
+  // belong to answers exactly like a nonexistent workflow.
+  if (!row || !workflowVisibleToActor(row, actor)) {
     return { ok: false, status: 404, error: 'workflow_not_found', message: 'Workflow not found.' };
   }
   if (!workflowVisibleTo(row, assignedProjectId)) {
@@ -572,7 +602,7 @@ async function updateWorkflow(db, id, { actorId, actorRoles, name, projectId, ro
 // be deleted directly either: change the project's workflow first,
 // then delete. Anything else deletes freely; there is no default
 // workflow to protect and no fallback to arrange.
-async function deleteWorkflow(db, id, { actorId, actorRoles, assignedProjectId } = {}) {
+async function deleteWorkflow(db, id, { actorId, actorRoles, assignedProjectId, actor } = {}) {
   if (!requireAdmin(actorRoles)) {
     return { ok: false, status: 403, error: 'wrong_role', message: 'Only an Admin may delete a workflow.' };
   }
@@ -580,7 +610,10 @@ async function deleteWorkflow(db, id, { actorId, actorRoles, assignedProjectId }
     return { ok: false, status: 400, error: 'bad_request', message: 'actor_id is required.' };
   }
   const row = await getWorkflowRow(db, id);
-  if (!row) {
+  // Workspace visibility (ticket fdc8d948, S2): mutating a
+  // workflow of a Project whose Workspaces the actor does not
+  // belong to answers exactly like a nonexistent workflow.
+  if (!row || !workflowVisibleToActor(row, actor)) {
     return { ok: false, status: 404, error: 'workflow_not_found', message: 'Workflow not found.' };
   }
   if (!workflowVisibleTo(row, assignedProjectId)) {
@@ -654,13 +687,20 @@ function isBuiltinDefinition(definition) {
 // (projects.workflow_id), or null when the project has chosen none.
 // "Active" here means chosen — the endpoints keep their names, but
 // there is no default to fall back to anymore (ch. 19).
-async function getActiveWorkflow(db, projectId, { assignedProjectId } = {}) {
+async function getActiveWorkflow(db, projectId, { assignedProjectId, actor } = {}) {
   const target = cleanProjectId(projectId);
   if (!target) {
     return { ok: false, status: 400, error: 'bad_request', message: 'project_id is required.' };
   }
   if (assignedProjectId && target !== assignedProjectId) {
     return { ok: false, status: 403, error: 'out_of_scope', message: 'This project is not the one you are assigned to.' };
+  }
+  // Workspace enforcement (ticket fdc8d948, S2): the chosen
+  // workflow of a Project whose Workspaces the actor does not
+  // belong to is not theirs to read (assigned accounts keep their
+  // legacy reach into their own Project).
+  if (actor && target !== assignedProjectId && !workspaces.actorProjectIds(actor).has(target)) {
+    return { ok: false, status: 404, error: 'project_not_found', message: 'Project not found.' };
   }
   const { rows: projectRows } = await db.query('SELECT * FROM projects WHERE id = $1', [target]);
   if (!projectRows[0]) {
@@ -684,7 +724,7 @@ async function getActiveWorkflow(db, projectId, { assignedProjectId } = {}) {
 // it (the project then has no workflow; new tickets need an explicit
 // one). A Global workflow or one of the project's own may be chosen;
 // a workflow of another project is refused.
-async function setActiveWorkflow(db, { actorId, actorRoles, projectId, workflowId, assignedProjectId } = {}) {
+async function setActiveWorkflow(db, { actorId, actorRoles, projectId, workflowId, assignedProjectId, actor } = {}) {
   if (!requireAdmin(actorRoles)) {
     return { ok: false, status: 403, error: 'wrong_role', message: 'Only an Admin may change the active workflow.' };
   }
@@ -697,6 +737,12 @@ async function setActiveWorkflow(db, { actorId, actorRoles, projectId, workflowI
   }
   if (assignedProjectId && target !== assignedProjectId) {
     return { ok: false, status: 403, error: 'out_of_scope', message: 'This project is not the one you are assigned to.' };
+  }
+  // Workspace enforcement (ticket fdc8d948, S2): changing the
+  // chosen workflow requires membership in a Workspace of the
+  // Project — no admin break-glass (locked decision 3).
+  if (actor && !workspaces.actorProjectIds(actor).has(target)) {
+    return { ok: false, status: 404, error: 'project_not_found', message: 'Project not found.' };
   }
   if (!(await projectExists(db, target))) {
     return { ok: false, status: 400, error: 'unknown_project', message: `Unknown project: ${target}.` };
