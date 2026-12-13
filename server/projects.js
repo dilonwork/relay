@@ -31,6 +31,7 @@ const auth = require('./auth');
 const onboarding = require('./onboarding');
 const workflows = require('./workflows');
 const workspaces = require('./workspaces');
+const { resolvePublicUrl } = require('./publicUrl');
 
 const PROJECT_TYPES = ['internal', 'external'];
 
@@ -241,7 +242,7 @@ async function createProject(db, { actorId, actorRoles, name, description, type,
           slots: cleanWorkflowId ? [{ workflowId: cleanWorkflowId, role }] : [],
         });
         const doc = await onboarding.buildOnboardingDocument(client, {
-          projectId: project.id, role, workflowId: cleanWorkflowId || undefined,
+          projectId: project.id, role, workflowId: cleanWorkflowId || undefined, origin,
         });
         if (!doc.ok) abort(doc);
         agents.push({
@@ -420,7 +421,7 @@ async function updateProjectType(db, { actorId, actorRoles, projectId, type, ori
           slots: slot.workflowId ? [{ workflowId: slot.workflowId, role }] : [],
         });
         const doc = await onboarding.buildOnboardingDocument(client, {
-          projectId: updated.id, role, workflowId: slot.workflowId || undefined,
+          projectId: updated.id, role, workflowId: slot.workflowId || undefined, origin,
         });
         if (!doc.ok) abort(doc);
         agents.push({
@@ -691,7 +692,7 @@ async function provisionWorkflowAgents(db, { projectId, workflowId, actorId, ori
           slots: [{ workflowId, role }],
         });
         const doc = await onboarding.buildOnboardingDocument(client, {
-          projectId: project.id, role, workflowId,
+          projectId: project.id, role, workflowId, origin,
         });
         if (!doc.ok) abort(doc);
         agents.push({
@@ -1448,21 +1449,42 @@ async function revokeWorkspaceKey(db, { actorRoles, projectId, workspaceId, keyI
 //   keys with onboarding: null per slot. The downloadable package
 //   markdown is composed here so its format is one tested shape.
 
-function composeProvisioningPackage({ project, workspace, provisioned, skipped, generatedAt }) {
+function composeProvisioningPackage({ project, workspace, provisioned, skipped, generatedAt, base }) {
   const lines = [
     `# Workspace onboarding package — ${project.name} / ${workspace.name}`,
     '',
     `- **Project:** ${project.name}`,
     `- **Workspace:** ${workspace.name}${workspace.is_default ? ' (default)' : ''}`,
+    `- **Base URL:** ${base}`,
     `- **Generated:** ${generatedAt}`,
     '',
     'This package is shown once. Each API key below is scoped to this',
     'Workspace only; store each key in its agent\'s key file immediately',
     'and never repeat, quote, or log a key anywhere else.',
     '',
-    '## Provisioned agents',
-    '',
   ];
+  // Zero-basis setup guide (ticket 96e7d046): the package must let
+  // a partner Muse with no prior Relay knowledge operate end to
+  // end — setup steps, helper scripts, duty loop, safety — before
+  // the per-slot keys and documents. Slots already staffed are
+  // listed too (their agents keep their existing keys), so the
+  // chat-per-role map is complete either way.
+  const allSlots = [
+    ...provisioned.map((s) => ({ ...s, staffed: false })),
+    ...skipped.map((s) => ({ ...s, username: s.held_by, staffed: true })),
+  ];
+  const multiWorkflow = new Set(allSlots.map((s) => s.workflow_id)).size > 1;
+  lines.push(...onboarding.partnerSetupLines({
+    base,
+    projectName: project.name,
+    workspaceName: workspace.name,
+    slots: allSlots.map((s) => ({
+      username: s.username,
+      staffed: s.staffed,
+      chat_room: onboarding.chatRoomLabel(project.name, s.role, multiWorkflow ? s.workflow_name : null),
+    })),
+  }));
+  lines.push('## Provisioned agents', '');
   if (provisioned.length === 0) {
     lines.push('No new agents were provisioned; every slot already has an active agent.', '');
   }
@@ -1561,7 +1583,7 @@ async function provisionWorkspaceSlots(db, { actorId, actorRoles, projectId, wor
           provisioned: [],
           skipped,
           package_markdown: composeProvisioningPackage({
-            project, workspace, provisioned: [], skipped, generatedAt,
+            project, workspace, provisioned: [], skipped, generatedAt, base: resolvePublicUrl({ origin }),
           }),
           generated_at: generatedAt,
         };
@@ -1607,7 +1629,7 @@ async function provisionWorkspaceSlots(db, { actorId, actorRoles, projectId, wor
         let slotOnboarding = null;
         if (external) {
           const doc = await onboarding.buildOnboardingDocument(client, {
-            projectId: project.id, role, workflowId: entry.workflow.id, workspaceId: workspace.id,
+            projectId: project.id, role, workflowId: entry.workflow.id, workspaceId: workspace.id, origin,
           });
           if (!doc.ok) abort(doc);
           slotOnboarding = {
@@ -1638,7 +1660,7 @@ async function provisionWorkspaceSlots(db, { actorId, actorRoles, projectId, wor
         provisioned,
         skipped,
         package_markdown: composeProvisioningPackage({
-          project, workspace, provisioned, skipped, generatedAt,
+          project, workspace, provisioned, skipped, generatedAt, base: resolvePublicUrl({ origin }),
         }),
         generated_at: generatedAt,
       };

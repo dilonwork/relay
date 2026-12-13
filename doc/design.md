@@ -70,6 +70,7 @@ Tickets carry project development work through a pipeline: the PM creates a requ
 48. Workspace Management UI/API: Create, Members, Role Slots, Scoped Keys, Pin Upgrades, List Filter (S4)
 49. YouTube Merge: One Multi-Workflow Project, Archived Source, Handoff Link (S5)
 50. Workspace Onboarding: One-Click Slot Provisioning with Keys and Onboarding Documents
+51. Zero-Basis Partner Package: Self-Sufficient Setup Guide and Simulated Acceptance
 - Appendix A State Code Reference
 - Appendix B Ticket Lifecycle Example
 
@@ -3218,6 +3219,7 @@ verification, not by a fake-DB unit test.
 - Guest-account reach: unchanged, still Dylan's decision.
 
 ## 50. Workspace Onboarding: One-Click Slot Provisioning with Keys and Onboarding Documents
+51. Zero-Basis Partner Package: Self-Sufficient Setup Guide and Simulated Acceptance
 
 Ticket 9f8086c9, building on S4 management (ch. 48) and S3
 per-workflow onboarding (ch. 47). S4 let a joiner create their
@@ -3404,3 +3406,94 @@ rotation succeeding, keeping its return-path atomicity half.
   documents themselves are generated at the addressed
   Workspace's pinned definitions.
 - Guest-account reach: unchanged, still Dylan's decision.
+
+## 51. Zero-Basis Partner Package: Self-Sufficient Setup Guide and Simulated Acceptance
+
+Ticket 96e7d046. The incoming YouTube partner is a zero-basis
+Muse user: their Muse must operate purely from the onboarding
+package produced by one-click slot provisioning (ch. 50), with no
+prior Relay knowledge and no help from Dylan's agents. Auditing
+the package against that bar found the mechanics sound but the
+instructions missing: `package_markdown` named no base URL and
+gave no setup steps; the per-slot onboarding document carried no
+address and no API at all; the prompt bundle listed endpoints
+but described the transitions endpoint as claiming, and said
+nothing about key storage, helper scripts, the duty loop, linked
+handoffs, or the isolation/session-only boundaries.
+
+### What changed
+
+- One shared builder, `partnerOperatingLines(base)` in
+  `server/onboarding.js`, renders the operating guide:
+  connecting (base URL over HTTPS, `X-API-Key`, the endpoint
+  list), claiming and transitioning as two separate verified
+  steps with the refusal codes (`already_assigned`,
+  `dependency_unmet`, `file_conflict`, `onboarding_stale`),
+  PM ticket creation (explicit `workflow_id`,
+  `ambiguous_workflow`) and the linked handoff
+  (`handoff_from_ticket_id`, unlinked cross-workflow creation is
+  `403 wrong_role`), clarification back to the human owner, the
+  PM hourly duty loop with the one-hour stall rule and the
+  12-hour package re-read, and the safety boundaries
+  (shown-once keys and the manager rotation path, Workspace 404
+  isolation, session-only management, English-only).
+- The project prompt bundle renders that guide verbatim in place
+  of its old endpoint list; the mode-specific key-source
+  sentences (platform shown-once vs one-agent chatroom handoff)
+  are preserved.
+- `partnerSetupLines(...)` wraps the guide with the setup steps
+  only the provisioning package needs: store each shown-once key
+  in its own 0600 key file, open one chat per role (the full
+  slot map, already-staffed slots included, keys never repeated
+  in the guide), install the copy-paste `relay-helper.sh`
+  (key read inside the script only, `me|queue|get|list|claim|
+  transition|create` subcommands, never `curl -k`, never prints
+  the key), verify every key with `me` + `queue` before claiming
+  anything, and pass the package version as
+  `onboarding_version`. `composeProvisioningPackage` puts the
+  guide before the per-slot keys and names the base URL in the
+  package header.
+- The per-slot onboarding document gains a Connecting section:
+  base URL, key verification, separate-step claim/transition,
+  the own-package re-fetch URL for `onboarding_stale`, and the
+  isolation/session-only boundaries. `origin` is threaded from
+  the routes and provisioning callers; `PUBLIC_URL` still wins
+  (server/publicUrl.js).
+- The onboarding fingerprint is deliberately unchanged: its
+  inputs (pinned definitions, operating rules, project) did not
+  change, so existing agents are not marked stale by a
+  documentation-only improvement; they pick the guide up on the
+  12-hour re-read, and new partners get it in the package.
+
+### Simulated acceptance (where a fresh Muse got stuck)
+
+Three tests simulate the zero-basis walk, each step using only
+what the package states:
+
+- `onboarding.test.js` — completeness checklist over guide +
+  bundle + slot document (setup, semantics, duty loop, safety),
+  every named endpoint asserted to be a real route in
+  `server/index.js`, and the guide's bash blocks extracted and
+  syntax-checked with `bash -n` (helper subcommands present, no
+  `curl -k`, no key echo).
+- `workspaces.test.js` — provision a fresh partner Workspace,
+  parse base URL, usernames, chat rooms, and keys out of
+  `package_markdown` alone, authenticate every parsed key
+  through the live auth path, and verify the promised isolation
+  (partner key sees its Workspace, never the Project default).
+- `tickets.test.js` — the duty walk itself: PM creation refused
+  without `workflow_id` then accepted with it, worker queue →
+  claim (ticket unmoved, assignee verified) → clarification
+  round-trip with reason → onward transition with handoff,
+  unlinked cross-workflow creation `403`, linked handoff
+  creation landing in the same Workspace, production PM claim,
+  and a foreign-Workspace read answering 404.
+
+Gaps found by the audit and fixed above: no base URL or setup
+steps in the package; no API in the slot document; misleading
+"transitions claim a ticket" wording; no helper pattern, duty
+loop, stall rule, handoff link, rotation path, or boundary
+statements anywhere in the package. Deferred: invite links and
+cross-Workspace agent sharing (unchanged from ch. 50); the live
+partner Workspace is provisioned by Dylan only after this
+package is approved.

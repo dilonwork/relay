@@ -2115,6 +2115,126 @@ async function main() {
     assert.equal(prodPkg.agent.username, 'youtube-pm');
   });
 
+  // Zero-basis completeness (ticket 96e7d046): the setup guide, the
+  // bundle, and the per-slot document together must carry every
+  // instruction a fresh Muse needs — and every endpoint they name
+  // must be a real route. The checklist mirrors the ticket's audit
+  // points 1-4.
+  await ok('zero-basis package: setup guide, bundle, and slot document are self-sufficient (ticket 96e7d046)', async () => {
+    const db = new FakeDb();
+    const project = db.seedProject('YouTube', 'external');
+    const flow = db.seedGlobalWorkflow();
+    project.workflow_id = flow.id;
+    const base = 'https://relay.example';
+    const guide = onboarding.partnerSetupLines({
+      base,
+      projectName: 'YouTube',
+      workspaceName: 'Partner Team',
+      slots: [
+        { username: 'youtube-partner-topic-pm', chat_room: 'YouTube Topic Selection PM', staffed: false },
+        { username: 'youtube-partner-prod-pm', chat_room: 'YouTube Video Production PM', staffed: true },
+      ],
+    }).join('\n');
+    const bundle = await onboarding.buildProjectPromptBundle(db, { projectId: project.id, baseUrl: base });
+    assert.equal(bundle.ok, true, JSON.stringify(bundle));
+    const doc = await onboarding.buildOnboardingDocument(db, {
+      projectId: project.id, role: 'engineer', origin: base,
+    });
+    assert.equal(doc.ok, true, JSON.stringify(doc));
+    const pkg = `${guide}\n${bundle.bundle.markdown}\n${doc.document.markdown}`;
+
+    // 1. Self-contained setup: what Relay is, https base, 0600 key
+    // files, one chat per role, helper pattern, separate-step
+    // claim/transition, one ticket at a time, English-only.
+    for (const needle of [
+      'Start here — setup for a fresh Muse',
+      'Relay is a ticket system',
+      base,
+      'install -m 600',
+      'chmod 600',
+      'one chat per role',
+      'YouTube Topic Selection PM',
+      '~/.relay-youtube-partner-topic-pm-api-key',
+      'already staffed — no new key in this package',
+      'relay-helper.sh',
+      'key is read inside this script',
+      'never use `curl -k`',
+      './relay-helper.sh me',
+      'two separate verified steps',
+      '409 already_assigned',
+      '403 dependency_unmet',
+      '403 onboarding_stale',
+      'one ticket at a time',
+      'English-only',
+    ]) {
+      assert.ok(pkg.includes(needle), `package carries: ${needle}`);
+    }
+    // 2. Workflow semantics and handoff rules.
+    for (const needle of [
+      'ambiguous_workflow',
+      'handoff_from_ticket_id',
+      '403 wrong_role',
+      'needs_clarification'.replace('needs_clarification', 'clarification'),
+      'human owner first',
+      'depends_on',
+    ]) {
+      assert.ok(pkg.includes(needle), `package carries: ${needle}`);
+    }
+    // 3. Duty loop and stalls.
+    for (const needle of [
+      'checks the queues hourly',
+      '/api/monitor/stalled',
+      'over an hour is stalled',
+      'every 12 hours',
+      `/api/projects/${project.id}/onboarding/engineer`,
+    ]) {
+      assert.ok(pkg.includes(needle), `package carries: ${needle}`);
+    }
+    // 4. Safety: shown once, rotation path, isolation, session-only.
+    for (const needle of [
+      'shown exactly once',
+      'rotate it',
+      'Workspace isolation is absolute',
+      '403 session_required',
+      'Never paste a key into chat',
+    ]) {
+      assert.ok(pkg.includes(needle), `package carries: ${needle}`);
+    }
+    // The guide itself never repeats a key value: slots are named
+    // by username and key-file path only.
+    assert.ok(!guide.includes('API key (shown once):'), 'guide carries no key values');
+
+    // Every endpoint the package names is a real route.
+    const indexSrc = fs.readFileSync(path.join(__dirname, 'index.js'), 'utf8');
+    for (const route of [
+      '/api/auth/me', '/api/queue', '/api/tickets', '/api/tickets/:id',
+      '/api/tickets/:id/claim', '/api/tickets/:id/transitions',
+      '/api/meta/transitions', '/api/operating-rules', '/api/health',
+      '/api/monitor/stalled',
+    ]) {
+      assert.ok(indexSrc.includes(`'${route}'`), `route exists: ${route}`);
+      assert.ok(pkg.includes(route), `package names: ${route}`);
+    }
+    // The own-onboarding re-fetch route is named with concrete ids.
+    assert.ok(indexSrc.includes("'/api/projects/:id/onboarding/:role'"), 'route exists: own onboarding');
+    assert.ok(pkg.includes(`/api/projects/${project.id}/onboarding/engineer`), 'package names own onboarding');
+
+    // The helper script in the guide is syntactically valid bash.
+    const { execFileSync } = require('node:child_process');
+    const blocks = [...guide.matchAll(/```bash\n([\s\S]*?)```/g)].map((m) => m[1]);
+    assert.ok(blocks.length >= 2, 'guide carries copy-paste bash blocks');
+    for (const block of blocks) {
+      execFileSync('bash', ['-n'], { input: block });
+    }
+    const helper = blocks.find((b) => b.includes('relay-helper') || b.includes('KEY_FILE'));
+    assert.ok(helper, 'helper script block present');
+    for (const sub of ['me)', 'queue)', 'get)', 'claim)', 'transition)', 'create)']) {
+      assert.ok(helper.includes(sub), `helper subcommand: ${sub}`);
+    }
+    assert.ok(!helper.includes('curl -k'), 'helper never skips TLS verification');
+    assert.ok(!/echo.*\$KEY/.test(helper), 'helper never prints the key');
+  });
+
   console.log(`\n${passed} onboarding package tests passed.`);
 }
 

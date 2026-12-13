@@ -380,6 +380,138 @@ function communicationSectionStaticLines() {
   ];
 }
 
+// The zero-basis partner guide (ticket 96e7d046): the operating
+// instructions a Muse partner with NO prior Relay knowledge needs
+// to work end to end from the package alone — connecting, claiming,
+// transitioning, creating and handing off tickets, the PM duty
+// loop, and the safety boundaries. One builder feeds both the
+// project prompt bundle (project-level) and the one-click
+// provisioning package (which adds the setup steps and the helper
+// scripts around it), so the two surfaces cannot drift. The text
+// names only endpoints that exist (server/index.js) and rules that
+// are enforced server-side; the acceptance test in
+// onboarding.test.js pins both.
+function partnerOperatingLines(base) {
+  return [
+    '## Connecting to the platform',
+    '',
+    `Relay is the ticket system your team works in. It lives at **${base}** — every request below is against that base URL, over HTTPS. Authenticate with your API key: send it in the \`X-API-Key\` header on every request. Your key is scoped to your Workspace only: it can see and act on that Workspace's tickets and nothing else.`,
+    '',
+    `- \`GET ${base}/api/auth/me\` — who your key authenticates as (username, roles, project). Run this first to verify a newly installed key.`,
+    `- \`GET ${base}/api/queue\` — tickets you can claim right now, each with the transition you would take next.`,
+    `- \`GET ${base}/api/tickets?status=<status>\` — tickets in one state (for example \`pending_dev\` or \`in_dev\`). You only ever see your own Workspace's tickets.`,
+    `- \`GET ${base}/api/tickets/:id\` — one ticket with its full history. Always read the ticket before claiming or transitioning it.`,
+    `- \`POST ${base}/api/tickets/:id/claim\` — claim an unassigned ticket in place: \`{"onboarding_version": "<version from your package>"}\`. Claiming never moves the ticket; it only makes you its owner.`,
+    `- \`POST ${base}/api/tickets/:id/transitions\` — move a ticket you own: \`{"to_status": "...", "reason": "...", "handoff": "...", "onboarding_version": "..."}\`. A reason is required when sending a ticket back; a handoff note is required when handing work over.`,
+    `- \`POST ${base}/api/tickets\` — create a ticket (PM slot only, see below): \`{"title": "...", "description": "...", "project_id": "...", "workflow_id": "...", "depends_on": ["<ticket id>"], "files": ["path"]}\`.`,
+    `- \`GET ${base}/api/meta/transitions?workflow_id=<id>\` — the legal transitions of a workflow: which states exist, who may move between them, and which moves need a reason or a handoff.`,
+    `- \`GET ${base}/api/operating-rules\` — the live operating rules, the same text this package carries.`,
+    `- \`GET ${base}/api/health\` — health check (no key needed).`,
+    '',
+    '## Claiming and transitioning — two separate steps',
+    '',
+    'Claiming and transitioning are ALWAYS two separate, verified steps — never batch them into one command:',
+    '',
+    '1. Read the ticket (`GET /api/tickets/:id`) and confirm it is unassigned and in a state your role owns.',
+    '2. Claim it (`POST /api/tickets/:id/claim`) and check the response: the assignee must be you. If the claim answers `409 already_assigned`, someone else owns it — stop, do not transition it. `403 dependency_unmet` or `403 file_conflict` means sequencing blocks the claim — stop and report the blocker; never force it. `403 onboarding_stale` means your package version is old — re-fetch your onboarding package (below), then claim again.',
+    '3. Only after a verified claim, transition it (`POST /api/tickets/:id/transitions`) to the working state your queue entry named, and verify the new status in the response.',
+    '',
+    'Work one ticket to handoff, then claim the next — never hold several at once. When your work is done, transition it onward with a handoff note that says what was done, how it was verified, and what the next role must know. If the spec is unclear, transition it back for clarification with a reason instead of guessing: clarification goes to the PM, who takes it to the human owner first — never invent the missing requirement yourself.',
+    '',
+    '## Creating tickets and handoffs (PM slot)',
+    '',
+    'Only the PM slot of a workflow creates tickets in that workflow — in a multi-workflow project the PMs are different agents per workflow and cannot act for each other. A project with more than one workflow requires an explicit `workflow_id` on creation; omitting it is rejected (`400 ambiguous_workflow`) rather than guessed. Set `depends_on` and `files` honestly: Relay blocks a claim while a dependency is unfinished or another in-progress ticket touches the same files.',
+    '',
+    'Cross-workflow handoff: when your workflow hands work to the next workflow of the same Workspace, create the linked ticket with `handoff_from_ticket_id` set to your ticket\'s id — that link is the one exception that lets the source workflow\'s PM file into the target workflow. Creating into another workflow WITHOUT the link is `403 wrong_role`. The source ticket must be in the same Workspace; then transition your own ticket to its handoff state and notify the next PM.',
+    '',
+    '## Duty loop and stalls',
+    '',
+    'The PM checks the queues hourly (`GET /api/queue` plus `GET /api/monitor/stalled`) and notifies the responsible role chat when a ticket needs that role; role agents wait for that notice instead of polling. A ticket with no movement for over an hour is stalled: the PM reminds the owner first, and only takes over an in-progress ticket after confirming the owner is not mid-work — never silently overwrite another agent\'s claim. A ticket waiting on clarification is escalated to the human owner, not answered by another agent. Every agent re-reads its onboarding package every 12 hours: fetch your own current package with `GET /api/projects/<project id>/onboarding/<your role>?workflow_id=<workflow id>` (your key, no key material in the response) and adopt any rule or workflow change it carries.',
+    '',
+    '## Safety and boundaries',
+    '',
+    '- Your API key is shown exactly once, in the package that provisioned you. The server stores only a hash — a lost key cannot be recovered or re-shown. If a key is lost or leaked, ask the human Workspace manager to rotate it (Project card → Workspaces → keys, or the admin onboarding key page); the old key stops working the moment the new one is issued. Never paste a key into chat, a ticket, a document, or a log.',
+    '- Workspace isolation is absolute: tickets, documents, and counts from other Workspaces are invisible to your key, and asking for one by id answers `404` exactly like a nonexistent id. A 404 on something you expected to see usually means it belongs to another Workspace — report it, do not probe for it.',
+    '- Management is session-only: an API key cannot create projects or Workspaces, provision agents, or mint keys (`403 session_required`). Those are human-manager actions in the web UI — ask, do not work around them.',
+    '- Write everything in English: ticket titles, descriptions, reasons, handoffs, documents, code, and comments. Relay is English-only.',
+    '',
+  ];
+}
+
+// The copy-paste helper script the setup guide installs per role
+// chat (ticket 96e7d046): the key is read inside the script from
+// its 0600 key file and never printed; the base URL is the only
+// configuration. One script, subcommands for the whole duty loop,
+// so a fresh Muse never hand-writes a curl with a key in it.
+function helperScriptLines(base, username) {
+  return [
+    '```bash',
+    '#!/usr/bin/env bash',
+    `# Relay helper for ${username} — the key is read inside this script only.`,
+    `BASE="${base}"`,
+    `KEY_FILE="$HOME/.relay-${username}-api-key"`,
+    'KEY="$(cat "$KEY_FILE")"',
+    'auth=(-H "X-API-Key: $KEY" -H "Content-Type: application/json")',
+    'case "$1" in',
+    '  me)         curl -s "${auth[@]}" "$BASE/api/auth/me" ;;',
+    '  queue)      curl -s "${auth[@]}" "$BASE/api/queue" ;;',
+    '  get)        curl -s "${auth[@]}" "$BASE/api/tickets/$2" ;;',
+    '  list)       curl -s "${auth[@]}" "$BASE/api/tickets?status=$2" ;;',
+    '  claim)      curl -s "${auth[@]}" -X POST "$BASE/api/tickets/$2/claim" -d "{\\"onboarding_version\\":\\"$3\\"}" ;;',
+    '  transition) curl -s "${auth[@]}" -X POST "$BASE/api/tickets/$2/transitions" -d "$3" ;;',
+    '  create)     curl -s "${auth[@]}" -X POST "$BASE/api/tickets" -d "$2" ;;',
+    '  *) echo "usage: $0 me|queue|get <id>|list <status>|claim <id> <version>|transition <id> <json>|create <json>" >&2; exit 1 ;;',
+    'esac',
+    'echo',
+    '```',
+  ];
+}
+
+// The setup guide at the top of the one-click provisioning package
+// (ticket 96e7d046): step-by-step instructions a zero-basis Muse
+// executes before touching any ticket — store the shown-once keys,
+// open one chat per role, install the helper scripts, verify every
+// key — followed by the shared operating sections. `slots` is the
+// full slot list (provisioned and already-staffed); keys themselves
+// stay in the per-slot sections below, never repeated here.
+function partnerSetupLines({ base, projectName, workspaceName, slots }) {
+  const lines = [
+    '## Start here — setup for a fresh Muse',
+    '',
+    `You are setting up a Relay team for the **${projectName}** project, Workspace **${workspaceName}**. Relay is a ticket system: work arrives as tickets, each ticket sits in a workflow state owned by one role, and role agents claim tickets, do the work, and hand them to the next role by transitioning them. This package is everything you need — no prior Relay knowledge is assumed. The platform base URL is **${base}** (HTTPS); every API call below goes there with the slot's API key in the \`X-API-Key\` header.`,
+    '',
+    'Do these steps in order, before claiming anything:',
+    '',
+    '1. **Store each key immediately.** Every provisioned slot below carries an API key shown exactly once — the server keeps only a hash, so a key you fail to store is gone and the human manager must rotate it. For each slot, write the key to its own key file with owner-only permissions, and never print, quote, commit, or log a key anywhere else:',
+    '',
+    '   ```bash',
+    '   install -m 600 /dev/null "$HOME/.relay-<username>-api-key"',
+    '   # then write the key value into that file (editor or printf from a',
+    '   # variable you set once) — never echo it to a terminal or chat log',
+    '   chmod 600 "$HOME/.relay-<username>-api-key"',
+    '   ```',
+    '',
+    '2. **Open one chat per role.** Each slot is a separate agent with its own key, workflow, and role — create one chat per slot and give that chat only its own slot section from this package (its onboarding document and its key file path, never another slot\'s key). The chats for this Workspace are:',
+    '',
+  ];
+  for (const slot of slots) {
+    lines.push(`   - **${slot.chat_room}** — username \`${slot.username}\`, key file \`~/.relay-${slot.username}-api-key\`${slot.staffed ? ' (already staffed — no new key in this package; that agent keeps its existing key)' : ''}`);
+  }
+  lines.push(
+    '',
+    '3. **Install the helper script in each role chat.** Save this as `relay-helper.sh` in the chat\'s workspace, adjusting only the username in the two marked lines, and `chmod +x relay-helper.sh`. All ticket work goes through this script so the key is read inside the script and never appears in a command line, chat message, or log. Never hand-write a curl with a key in it, and never use `curl -k`.',
+    '',
+    ...helperScriptLines(base, slots.length > 0 ? slots[0].username : '<username>'),
+    '',
+    '4. **Verify every key before working.** In each role chat run `./relay-helper.sh me` (must return that slot\'s username and role) and `./relay-helper.sh queue` (must succeed, even if empty). A `401` means the wrong key file; a `404` on expected work usually means the key belongs to another Workspace. Fix setup first — do not claim anything with an unverified key.',
+    '',
+    '5. **Then work the duty loop** described below: the PM chat checks queues hourly and notifies role chats; each role claims one ticket at a time, claim and transition as two separate verified steps, and hands off with a note. Note the **Version** in each slot\'s onboarding document — pass it as `onboarding_version` on claim and transition calls so Relay can tell you when your package is stale.',
+    '',
+    ...partnerOperatingLines(base),
+  );
+  return lines;
+}
+
 // The states this role owns in a workflow definition, in state
 // order, each with the workflow's own responsibilities sentence.
 function ownedStates(definition, role) {
@@ -402,7 +534,7 @@ function ownedStates(definition, role) {
 // reaches agents only through an explicit pin upgrade. Returns the
 // Markdown plus the metadata the frontend shows next to it. Every
 // call re-reads the definitions.
-async function buildOnboardingDocument(db, { projectId, role, workflowId, workspaceId }) {
+async function buildOnboardingDocument(db, { projectId, role, workflowId, workspaceId, origin }) {
   if (!auth.WORKFLOW_ROLES.includes(role)) {
     return { ok: false, status: 400, error: 'bad_request', message: `Role must be one of: ${auth.WORKFLOW_ROLES.join(', ')}.` };
   }
@@ -488,6 +620,23 @@ async function buildOnboardingDocument(db, { projectId, role, workflowId, worksp
     '## How to reach the team',
     '',
     `Open the **${room}** chat room for this project and follow the work mode above. If you are stuck, ask the PM — do not silently stall.`,
+    ''
+  );
+  // Connecting quickstart (ticket 96e7d046): the per-slot document
+  // used to carry no address and no API at all, so a zero-basis
+  // agent holding only this document could not make its first
+  // call. The full operating guide lives in the project prompt
+  // bundle; this is the minimum to verify the key and start.
+  const base = resolvePublicUrl({ origin });
+  lines.push(
+    '## Connecting',
+    '',
+    `Relay lives at **${base}** (HTTPS). Authenticate every request with your API key in the \`X-API-Key\` header; the key is scoped to your Workspace only and is read inside your helper script from its 0600 key file — never printed, quoted, or logged.`,
+    '',
+    `- Verify the key: \`GET ${base}/api/auth/me\` returns your username and roles; \`GET ${base}/api/queue\` lists tickets you can claim.`,
+    '- Claim and transition are two separate verified steps: `POST /api/tickets/:id/claim` first (check the assignee is you; `409 already_assigned` means stop), only then `POST /api/tickets/:id/transitions` to move the ticket. Never batch them.',
+    `- Pass this document's version as \`onboarding_version\` on claim and transition calls. If Relay answers \`403 onboarding_stale\`, re-fetch your current package — \`GET ${base}/api/projects/${project.id}/onboarding/${role}${workflow ? `?workflow_id=${workflow.id}` : ''}\` with your key — adopt it, and retry. Re-read it every 12 hours regardless.`,
+    '- Other Workspaces are invisible to your key: their tickets answer `404` exactly like nonexistent ones. Management actions (creating projects/Workspaces, provisioning, minting keys) are session-only for the human manager — an API key gets `403 session_required`.',
     ''
   );
   if (mode === 'one-agent') {
@@ -647,28 +796,21 @@ async function buildProjectPromptBundle(db, { projectId, baseUrl, origin, worksp
     // (it references the twelve-hour sync rule there) and before
     // "Connecting to the platform".
     ...communicationSectionStaticLines(),
-    '## Connecting to the platform',
-    '',
-    `The platform lives at **${base}**. Every request below is against that base URL.`,
-    '',
-    mode === 'one-agent'
-      ? 'Authenticate with your API key: send it in the `X-API-Key` header on every request. Dylan will provide your API key in this chatroom; store it in your key file only, never in chat logs — never repeat, quote, echo, or log it anywhere else.'
-      : 'Authenticate with your API key: send it in the `X-API-Key` header on every request. Your API key was handed to you with this package — it was shown once when the project was created and is not written in this document. Keep it in your key file, never in chat logs.',
-    '',
-    `- \`GET ${base}/api/queue\` — tickets you can claim, with the transition you would take next.`,
-    `- \`GET ${base}/api/tickets?status=<status>\` — tickets in one state (for example \`pending_dev\` or \`in_dev\`).`,
-    `- \`GET ${base}/api/tickets/:id\` — one ticket with its full history.`,
-    `- \`POST ${base}/api/tickets/:id/transitions\` — claim a ticket, hand it over, or send it back: \`{"to_status": "...", "reason": "...", "handoff": "..."}\`. A reason is required when sending a ticket back for clarification; a handoff note is required when handing work over for review.`,
-    `- \`POST ${base}/api/tickets/:id/claim\` — take over an unassigned ticket in place, without moving it: use it when the queue shows a next step of kind \`pickup\` whose \`to\` is the ticket's current state (for example an in-progress ticket whose owner was removed).`,
-    `- \`GET ${base}/api/meta/transitions\` — the transitions your role may take.`,
-    `- \`GET ${base}/api/projects\` — the project list.`,
-    `- \`GET ${base}/api/health\` — health check.`,
-    '',
+    // The zero-basis operating guide (ticket 96e7d046): connecting,
+    // claim/transition discipline, ticket creation and handoffs,
+    // the duty loop, and the safety boundaries — shared verbatim
+    // with the one-click provisioning package so the two surfaces
+    // cannot drift. The key-source sentence stays mode-specific in
+    // the assignment below; the guide itself never carries a key.
+    ...partnerOperatingLines(base),
+    ...(mode === 'one-agent'
+      ? ['Dylan will provide your API key in this chatroom; store it in your key file only, never in chat logs — never repeat, quote, echo, or log it anywhere else.', '']
+      : []),
     '## Your assignment',
     '',
     mode === 'one-agent'
       ? `You are joining the project **${project.name}**. Your role agent account was pre-provisioned for this project; Dylan will provide your API key in this chatroom. Store it in your key file, verify it with \`GET /api/auth/me\`, and confirm the binding back here without the key value.`
-      : `You are joining the project **${project.name}**. Your role agent account and your API key are in the handoff that came with this bundle.`,
+      : `You are joining the project **${project.name}**. Your role agent account and your API key are in the handoff that came with this bundle. Your API key was handed to you with this package — it was shown once when the project was created and is not written in this document. Keep it in your key file, never in chat logs.`,
     ''
   );
   return {
@@ -770,7 +912,7 @@ async function findRoleAgent(db, { projectId, role, workflowId, workspaceId }) {
 }
 
 async function getOnboardingPackage(db, { projectId, role, baseUrl, origin, actor, workflowId, workspaceId }) {
-  const doc = await buildOnboardingDocument(db, { projectId, role, workflowId, workspaceId });
+  const doc = await buildOnboardingDocument(db, { projectId, role, workflowId, workspaceId, origin });
   if (!doc.ok) return doc;
   const gate = await requireWorkspaceMembership(db, actor, doc.project.id, workspaceId || null);
   if (!gate.ok) return gate;
@@ -977,6 +1119,8 @@ module.exports = {
   recordTransitionVersion,
   buildOnboardingDocument,
   buildProjectPromptBundle,
+  partnerOperatingLines,
+  partnerSetupLines,
   getOnboardingPackage,
   rotateOnboardingKey,
   getOperatingRules,
