@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './api';
 import type { OnboardingPackage, Project, User, Workflow } from './api';
-import { ROLE_LABELS, formatTime } from './helpers';
+import { ROLE_LABELS, formatTime, includedWorkflows } from './helpers';
 import { renderMarkdownToHtml } from './documentRender';
 import { viewToHash } from './viewHash';
 
@@ -47,6 +47,7 @@ function builtinFlowRoles(workflows: Workflow[]): string[] {
 export default function OnboardingPanel({ users, projects }: OnboardingPanelProps) {
   const externalProjects = projects.filter((p) => p.type === 'external');
   const [projectId, setProjectId] = useState('');
+  const [workflowId, setWorkflowId] = useState('');
   const [role, setRole] = useState('');
   const [pkg, setPkg] = useState<OnboardingPackage | null>(null);
   const [loading, setLoading] = useState(false);
@@ -75,7 +76,7 @@ export default function OnboardingPanel({ users, projects }: OnboardingPanelProp
   const [workflowRoles, setWorkflowRoles] = useState<string[] | null>(null);
   const roles = workflowRoles ?? [];
 
-  const loadPackage = useCallback(async (pid: string, r: string) => {
+  const loadPackage = useCallback(async (pid: string, r: string, wid?: string) => {
     if (!pid || !r) {
       setPkg(null);
       return;
@@ -85,7 +86,7 @@ export default function OnboardingPanel({ users, projects }: OnboardingPanelProp
     setNotice('');
     setCopied(false);
     try {
-      setPkg(await api.getOnboardingPackage(pid, r));
+      setPkg(await api.getOnboardingPackage(pid, r, wid || undefined));
     } catch (err) {
       setPkg(null);
       setError(err instanceof Error ? err.message : 'Failed to load onboarding package.');
@@ -112,31 +113,49 @@ export default function OnboardingPanel({ users, projects }: OnboardingPanelProp
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Fetch the selected project's active workflow and derive its
-  // roles; a project with no chosen workflow falls back to the
-  // built-in flow roles (same as the server). Re-runs when the
-  // workflows list loads, so the fallback is re-derived once the
-  // Global workflow that carries it is available.
+  // The workflows the selected Project includes (ticket 0dec4b81,
+  // S3): owned plus chosen. More than one means the package is
+  // addressed per workflow — a selector appears and the roles come
+  // from the selected workflow.
+  const included = includedWorkflows(projectId, projects, workflows);
+  const multiWorkflow = included.length > 1;
+
+  // Default the workflow selection to the Project's chosen workflow
+  // (else the first included one) whenever the Project changes.
+  useEffect(() => {
+    if (!projectId) {
+      setWorkflowId('');
+      return;
+    }
+    const project = projects.find((p) => p.id === projectId);
+    const preferred = included.find((w) => w.id === project?.workflow_id) || included[0];
+    setWorkflowId(preferred && preferred.id ? preferred.id : '');
+    // included is derived from workflows/projects; re-run when they load.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectId, workflows]);
+
+  // Derive the selected workflow's roles; a project that includes no
+  // workflow falls back to the built-in flow roles (same as the
+  // server). Re-runs when the workflows list loads, so the fallback
+  // is re-derived once the Global workflow that carries it is
+  // available.
   useEffect(() => {
     if (!projectId) {
       setWorkflowRoles(null);
       return;
     }
-    let cancelled = false;
-    setWorkflowRoles(null);
-    void api
-      .getActiveWorkflow(projectId)
-      .then(({ workflow }) => {
-        if (cancelled) return;
-        setWorkflowRoles(workflow ? flowRoles(workflow) : builtinFlowRoles(workflows));
-      })
-      .catch(() => {
-        if (!cancelled) setWorkflowRoles([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [projectId, workflows]);
+    const selected = included.find((w) => w.id === workflowId);
+    if (selected) {
+      setWorkflowRoles(flowRoles(selected));
+      return;
+    }
+    if (included.length > 0) {
+      setWorkflowRoles(null);
+      return;
+    }
+    setWorkflowRoles(builtinFlowRoles(workflows));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectId, workflowId, workflows]);
 
   // Default to the first external project and its first workflow role.
   useEffect(() => {
@@ -158,20 +177,27 @@ export default function OnboardingPanel({ users, projects }: OnboardingPanelProp
     }
   }, [projectId, role, workflowRoles]);
   useEffect(() => {
-    if (projectId && role) void loadPackage(projectId, role);
+    if (projectId && role) void loadPackage(projectId, role, workflowId);
     else setPkg(null);
-  }, [projectId, role, loadPackage]);
+  }, [projectId, role, workflowId, loadPackage]);
 
   function handleProjectChange(id: string) {
     setProjectId(id);
+    setWorkflowId('');
+    setRole('');
+    setPkg(null);
+  }
+
+  function handleWorkflowChange(id: string) {
+    setWorkflowId(id);
     setRole('');
     setPkg(null);
   }
 
   async function handleRegenerate() {
     if (!projectId || !role) return;
-    await loadPackage(projectId, role);
-    setNotice('Document regenerated from the live workflow and role definitions.');
+    await loadPackage(projectId, role, workflowId);
+    setNotice('Document regenerated from the pinned workflow version.');
   }
 
   // Fallback copy for browsers where the Clipboard API is
@@ -253,6 +279,18 @@ export default function OnboardingPanel({ users, projects }: OnboardingPanelProp
                 ))}
               </select>
             </div>
+            {multiWorkflow && (
+              <div>
+                <label className="field" htmlFor="pkg-workflow">Workflow</label>
+                <select id="pkg-workflow" value={workflowId} onChange={(e) => handleWorkflowChange(e.target.value)}>
+                  {included.map((w) => (
+                    <option key={w.id || w.name} value={w.id || ''}>
+                      {w.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
             <div>
               <label className="field" htmlFor="pkg-role">Role agent</label>
               <select id="pkg-role" value={role} onChange={(e) => setRole(e.target.value)} disabled={roles.length === 0}>
@@ -275,7 +313,7 @@ export default function OnboardingPanel({ users, projects }: OnboardingPanelProp
           {loading && <p className="muted">Loading…</p>}
           {pkg && (
             <>
-              <div style={{ marginTop: 12, borderTop: '1px solid #e2e8ee', paddingTop: 12 }}>
+              <div style={{ marginTop: 12, borderTop: '1px solid var(--border)', paddingTop: 12 }}>
                 <h3 className="section">1 · API keys</h3>
                 <p>
                   API key handling for this agent lives on its own page — current key,
@@ -285,7 +323,7 @@ export default function OnboardingPanel({ users, projects }: OnboardingPanelProp
                   </button>
                 </p>
               </div>
-              <div style={{ marginTop: 12, borderTop: '1px solid #e2e8ee', paddingTop: 12 }}>
+              <div style={{ marginTop: 12, borderTop: '1px solid var(--border)', paddingTop: 12 }}>
                 <h3 className="section">2 · Onboarding document (generated live)</h3>
                 <p className="muted">
                   Generated {formatTime(pkg.document.generated_at)} from the live workflow and role
@@ -299,7 +337,7 @@ export default function OnboardingPanel({ users, projects }: OnboardingPanelProp
                   dangerouslySetInnerHTML={{ __html: renderMarkdownToHtml(pkg.document.markdown) }}
                 />
               </div>
-              <div style={{ marginTop: 12, borderTop: '1px solid #e2e8ee', paddingTop: 12 }}>
+              <div style={{ marginTop: 12, borderTop: '1px solid var(--border)', paddingTop: 12 }}>
                 <h3 className="section">3 · Project prompt bundle (shareable)</h3>
                 <p className="muted">
                   Generated {formatTime(pkg.prompt_bundle.generated_at)} from the live project, workflow
@@ -314,7 +352,7 @@ export default function OnboardingPanel({ users, projects }: OnboardingPanelProp
                   dangerouslySetInnerHTML={{ __html: renderMarkdownToHtml(pkg.prompt_bundle.markdown) }}
                 />
               </div>
-              <div style={{ marginTop: 12, borderTop: '1px solid #e2e8ee', paddingTop: 12 }}>
+              <div style={{ marginTop: 12, borderTop: '1px solid var(--border)', paddingTop: 12 }}>
                 <h3 className="section">4 · Open the chat room</h3>
                 <p>
                   Open the <b>{pkg.chat_room}</b> chat room for {pkg.project.name} and introduce the agent.

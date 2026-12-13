@@ -17,6 +17,12 @@
 // project's chosen workflow, and the active-workflow endpoints read
 // and write that column. A project with no chosen workflow has none:
 // new tickets on it need an explicit workflow (400 no_workflow).
+// Since S3 (ticket 0dec4b81, design doc ch. 47) the chosen workflow
+// is the template default only, a Project may include several
+// workflows (owned plus chosen), and definitions are versioned:
+// creation publishes version 1, a definition edit publishes the next
+// version, Workspaces pin a version per included workflow, and
+// tickets snapshot the version they were created under.
 //
 // Takes a `db` object with the same interface as server/database.js:
 //   db.query(text, params) and db.withTransaction(fn).
@@ -164,6 +170,66 @@ function definitionFromRow(row) {
     transitions: w.transitions || [],
     roles: w.roles || {},
   };
+}
+
+// The definition a published version snapshot carries (ticket
+// 0dec4b81, S3): workflow_versions.definition is the full
+// {states, transitions, roles} snapshot, parsed the same way.
+function definitionFromVersionRow(row) {
+  if (!row) return null;
+  const definition = asJson(row.definition);
+  if (!definition || typeof definition !== 'object') return null;
+  return {
+    states: Array.isArray(definition.states) ? definition.states : [],
+    transitions: Array.isArray(definition.transitions) ? definition.transitions : [],
+    roles: definition.roles && typeof definition.roles === 'object' ? definition.roles : {},
+  };
+}
+
+// The definition in force for one workflow in one Workspace: the
+// Workspace pin's snapshot when a pin exists, else the workflow
+// row's live definition (no pin yet, or the migration window).
+// Returns { definition, version } with version the pinned version
+// number or null.
+async function pinnedDefinition(db, workspaceId, workflowRow) {
+  if (workspaceId) {
+    const pin = await workspaces.getWorkspacePin(db, workspaceId, workflowRow.id);
+    if (pin) {
+      const versionRow = await workspaces.getWorkflowVersion(db, pin.workflow_version_id);
+      const definition = definitionFromVersionRow(versionRow);
+      if (definition) return { definition, version: Number(versionRow.version) };
+    }
+  }
+  return { definition: definitionFromRow(workflowRow), version: null };
+}
+
+// Every workflow included in a Project with the definition in
+// force in one Workspace (the given one, else the Project's
+// default): owned workflows plus the chosen one, pinned snapshots
+// where pins exist. The shared load behind multi-workflow
+// provisioning and onboarding (ticket 0dec4b81, S3) — provisioning
+// covers EVERY included workflow, not only the chosen/active one.
+async function includedDefinitions(db, projectId, workspaceId) {
+  const rows = await workspaces.includedWorkflows(db, projectId);
+  let workspace = null;
+  try {
+    if (workspaceId) {
+      workspace = await workspaces.getWorkspace(db, workspaceId);
+    } else {
+      workspace = await workspaces.defaultWorkspaceForProject(db, projectId);
+    }
+  } catch (err) {
+    // Migration window: no Workspace table, no pins — live
+    // definitions decide, exactly the pre-S3 behavior.
+    if (!workspaces.isMissingTableError(err)) throw err;
+    workspace = null;
+  }
+  const entries = [];
+  for (const row of rows) {
+    const { definition, version } = await pinnedDefinition(db, workspace ? workspace.id : null, row);
+    entries.push({ workflow: normalizeWorkflow(row), definition, version });
+  }
+  return entries;
 }
 
 // A roles map must cover exactly the given states, no more and no
@@ -391,21 +457,39 @@ async function getWorkflowDefinition(db, workflowId) {
   return definitionFromRow(row);
 }
 
-// The definition a ticket follows: its own workflow when it has one,
-// otherwise the built-in 14-state definition. `missing` is set when
-// the ticket names a workflow that no longer exists (the delete guard
+// The definition a ticket follows: the version snapshot it was
+// created under when it carries one (ticket 0dec4b81, S3 —
+// publishing a new version never moves an in-flight ticket), else
+// its workflow row's live definition, else the built-in 14-state
+// definition for a workflow-less ticket. `missing` is set when the
+// ticket names a workflow that no longer exists (the delete guard
 // and the foreign key make this unreachable in practice); callers
 // treat it as an internal error rather than silently falling back,
 // because falling back would strand the ticket in unknown states.
+// A snapshot row that is gone (version deleted with its workflow,
+// or the migration window) falls back to the live row the same way
+// a NULL snapshot does.
 async function definitionForTicket(db, ticket) {
   if (!ticket.workflow_id) {
-    return { definition: sm.BUILTIN_DEFINITION, workflow: null, missing: false };
+    return { definition: sm.BUILTIN_DEFINITION, workflow: null, missing: false, version: null };
   }
   const row = await getWorkflowRow(db, ticket.workflow_id);
   if (!row) {
-    return { definition: null, workflow: null, missing: true };
+    return { definition: null, workflow: null, missing: true, version: null };
   }
-  return { definition: definitionFromRow(row), workflow: normalizeWorkflow(row), missing: false };
+  if (ticket.workflow_version_id) {
+    const versionRow = await workspaces.getWorkflowVersion(db, ticket.workflow_version_id);
+    const definition = definitionFromVersionRow(versionRow);
+    if (definition) {
+      return {
+        definition,
+        workflow: normalizeWorkflow(row),
+        missing: false,
+        version: Number(versionRow.version),
+      };
+    }
+  }
+  return { definition: definitionFromRow(row), workflow: normalizeWorkflow(row), missing: false, version: null };
 }
 
 async function createWorkflow(db, { actorId, actorRoles, name, projectId, roles, states, transitions, actor }) {
@@ -444,11 +528,42 @@ async function createWorkflow(db, { actorId, actorRoles, name, projectId, roles,
     return { ok: false, status: 404, error: 'project_not_found', message: 'Project not found.' };
   }
   try {
-    const { rows } = await db.query(
-      'INSERT INTO workflows (name, project_id, roles, states, transitions, created_by) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *',
-      [String(name).trim(), target, JSON.stringify(nextRoles), JSON.stringify(clean.states), JSON.stringify(clean.transitions), String(actorId).trim()]
-    );
-    return { ok: true, status: 201, workflow: normalizeWorkflow(rows[0]) };
+    return await db.withTransaction(async (client) => {
+      const { rows } = await client.query(
+        'INSERT INTO workflows (name, project_id, roles, states, transitions, created_by) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *',
+        [String(name).trim(), target, JSON.stringify(nextRoles), JSON.stringify(clean.states), JSON.stringify(clean.transitions), String(actorId).trim()]
+      );
+      const row = rows[0];
+      // S3 (ticket 0dec4b81): creation publishes version 1, and a
+      // workflow created into a Project is provisioned into every
+      // Workspace of that Project — pin at version 1 plus human
+      // members' role assignments — so the Project's Workspaces
+      // include it from the start, not only at the next startup
+      // backfill. External role-agent provisioning is orchestrated
+      // by the route (projects.provisionWorkflowAgents), because
+      // minting keys needs the onboarding builders.
+      const version = await workspaces.publishWorkflowVersion(client, {
+        workflowId: row.id,
+        definition: { states: clean.states, transitions: clean.transitions, roles: nextRoles },
+        publishedBy: String(actorId).trim(),
+      });
+      if (target) {
+        const { rows: workspaceRows } = await client.query(
+          'SELECT * FROM workspaces WHERE project_id = $1 ORDER BY created_at ASC, id ASC',
+          [target]
+        );
+        for (const workspace of workspaceRows) {
+          await workspaces.provisionWorkspaceWorkflow(client, {
+            workspace, workflow: row, publishedBy: String(actorId).trim(),
+          });
+        }
+      }
+      return {
+        ok: true,
+        status: 201,
+        workflow: { ...normalizeWorkflow(row), version: version ? Number(version.version) : null },
+      };
+    });
   } catch (err) {
     if (err.code === '23505') {
       return { ok: false, status: 409, error: 'workflow_name_taken', message: `Workflow name ${String(name).trim()} is already taken${target ? ' in this project' : ''}.` };
@@ -566,13 +681,17 @@ async function updateWorkflow(db, id, { actorId, actorRoles, name, projectId, ro
   if (!check.ok) {
     return { ok: false, status: 400, error: check.error, message: check.message };
   }
-  // A state that still holds tickets cannot be removed: the tickets
-  // would be stranded in a state their workflow no longer knows.
+  // A state that still holds tickets cannot be removed when those
+  // tickets resolve the live definition: they would be stranded in
+  // a state their workflow no longer knows. Tickets carrying a
+  // version snapshot (ticket 0dec4b81, S3) keep running their
+  // snapshot, so removing the state in a new version does not
+  // strand them and is allowed; only snapshot-less tickets block.
   const removed = (current.states || []).map((s) => s.code)
     .filter((code) => !(nextStates || []).some((s) => s.code === code));
   if (removed.length > 0) {
     const { rows: inUse } = await db.query(
-      'SELECT DISTINCT status FROM tickets WHERE workflow_id = $1 AND status = ANY($2)',
+      'SELECT DISTINCT status FROM tickets WHERE workflow_id = $1 AND workflow_version_id IS NULL AND status = ANY($2)',
       [row.id, removed]
     );
     if (inUse.length > 0) {
@@ -582,18 +701,84 @@ async function updateWorkflow(db, id, { actorId, actorRoles, name, projectId, ro
   const clean = normalizeDefinition({ states: nextStates, transitions: nextTransitions, roles: nextRoles });
   const nextName = cleanName || row.name;
   const nextProjectId = moveTo === undefined ? row.project_id : moveTo;
+  // S3 (ticket 0dec4b81): a definition change publishes a new
+  // version; the workflow row carries the latest definition (the
+  // template), while Workspace pins and in-flight ticket snapshots
+  // keep the version they run until an explicit upgrade. A
+  // name-only or move-only edit publishes nothing.
+  const definitionChanged = JSON.stringify(canonicalize({
+    states: clean.states, transitions: clean.transitions, roles: nextRoles,
+  })) !== JSON.stringify(canonicalize({
+    states: current.states || [], transitions: current.transitions || [], roles: current.roles || {},
+  }));
   try {
-    const { rows } = await db.query(
-      'UPDATE workflows SET name = $1, project_id = $2, roles = $3, states = $4, transitions = $5, updated_at = CURRENT_TIMESTAMP WHERE id = $6 RETURNING *',
-      [nextName, nextProjectId, JSON.stringify(nextRoles), JSON.stringify(clean.states), JSON.stringify(clean.transitions), row.id]
-    );
-    return { ok: true, status: 200, workflow: normalizeWorkflow(rows[0]) };
+    return await db.withTransaction(async (client) => {
+      const { rows } = await client.query(
+        'UPDATE workflows SET name = $1, project_id = $2, roles = $3, states = $4, transitions = $5, updated_at = CURRENT_TIMESTAMP WHERE id = $6 RETURNING *',
+        [nextName, nextProjectId, JSON.stringify(nextRoles), JSON.stringify(clean.states), JSON.stringify(clean.transitions), row.id]
+      );
+      const updated = rows[0];
+      let version = null;
+      if (definitionChanged) {
+        version = await workspaces.publishWorkflowVersion(client, {
+          workflowId: row.id,
+          definition: { states: clean.states, transitions: clean.transitions, roles: nextRoles },
+          publishedBy: String(actorId).trim(),
+        });
+      } else {
+        version = await workspaces.latestWorkflowVersion(client, row.id);
+      }
+      // Moving a workflow into a Project provisions it into that
+      // Project's Workspaces, like creating it there. Pins left in
+      // the old Project's Workspaces are inert (the workflow is no
+      // longer included there) and ticket snapshots are untouched.
+      if (moveTo !== undefined && nextProjectId && nextProjectId !== row.project_id) {
+        const { rows: workspaceRows } = await client.query(
+          'SELECT * FROM workspaces WHERE project_id = $1 ORDER BY created_at ASC, id ASC',
+          [nextProjectId]
+        );
+        for (const workspace of workspaceRows) {
+          await workspaces.provisionWorkspaceWorkflow(client, {
+            workspace, workflow: updated, publishedBy: String(actorId).trim(),
+          });
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        workflow: { ...normalizeWorkflow(updated), version: version ? Number(version.version) : null },
+      };
+    });
   } catch (err) {
     if (err.code === '23505') {
       return { ok: false, status: 409, error: 'workflow_name_taken', message: `Workflow name ${nextName} is already taken${nextProjectId ? ' in this project' : ''}.` };
     }
     throw err;
   }
+}
+
+// The published versions of one workflow, oldest first, under the
+// same visibility rule as reading the workflow itself (ticket
+// 0dec4b81, S3): a Project workflow's versions are template data
+// for members of that Project's Workspaces; a Global workflow's
+// versions are visible to everyone. Definitions ride along — the
+// upgrade caller picks a version id from this list.
+async function listWorkflowVersions(db, id, { assignedProjectId, actor } = {}) {
+  const found = await getWorkflow(db, id, { assignedProjectId, actor });
+  if (!found.ok) return found;
+  const rows = await workspaces.listWorkflowVersionRows(db, found.workflow.id);
+  return {
+    ok: true,
+    status: 200,
+    versions: rows.map((row) => ({
+      id: row.id,
+      workflow_id: row.workflow_id,
+      version: Number(row.version),
+      definition: definitionFromVersionRow(row),
+      published_at: row.published_at,
+      published_by: row.published_by,
+    })),
+  };
 }
 
 // Delete rules (design doc ch. 19): a workflow with tickets on it
@@ -723,7 +908,16 @@ async function getActiveWorkflow(db, projectId, { assignedProjectId, actor } = {
 // Set a project's chosen workflow, or pass workflowId null to clear
 // it (the project then has no workflow; new tickets need an explicit
 // one). A Global workflow or one of the project's own may be chosen;
-// a workflow of another project is refused.
+// a workflow of another project is refused. Since S3 (ticket
+// 0dec4b81) the chosen workflow is the template default: it names
+// the workflow single-workflow creation defaults to and the one new
+// Workspaces pin first — it never re-points existing Workspaces.
+// Changing it provisions the newly chosen workflow into the
+// Project's default Workspace (pin at its latest version when
+// unpinned, human members' assignments) so the default is usable;
+// existing pins, in-flight tickets and other included workflows are
+// untouched, and a multi-workflow Project still requires explicit
+// workflow selection at ticket creation.
 async function setActiveWorkflow(db, { actorId, actorRoles, projectId, workflowId, assignedProjectId, actor } = {}) {
   if (!requireAdmin(actorRoles)) {
     return { ok: false, status: 403, error: 'wrong_role', message: 'Only an Admin may change the active workflow.' };
@@ -768,17 +962,30 @@ async function setActiveWorkflow(db, { actorId, actorRoles, projectId, workflowI
   if (!rows[0]) {
     return { ok: false, status: 400, error: 'unknown_project', message: `Unknown project: ${target}.` };
   }
+  if (chosen) {
+    const workspace = await workspaces.defaultWorkspaceForProject(db, target);
+    if (workspace) {
+      await workspaces.provisionWorkspaceWorkflow(db, {
+        workspace, workflow: chosen, publishedBy: String(actorId).trim(),
+      });
+    }
+  }
   return { ok: true, status: 200, workflow: chosen ? normalizeWorkflow(chosen) : null };
 }
 
 // The roles map in force for a project, through the two-layer
 // resolution (ch. 19): the project's chosen workflow, else the
 // built-in map. There is no default layer anymore. A null project id
-// (uncategorized tickets) goes straight to the built-in map.
+// (uncategorized tickets) goes straight to the built-in map. When a
+// Workspace is named (ticket 0dec4b81, S3), the map comes from the
+// version that Workspace pins for the chosen workflow, so a
+// published-but-not-upgraded edit does not reassign roles under
+// in-flight work; without a Workspace (or a pin) the live row
+// decides, as before.
 // NOTE (ch. 15): this map only ever overrides roles for tickets on the
 // built-in flow. A ticket on a custom workflow follows that workflow's
 // own transitions and roles; this map is never applied to it.
-async function getRoleMap(db, projectId) {
+async function getRoleMap(db, projectId, workspaceId) {
   const target = cleanProjectId(projectId);
   if (target) {
     const { rows: projectRows } = await db.query('SELECT * FROM projects WHERE id = $1', [target]);
@@ -786,6 +993,10 @@ async function getRoleMap(db, projectId) {
     if (chosenId) {
       const row = await getWorkflowRow(db, chosenId);
       if (row) {
+        if (workspaceId) {
+          const { definition, version } = await pinnedDefinition(db, workspaceId, row);
+          if (version !== null && definition.roles) return definition.roles;
+        }
         const roles = asRolesMap(row.roles);
         if (roles) return roles;
       }
@@ -806,8 +1017,12 @@ module.exports = {
   normalizeDefinition,
   flowRolesFromDefinition,
   definitionFromRow,
+  definitionFromVersionRow,
+  pinnedDefinition,
+  includedDefinitions,
   getWorkflowDefinition,
   definitionForTicket,
+  listWorkflowVersions,
   createWorkflow,
   listWorkflows,
   getWorkflow,

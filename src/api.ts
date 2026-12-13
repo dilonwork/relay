@@ -21,6 +21,10 @@ export interface Ticket {
   // The workflow the ticket follows (design doc ch. 15); null means
   // the built-in 14-state development flow.
   workflow_id: string | null;
+  // The published workflow version the ticket was created under
+  // (ticket 0dec4b81, S3); null for built-in-flow tickets and rows
+  // written before versioning. Optional so older payloads type-check.
+  workflow_version_id?: string | null;
   created_at: string;
   updated_at: string;
   // Task progress (ticket 0ae37c3b, design doc ch. 38): completed /
@@ -107,12 +111,38 @@ export interface Workflow {
   id: string | null;
   project_id: string | null;
   name: string;
+  // The latest published version number (ticket 0dec4b81, S3),
+  // present on create/update responses.
+  version?: number | null;
   roles: Record<string, { role: string | null; responsibilities: string }>;
   states: WorkflowState[];
   transitions: WorkflowTransition[];
   created_by: string | null;
   created_at: string | null;
   updated_at: string | null;
+}
+
+// One published workflow version (ticket 0dec4b81, S3): the full
+// definition snapshot a Workspace pin or a ticket snapshot names.
+export interface WorkflowVersion {
+  id: string;
+  workflow_id: string;
+  version: number;
+  definition: {
+    states: WorkflowState[];
+    transitions: WorkflowTransition[];
+    roles: Workflow['roles'];
+  };
+  published_at: string;
+  published_by: string | null;
+}
+
+// A Workspace's pin for one included workflow (ticket 0dec4b81, S3).
+export interface WorkspaceWorkflowPin {
+  workspace_id: string;
+  workflow_id: string;
+  workflow_version_id: string;
+  version: number | null;
 }
 
 // A built-in example workflow for the editor's one-click templates
@@ -270,6 +300,9 @@ export interface OnboardingPackage {
   role: string;
   role_label: string;
   workflow_name: string;
+  // The addressed workflow and its pinned version (ticket 0dec4b81, S3).
+  workflow_id?: string | null;
+  workflow_version?: number | null;
   agent: User;
   key: {
     id: string;
@@ -401,9 +434,12 @@ export const api = {
     request<LoginResponse>('/api/auth/login', { method: 'POST', body: JSON.stringify(payload) }),
   logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
   me: () => request<User>('/api/auth/me'),
-  metaTransitions: (workflowId?: string | null) => {
-    const qs = workflowId ? `?workflow_id=${encodeURIComponent(workflowId)}` : '';
-    return request<LegalTransition[]>(`/api/meta/transitions${qs}`);
+  metaTransitions: (workflowId?: string | null, workflowVersionId?: string | null) => {
+    const params = new URLSearchParams();
+    if (workflowId) params.set('workflow_id', workflowId);
+    if (workflowVersionId) params.set('workflow_version_id', workflowVersionId);
+    const qs = params.toString();
+    return request<LegalTransition[]>(qs ? `/api/meta/transitions?${qs}` : '/api/meta/transitions');
   },
   listTickets: (status?: string, projectId?: string) => {
     const params = new URLSearchParams();
@@ -591,17 +627,35 @@ export const api = {
     request<ApiKey>(`/api/admin/api-keys/${encodeURIComponent(keyId)}/revoke`, {
       method: 'POST',
     }),
-  getOnboardingPackage: (projectId: string, role: string) =>
+  getOnboardingPackage: (projectId: string, role: string, workflowId?: string) =>
     request<OnboardingPackage>(
-      `/api/admin/projects/${encodeURIComponent(projectId)}/onboarding/${encodeURIComponent(role)}`
+      `/api/admin/projects/${encodeURIComponent(projectId)}/onboarding/${encodeURIComponent(role)}${workflowId ? `?workflow_id=${encodeURIComponent(workflowId)}` : ''}`
+    ),
+  // Published versions of one workflow, oldest first (ticket
+  // 0dec4b81, S3) — the pin-upgrade picker reads this.
+  listWorkflowVersions: (workflowId: string) =>
+    request<{ versions: WorkflowVersion[] }>(`/api/workflows/${encodeURIComponent(workflowId)}/versions`),
+  // A Workspace's workflow pins, and the explicit upgrade that moves
+  // one (ticket 0dec4b81, S3; Admin + membership server-side).
+  listWorkspacePins: (projectId: string, workspaceId: string) =>
+    request<{ pins: WorkspaceWorkflowPin[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/workspaces/${encodeURIComponent(workspaceId)}/workflow-pins`
+    ),
+  upgradeWorkspacePin: (projectId: string, workspaceId: string, workflowId: string, workflowVersionId?: string) =>
+    request<{ pin: WorkspaceWorkflowPin }>(
+      `/api/projects/${encodeURIComponent(projectId)}/workspaces/${encodeURIComponent(workspaceId)}/workflow-pins`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ workflow_id: workflowId, workflow_version_id: workflowVersionId }),
+      }
     ),
   // Rotate a role agent's API key (ticket 3c34953d): revokes the
   // agent's active key(s) and returns the fresh full key exactly
   // once — the panel shows it once with its own copy button, then
   // it is gone; rotating again is the only way to see a key.
-  rotateOnboardingKey: (projectId: string, role: string) =>
+  rotateOnboardingKey: (projectId: string, role: string, workflowId?: string) =>
     request<ApiKey>(
-      `/api/admin/projects/${encodeURIComponent(projectId)}/onboarding/${encodeURIComponent(role)}/rotate-key`,
+      `/api/admin/projects/${encodeURIComponent(projectId)}/onboarding/${encodeURIComponent(role)}/rotate-key${workflowId ? `?workflow_id=${encodeURIComponent(workflowId)}` : ''}`,
       { method: 'POST' }
     ),
 };

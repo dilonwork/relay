@@ -1522,3 +1522,20 @@ export function chosenWorkflowLabel(projectId: string, projects: Project[], work
   const chosen = project?.workflow_id ? workflows.find((w) => w.id === project.workflow_id) : undefined;
   return chosen ? chosen.name : 'the built-in flow (14 states)';
 }
+
+// The workflows a Project includes (ticket 0dec4b81, S3): the ones
+// it owns plus its chosen workflow — the same definition the server
+// provisions and pins. Uncategorized has none.
+export function includedWorkflows(projectId: string, projects: Project[], workflows: Workflow[]): Workflow[] {
+  if (!projectId) return [];
+  const project = projects.find((p) => p.id === projectId);
+  if (!project) return [];
+  return workflows.filter((w) => w.project_id === projectId || (project.workflow_id && w.id === project.workflow_id));
+}
+
+// A multi-workflow Project requires explicit workflow selection at
+// ticket creation (ticket 0dec4b81, S3): the server rejects an
+// ambiguous creation, so the form must ask instead of defaulting.
+export function workflowSelectionRequired(projectId: string, projects: Project[], workflows: Workflow[]): boolean {
+  return includedWorkflows(projectId, projects, workflows).length > 1;
+}

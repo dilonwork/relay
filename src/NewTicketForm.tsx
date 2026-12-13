@@ -1,5 +1,5 @@
 import type { Project, Workflow } from './api';
-import { chosenWorkflowLabel, composeTicketDescription } from './helpers';
+import { chosenWorkflowLabel, composeTicketDescription, includedWorkflows, workflowSelectionRequired } from './helpers';
 
 export interface CreatedTicketSummary {
   id: string;
@@ -68,9 +68,16 @@ export default function NewTicketForm(props: NewTicketFormProps) {
   // or global ones. The empty option means the project's chosen
   // workflow (or the built-in flow when the ticket is uncategorized).
   // A workflow of another project never appears here.
-  const usable = workflows.filter(
-    (w) => !w.project_id || w.project_id === projectId
-  );
+  //
+  // A multi-workflow Project (ticket 0dec4b81, S3) requires explicit
+  // selection: the options are the Project's included workflows
+  // only, there is no default to fall back to, and submit stays
+  // disabled until one is chosen — the server rejects an ambiguous
+  // creation with 400 ambiguous_workflow.
+  const selectionRequired = workflowSelectionRequired(projectId, projects, workflows);
+  const usable = selectionRequired
+    ? includedWorkflows(projectId, projects, workflows)
+    : workflows.filter((w) => !w.project_id || w.project_id === projectId);
 
   // The submit lands on a confirmation that says where the ticket is
   // and what happens next — not a bare notice line, and not a jump
@@ -190,28 +197,44 @@ export default function NewTicketForm(props: NewTicketFormProps) {
             </div>
             <div>
               <label className="field" htmlFor="new-workflow">
-                Workflow
+                Workflow {selectionRequired && <span className="req">*</span>}
               </label>
               <select
                 id="new-workflow"
                 value={workflowId}
                 onChange={(e) => onWorkflowIdChange(e.target.value)}
               >
-                <option value="">Use the project's default workflow</option>
+                <option value="">
+                  {selectionRequired ? 'Select a workflow' : "Use the project's default workflow"}
+                </option>
                 {usable.map((w) => (
                   <option key={w.id || `default-${w.name}`} value={w.id || ''}>
                     {w.name} ({(w.states || []).length} states)
                   </option>
                 ))}
               </select>
+              {selectionRequired && !workflowId && (
+                <div className="err show">This project has several workflows — choose which one this ticket follows.</div>
+              )}
             </div>
           </div>
-          <p className="muted">
-            Leave the workflow on the default unless this ticket needs a different flow — the project's chosen
-            workflow is {chosenWorkflowLabel(projectId, projects, workflows)}.
-          </p>
+          {selectionRequired ? (
+            <p className="muted">
+              This project includes several workflows, so the ticket must name one — there is no default to fall
+              back to.
+            </p>
+          ) : (
+            <p className="muted">
+              Leave the workflow on the default unless this ticket needs a different flow — the project's chosen
+              workflow is {chosenWorkflowLabel(projectId, projects, workflows)}.
+            </p>
+          )}
           <p>
-            <button className="primary" type="submit" disabled={busy || !isPm}>
+            <button
+              className="primary"
+              type="submit"
+              disabled={busy || !isPm || (selectionRequired && !workflowId)}
+            >
               Create ticket
             </button>
           </p>

@@ -28,6 +28,12 @@ class FakeDb {
       { id: 'proj-1', name: 'WebTracker', description: '', workflow_id: null },
       { id: 'proj-2', name: 'Drydock', description: '', workflow_id: null },
     ];
+    this.users = [];
+    this.workspaces = [];
+    this.workspaceMembers = [];
+    this.workspaceRoleAssignments = [];
+    this.workflowVersions = [];
+    this.workspacePins = [];
     this.seq = 0;
   }
 
@@ -55,8 +61,8 @@ class FakeDb {
   }
 
   // Seed a ticket row for the state_in_use / workflow_in_use guards.
-  seedTicket({ id, workflow_id = null, status }) {
-    const row = { id: id || `ticket-${++this.seq}`, workflow_id, status };
+  seedTicket({ id, workflow_id = null, status, workflow_version_id = null }) {
+    const row = { id: id || `ticket-${++this.seq}`, workflow_id, status, workflow_version_id };
     this.tickets.push(row);
     return row;
   }
@@ -134,8 +140,8 @@ class FakeDb {
       w.updated_at = new Date().toISOString();
       return { rows: [{ ...w }] };
     }
-    if (sql.startsWith('SELECT DISTINCT status FROM tickets WHERE workflow_id = $1 AND status = ANY($2)')) {
-      const rows = this.tickets.filter((t) => t.workflow_id === params[0] && params[1].includes(t.status));
+    if (sql.startsWith('SELECT DISTINCT status FROM tickets WHERE workflow_id = $1 AND workflow_version_id IS NULL AND status = ANY($2)')) {
+      const rows = this.tickets.filter((t) => t.workflow_id === params[0] && !t.workflow_version_id && params[1].includes(t.status));
       const distinct = [...new Set(rows.map((t) => t.status))];
       return { rows: distinct.map((status) => ({ status })) };
     }
@@ -149,11 +155,97 @@ class FakeDb {
       const [removed] = this.workflows.splice(idx, 1);
       return { rows: [{ ...removed }] };
     }
+
+    // S3 (ticket 0dec4b81): included workflows, published versions,
+    // Workspace pins, member users.
+    if (sql.startsWith('SELECT wf.* FROM workflows wf JOIN projects p')) {
+      const p = this.projects.find((x) => x.id === params[0]);
+      if (!p) return { rows: [] };
+      const rows = this.workflows.filter((w) => w.project_id === p.id || w.id === p.workflow_id);
+      return { rows: rows.map((w) => ({ ...w })) };
+    }
+    if (sql.startsWith('INSERT INTO workflow_versions')) {
+      const row = {
+        id: `wv-${++this.seq}`, workflow_id: params[0], version: params[1],
+        definition: JSON.parse(params[2]), published_at: new Date().toISOString(), published_by: params[3],
+      };
+      this.workflowVersions.push(row);
+      return { rows: [{ ...row }] };
+    }
+    if (sql.startsWith('SELECT * FROM workflow_versions WHERE workflow_id = $1 ORDER BY version DESC')) {
+      const rows = this.workflowVersions.filter((v) => v.workflow_id === params[0])
+        .sort((a, b) => b.version - a.version);
+      return { rows: rows.slice(0, 1).map((r) => ({ ...r })) };
+    }
+    if (sql.startsWith('SELECT * FROM workflow_versions WHERE workflow_id = $1 ORDER BY version ASC')) {
+      const rows = this.workflowVersions.filter((v) => v.workflow_id === params[0])
+        .sort((a, b) => a.version - b.version);
+      return { rows: rows.map((r) => ({ ...r })) };
+    }
+    if (sql.startsWith('SELECT * FROM workflow_versions WHERE id = ANY($1)')) {
+      return { rows: this.workflowVersions.filter((v) => params[0].includes(v.id)).map((r) => ({ ...r })) };
+    }
+    if (sql.startsWith('SELECT * FROM workflow_versions WHERE id = $1')) {
+      const v = this.workflowVersions.find((x) => x.id === params[0]);
+      return { rows: v ? [{ ...v }] : [] };
+    }
+    if (sql.startsWith('INSERT INTO workspace_workflow_pins')) {
+      const existing = this.workspacePins.find(
+        (p) => p.workspace_id === params[0] && p.workflow_id === params[1]
+      );
+      if (existing) {
+        if (sql.includes('DO UPDATE')) {
+          existing.workflow_version_id = params[2];
+          existing.updated_at = new Date().toISOString();
+          return { rows: [{ ...existing }] };
+        }
+        return { rows: [] };
+      }
+      const row = {
+        workspace_id: params[0], workflow_id: params[1], workflow_version_id: params[2],
+        created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+      };
+      this.workspacePins.push(row);
+      return { rows: [{ ...row }] };
+    }
+    if (sql.startsWith('SELECT * FROM workspace_workflow_pins WHERE workspace_id = $1 AND workflow_id = $2')) {
+      const pin = this.workspacePins.find(
+        (p) => p.workspace_id === params[0] && p.workflow_id === params[1]
+      );
+      return { rows: pin ? [{ ...pin }] : [] };
+    }
+    if (sql.startsWith('SELECT * FROM workspace_workflow_pins WHERE workspace_id = $1')) {
+      return { rows: this.workspacePins.filter((p) => p.workspace_id === params[0]).map((r) => ({ ...r })) };
+    }
+    if (sql.startsWith('SELECT * FROM workspaces WHERE project_id = $1')) {
+      return { rows: this.workspaces.filter((w) => w.project_id === params[0]).map((w) => ({ ...w })) };
+    }
+    if (sql.startsWith('SELECT u.* FROM users u JOIN workspace_members m')) {
+      const ids = this.workspaceMembers.filter((m) => m.workspace_id === params[0]).map((m) => m.user_id);
+      return { rows: this.users.filter((u) => ids.includes(u.id)).map((u) => ({ ...u })) };
+    }
+
+    if (sql.startsWith('INSERT INTO workspace_role_assignments')) {
+      const row = { workspace_id: params[0], workflow_id: params[1], user_id: params[2], role: params[3] };
+      if (!this.workspaceRoleAssignments.some((a) =>
+        a.workspace_id === row.workspace_id && a.workflow_id === row.workflow_id
+        && a.user_id === row.user_id && a.role === row.role)) {
+        this.workspaceRoleAssignments.push(row);
+      }
+      return { rows: [] };
+    }
+    if (sql.startsWith('INSERT INTO workspace_members')) {
+      const row = { workspace_id: params[0], user_id: params[1] };
+      if (!this.workspaceMembers.some((m) => m.workspace_id === row.workspace_id && m.user_id === row.user_id)) {
+        this.workspaceMembers.push(row);
+      }
+      return { rows: [] };
+    }
     throw new Error(`FakeDb: unhandled query: ${sql}`);
   }
 
   async withTransaction(fn) {
-    const snap = JSON.stringify({ workflows: this.workflows, tickets: this.tickets, projects: this.projects });
+    const snap = JSON.stringify({ workflows: this.workflows, tickets: this.tickets, projects: this.projects, workflowVersions: this.workflowVersions, workspacePins: this.workspacePins, workspaceRoleAssignments: this.workspaceRoleAssignments, workspaceMembers: this.workspaceMembers, workspaces: this.workspaces, users: this.users });
     try {
       return await fn(this);
     } catch (err) {
@@ -161,6 +253,12 @@ class FakeDb {
       this.workflows = restored.workflows;
       this.tickets = restored.tickets;
       this.projects = restored.projects;
+      this.workflowVersions = restored.workflowVersions;
+      this.workspacePins = restored.workspacePins;
+      this.workspaceRoleAssignments = restored.workspaceRoleAssignments;
+      this.workspaceMembers = restored.workspaceMembers;
+      this.workspaces = restored.workspaces;
+      this.users = restored.users;
       throw err;
     }
   }
@@ -997,6 +1095,173 @@ async function main() {
       actorId: 'admin-1', actorRoles: ['admin'], name: 'Sneaky', projectId: 'proj-2', actor: memberA,
     });
     assert.deepEqual([deniedCreate.ok, deniedCreate.status, deniedCreate.error], [false, 404, 'project_not_found']);
+  });
+
+
+  await ok('S3: creation publishes version 1; a definition edit publishes the next; a name-only edit publishes nothing (ticket 0dec4b81)', async () => {
+    const db = new FakeDb();
+    const created = await workflows.createWorkflow(db, {
+      ...ADMIN, name: 'Versioned flow',
+      roles: workflows.BUILTIN_WORKFLOW_ROLES,
+      states: sm.BUILTIN_STATES,
+      transitions: sm.BUILTIN_DEFINITION.transitions,
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    assert.equal(created.workflow.version, 1);
+    assert.equal(db.workflowVersions.length, 1);
+    assert.equal(db.workflowVersions[0].published_by, 'admin-1');
+    assert.equal(db.workflowVersions[0].definition.states.length, sm.BUILTIN_STATES.length);
+    // Name-only edit: no new version.
+    const renamed = await workflows.updateWorkflow(db, created.workflow.id, { ...ADMIN, name: 'Versioned flow v2' });
+    assert.equal(renamed.ok, true, JSON.stringify(renamed));
+    assert.equal(renamed.workflow.version, 1);
+    assert.equal(db.workflowVersions.length, 1, 'a name-only edit publishes nothing');
+    // Definition edit: version 2, snapshot carries the edit, v1 intact.
+    const editedRoles = rolesWith({ pending_dev: { responsibilities: 'UPDATED RESPONSIBILITY' } });
+    const updated = await workflows.updateWorkflow(db, created.workflow.id, { ...ADMIN, roles: editedRoles });
+    assert.equal(updated.ok, true, JSON.stringify(updated));
+    assert.equal(updated.workflow.version, 2);
+    assert.equal(db.workflowVersions.length, 2);
+    const v2 = db.workflowVersions.find((v) => v.version === 2);
+    assert.equal(v2.definition.roles.pending_dev.responsibilities, 'UPDATED RESPONSIBILITY');
+    const v1 = db.workflowVersions.find((v) => v.version === 1);
+    assert.notEqual(v1.definition.roles.pending_dev.responsibilities, 'UPDATED RESPONSIBILITY');
+  });
+
+  await ok('S3: definitionForTicket resolves the ticket snapshot, not the latest publish (ticket 0dec4b81)', async () => {
+    const db = new FakeDb();
+    const created = await workflows.createWorkflow(db, {
+      ...ADMIN, name: 'Snapshot flow',
+      roles: workflows.BUILTIN_WORKFLOW_ROLES,
+      states: sm.BUILTIN_STATES,
+      transitions: sm.BUILTIN_DEFINITION.transitions,
+    });
+    const v1 = db.workflowVersions[0];
+    const editedRoles = rolesWith({ pending_dev: { responsibilities: 'V2 RESPONSIBILITY' } });
+    await workflows.updateWorkflow(db, created.workflow.id, { ...ADMIN, roles: editedRoles });
+    const snapshotTicket = { workflow_id: created.workflow.id, workflow_version_id: v1.id };
+    const resolved = await workflows.definitionForTicket(db, snapshotTicket);
+    assert.equal(resolved.version, 1);
+    assert.notEqual(resolved.definition.roles.pending_dev.responsibilities, 'V2 RESPONSIBILITY');
+    const liveTicket = { workflow_id: created.workflow.id, workflow_version_id: null };
+    const live = await workflows.definitionForTicket(db, liveTicket);
+    assert.equal(live.version, null);
+    assert.equal(live.definition.roles.pending_dev.responsibilities, 'V2 RESPONSIBILITY');
+  });
+
+  await ok('S3: removing a state is allowed when its tickets carry snapshots, blocked for snapshot-less tickets (ticket 0dec4b81)', async () => {
+    const flow = (withExtra) => ({
+      roles: {
+        start: { role: 'pm', responsibilities: 'Start' },
+        work: { role: 'engineer', responsibilities: 'Work' },
+        ...(withExtra ? { extra: { role: 'engineer', responsibilities: 'Extra' } } : {}),
+        done: { role: null, responsibilities: 'Done' },
+      },
+      states: [
+        { code: 'start', label: 'Start', is_start: true, is_terminal: false },
+        { code: 'work', label: 'Work', is_start: false, is_terminal: false },
+        ...(withExtra ? [{ code: 'extra', label: 'Extra', is_start: false, is_terminal: false }] : []),
+        { code: 'done', label: 'Done', is_start: false, is_terminal: true },
+      ],
+      transitions: [
+        { from: 'start', to: 'work', role: 'pm', kind: 'forward', requiresReason: false, requiresHandoff: false },
+        ...(withExtra ? [{ from: 'start', to: 'extra', role: 'pm', kind: 'forward', requiresReason: false, requiresHandoff: false }, { from: 'extra', to: 'done', role: 'engineer', kind: 'forward', requiresReason: false, requiresHandoff: false }] : []),
+        { from: 'work', to: 'done', role: 'engineer', kind: 'forward', requiresReason: false, requiresHandoff: false },
+      ],
+    });
+    const db = new FakeDb();
+    const created = await workflows.createWorkflow(db, { ...ADMIN, name: 'Guard flow', ...flow(true) });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    const v1 = db.workflowVersions[0];
+    db.seedTicket({ workflow_id: created.workflow.id, status: 'extra', workflow_version_id: v1.id });
+    const removed = await workflows.updateWorkflow(db, created.workflow.id, { ...ADMIN, ...flow(false) });
+    assert.equal(removed.ok, true, `snapshot tickets keep running v1: ${JSON.stringify(removed)}`);
+    assert.equal(removed.workflow.version, 2);
+    // A snapshot-less ticket in the removed state still blocks.
+    const db2 = new FakeDb();
+    const created2 = await workflows.createWorkflow(db2, { ...ADMIN, name: 'Guard flow', ...flow(true) });
+    db2.seedTicket({ workflow_id: created2.workflow.id, status: 'extra' });
+    const blocked = await workflows.updateWorkflow(db2, created2.workflow.id, { ...ADMIN, ...flow(false) });
+    assert.deepEqual([blocked.ok, blocked.status, blocked.error], [false, 400, 'state_in_use']);
+  });
+
+  await ok('S3: creating a workflow into a Project pins it in every Workspace and assigns human members only (ticket 0dec4b81)', async () => {
+    const db = new FakeDb();
+    db.workspaces.push(
+      { id: 'ws-1', project_id: 'proj-1', name: 'Default', is_default: true },
+      { id: 'ws-1b', project_id: 'proj-1', name: 'Partner', is_default: false },
+    );
+    db.users.push(
+      { id: 'human-pm', username: 'human-pm', kind: 'human', roles: ['pm'], project_id: null, is_active: true },
+      { id: 'agent-pm', username: 'agent-pm', kind: 'agent', roles: ['pm'], project_id: 'proj-1', is_active: true },
+    );
+    db.workspaceMembers.push(
+      { workspace_id: 'ws-1', user_id: 'human-pm' },
+      { workspace_id: 'ws-1', user_id: 'agent-pm' },
+    );
+    const created = await workflows.createWorkflow(db, {
+      ...ADMIN, name: 'Topic flow', projectId: 'proj-1',
+      roles: workflows.BUILTIN_WORKFLOW_ROLES,
+      states: sm.BUILTIN_STATES,
+      transitions: sm.BUILTIN_DEFINITION.transitions,
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    assert.equal(db.workspacePins.length, 2, 'pinned in both Workspaces of the Project');
+    assert.ok(db.workspacePins.every((p) => p.workflow_id === created.workflow.id));
+    const humanSlots = db.workspaceRoleAssignments.filter((a) => a.user_id === 'human-pm');
+    assert.deepEqual(humanSlots.map((a) => [a.workspace_id, a.role]), [['ws-1', 'pm']]);
+    assert.equal(
+      db.workspaceRoleAssignments.filter((a) => a.user_id === 'agent-pm').length, 0,
+      'agent slots are explicit — never auto-granted across workflows',
+    );
+  });
+
+  await ok('S3: setActiveWorkflow provisions the chosen workflow without moving an existing pin (ticket 0dec4b81)', async () => {
+    const db = new FakeDb();
+    db.workspaces.push({ id: 'ws-1', project_id: 'proj-1', name: 'Default', is_default: true });
+    const created = await workflows.createWorkflow(db, {
+      ...ADMIN, name: 'Chosen flow', projectId: 'proj-1',
+      roles: workflows.BUILTIN_WORKFLOW_ROLES,
+      states: sm.BUILTIN_STATES,
+      transitions: sm.BUILTIN_DEFINITION.transitions,
+    });
+    const v1 = db.workflowVersions[0];
+    assert.equal(db.workspacePins[0].workflow_version_id, v1.id);
+    // Publish v2, then set active: the pin stays at v1 (template
+    // default only — existing Workspaces are never re-pointed).
+    const editedRoles = rolesWith({ pending_dev: { responsibilities: 'V2' } });
+    await workflows.updateWorkflow(db, created.workflow.id, { ...ADMIN, roles: editedRoles });
+    const set = await workflows.setActiveWorkflow(db, {
+      ...ADMIN, projectId: 'proj-1', workflowId: created.workflow.id,
+    });
+    assert.equal(set.ok, true, JSON.stringify(set));
+    assert.equal(db.workspacePins.length, 1);
+    assert.equal(db.workspacePins[0].workflow_version_id, v1.id, 'existing pin unmoved');
+  });
+
+  await ok('S3: workflow versions list under the workflow visibility rule (ticket 0dec4b81)', async () => {
+    const db = new FakeDb();
+    const inA = db.seedWorkflow({ name: 'Alpha flow', project_id: 'proj-1' });
+    db.workflowVersions.push({
+      id: 'wv-a1', workflow_id: inA.id, version: 1,
+      definition: { states: [], transitions: [], roles: {} },
+      published_at: '2026-12-12T00:00:00.000Z', published_by: 'admin-1',
+    });
+    const memberA = {
+      user_id: 'u-1',
+      memberships: [{ workspace_id: 'ws-a', project_id: 'proj-1', name: 'Default', is_default: true }],
+      role_assignments: [], key_workspace_id: null, auth_type: 'session',
+    };
+    const memberB = {
+      user_id: 'u-2',
+      memberships: [{ workspace_id: 'ws-b', project_id: 'proj-2', name: 'Default', is_default: true }],
+      role_assignments: [], key_workspace_id: null, auth_type: 'session',
+    };
+    const listed = await workflows.listWorkflowVersions(db, inA.id, { actor: memberA });
+    assert.equal(listed.ok, true, JSON.stringify(listed));
+    assert.deepEqual(listed.versions.map((v) => v.version), [1]);
+    const denied = await workflows.listWorkflowVersions(db, inA.id, { actor: memberB });
+    assert.deepEqual([denied.ok, denied.status, denied.error], [false, 404, 'workflow_not_found']);
   });
 
   console.log(`\n${passed} workflow service tests passed.`);

@@ -3,10 +3,11 @@
 // API key, a live onboarding document, the project prompt bundle
 // (ticket 883eee58 — the whole project context in one shareable
 // document), and the chat-room recommendation. The document and the
-// bundle are generated here, on demand, from the LIVE workflow and
-// role definitions — never from a frozen snapshot — so a workflow
-// edit is reflected the next time either is generated (the
-// Regenerate action just calls again). Neither the document nor the
+// bundle are generated here, on demand, from the workflow versions
+// the addressed Workspace pins (ticket 0dec4b81, S3) — every
+// included workflow of the Project, not only the chosen one — so a
+// workflow edit reaches agents through an explicit pin upgrade, and
+// the Regenerate action just calls again. Neither the document nor the
 // bundle ever contains a token. In platform mode, for external
 // packages the token is part of the handoff (the project-creation
 // response carries each new role agent's full key exactly once); in
@@ -70,9 +71,13 @@ function projectOnboardingMode(project) {
 // room the agent works in; Relay has no chat system and this string
 // is never used to create or join anything. An unassigned agent has
 // no project to name, so the label says so.
-function chatRoomLabel(projectName, role) {
+function chatRoomLabel(projectName, role, workflowName) {
   const label = roleLabel(role);
-  return projectName ? `${projectName} ${label}` : `${label} (unassigned)`;
+  if (!projectName) return `${label} (unassigned)`;
+  // Multi-workflow Projects (ticket 0dec4b81, S3) name the workflow
+  // too — "YouTube Topic Selection PM" and "YouTube Video
+  // Production PM" are different rooms held by different agents.
+  return workflowName ? `${projectName} ${workflowName} ${label}` : `${projectName} ${label}`;
 }
 
 // Canonical JSON: object keys sorted recursively, array order kept
@@ -104,40 +109,105 @@ function canonicalJson(value) {
 // (ticket 38a0ed30): they render into the document and the bundle,
 // so a change to them must change the version, or agents would hold
 // a stale copy without knowing.
-function computePackageVersion({ definition, project, rules }) {
-  const input = {
-    workflow: {
-      states: (definition && definition.states) || [],
-      transitions: (definition && definition.transitions) || [],
-      roles: (definition && definition.roles) || {},
-    },
-    rules: rules || { work_mode: WORK_MODE_RULES, standing: STANDING_RULES, communication: COMMUNICATION_RULES },
-    project: { id: project.id, name: project.name, type: project.type },
-  };
+function computePackageVersion({ definition, definitions, project, rules }) {
+  // Multi-workflow Projects (ticket 0dec4b81, S3): when several
+  // included workflows feed the package, the fingerprint covers
+  // every one of them (id + pinned definition), so adding a
+  // workflow or upgrading a pin marks agents stale. A single entry
+  // hashes exactly as before S3, so existing single-workflow
+  // projects keep their version across the deploy.
+  const shape = (d) => ({
+    states: (d && d.states) || [],
+    transitions: (d && d.transitions) || [],
+    roles: (d && d.roles) || {},
+  });
+  const input = Array.isArray(definitions) && definitions.length > 1
+    ? {
+        workflows: definitions.map((d) => ({ id: d.id || null, ...shape(d) })),
+        rules: rules || { work_mode: WORK_MODE_RULES, standing: STANDING_RULES, communication: COMMUNICATION_RULES },
+        project: { id: project.id, name: project.name, type: project.type },
+      }
+    : {
+        workflow: shape(definition || (Array.isArray(definitions) ? definitions[0] : null)),
+        rules: rules || { work_mode: WORK_MODE_RULES, standing: STANDING_RULES, communication: COMMUNICATION_RULES },
+        project: { id: project.id, name: project.name, type: project.type },
+      };
   return crypto.createHash('sha256').update(JSON.stringify(canonicalJson(input))).digest('hex').slice(0, 12);
 }
 
-// Load the live inputs the package is generated from: the project
-// row and its active workflow definition (or the built-in definition
-// when the project has chosen none) — the same load the document and
-// bundle builders do.
-async function loadPackageDefinition(db, projectId) {
+// Load the inputs the package is generated from (ticket 0dec4b81,
+// S3): the project row and EVERY workflow included in the Project
+// (owned plus chosen), each at the version the addressed Workspace
+// pins — the Project's default Workspace when none is named.
+// Publishing a new version therefore does not silently rewrite what
+// agents were onboarded with; an explicit pin upgrade does, and the
+// fingerprint moves with it. A Project that includes no workflow
+// generates from the built-in definition, exactly as before. Each
+// entry is { workflow, definition, version } with workflow null for
+// the built-in entry.
+async function loadPackageDefinitions(db, projectId, workspaceId) {
   const { rows: projectRows } = await db.query('SELECT * FROM projects WHERE id = $1', [projectId]);
   const project = projectRows[0];
   if (!project) {
     return { ok: false, status: 400, error: 'unknown_project', message: `Unknown project: ${projectId}.` };
   }
-  const active = await workflows.getActiveWorkflow(db, project.id);
-  if (!active.ok) return active;
-  const workflow = active.workflow;
-  const definition = workflow
-    ? {
-        states: workflow.states || [],
-        transitions: workflow.transitions || [],
-        roles: workflow.roles || {},
-      }
-    : workflows.builtinDefinition();
-  return { ok: true, project, definition };
+  let workspace = null;
+  try {
+    if (workspaceId) {
+      workspace = await workspaces.getWorkspace(db, workspaceId);
+    } else {
+      workspace = await workspaces.defaultWorkspaceForProject(db, projectId);
+    }
+  } catch (err) {
+    // Migration window (Workspace tables missing): generate from
+    // the live definitions; the membership gate still fails closed
+    // for a degraded actor, and the version fingerprint converges
+    // once the tables land. Never a 500 from the document load.
+    if (!workspaces.isMissingTableError(err)) throw err;
+    workspace = null;
+  }
+  const entries = await workflows.includedDefinitions(db, projectId, workspace ? workspace.id : null);
+  if (entries.length === 0) {
+    entries.push({ workflow: null, definition: workflows.builtinDefinition(), version: null });
+  }
+  return { ok: true, project, entries, workspace };
+}
+
+// The entry a document is addressed to: an explicit workflow must
+// be included in the Project (else null — the caller answers the
+// same 404 as an unknown agent, no existence leak); without one,
+// the Project's chosen workflow, else the built-in entry, else the
+// first included workflow — the pre-S3 default.
+function addressedEntry(loaded, workflowId) {
+  if (workflowId) {
+    return loaded.entries.find((e) => e.workflow && e.workflow.id === workflowId) || null;
+  }
+  const chosenId = loaded.project.workflow_id;
+  return loaded.entries.find((e) => e.workflow && e.workflow.id === chosenId)
+    || loaded.entries.find((e) => !e.workflow)
+    || loaded.entries[0];
+}
+
+// The fingerprint inputs for a loaded package: every included
+// workflow's pinned definition (id attached for the multi-entry
+// hash).
+function fingerprintDefinitions(loaded) {
+  return loaded.entries.map((e) => ({
+    id: e.workflow ? e.workflow.id : null,
+    states: e.definition.states || [],
+    transitions: e.definition.transitions || [],
+    roles: e.definition.roles || {},
+  }));
+}
+
+// The addressed entry's definition alone — the load the version
+// computation used before S3, kept for callers that only need the
+// default definition.
+async function loadPackageDefinition(db, projectId) {
+  const loaded = await loadPackageDefinitions(db, projectId);
+  if (!loaded.ok) return loaded;
+  const entry = addressedEntry(loaded, null);
+  return { ok: true, project: loaded.project, definition: entry.definition, entries: loaded.entries };
 }
 
 // The current onboarding version for a project: the fingerprint of
@@ -146,9 +216,12 @@ async function loadPackageDefinition(db, projectId) {
 // external-ness (serving the package is external-only; the version
 // itself is computable for any project).
 async function computeOnboardingVersion(db, projectId) {
-  const loaded = await loadPackageDefinition(db, projectId);
+  const loaded = await loadPackageDefinitions(db, projectId);
   if (!loaded.ok) return loaded;
-  return { ok: true, version: computePackageVersion({ definition: loaded.definition, project: loaded.project }) };
+  return {
+    ok: true,
+    version: computePackageVersion({ definitions: fingerprintDefinitions(loaded), project: loaded.project }),
+  };
 }
 
 // Onboarding sync state (ticket 474f772a, D2/D3): one row per
@@ -321,41 +394,37 @@ function ownedStates(definition, role) {
     }));
 }
 
-// Build the onboarding document for one role in one project, from
-// the live definitions: the project's chosen workflow (or the
-// built-in flow when the project has chosen none) and the role
-// definitions. Returns the Markdown plus the metadata the frontend
-// shows next to it. Every call re-reads the definitions, so the result
-// always reflects the latest workflow edit.
-async function buildOnboardingDocument(db, { projectId, role }) {
+// Build the onboarding document for one role in one project. Since
+// S3 (ticket 0dec4b81) the document is addressed to one of the
+// Project's included workflows — explicitly by workflowId, else the
+// chosen workflow (the pre-S3 default) — and generated from the
+// version the addressed Workspace pins for it, so a published edit
+// reaches agents only through an explicit pin upgrade. Returns the
+// Markdown plus the metadata the frontend shows next to it. Every
+// call re-reads the definitions.
+async function buildOnboardingDocument(db, { projectId, role, workflowId, workspaceId }) {
   if (!auth.WORKFLOW_ROLES.includes(role)) {
     return { ok: false, status: 400, error: 'bad_request', message: `Role must be one of: ${auth.WORKFLOW_ROLES.join(', ')}.` };
   }
-  const { rows: projectRows } = await db.query('SELECT * FROM projects WHERE id = $1', [projectId]);
-  const project = projectRows[0];
-  if (!project) {
-    return { ok: false, status: 400, error: 'unknown_project', message: `Unknown project: ${projectId}.` };
-  }
+  const loaded = await loadPackageDefinitions(db, projectId, workspaceId);
+  if (!loaded.ok) return loaded;
+  const project = loaded.project;
   if (project.type !== 'external') {
     return { ok: false, status: 400, error: 'not_external', message: 'Onboarding packages are for external projects only.' };
   }
-  const active = await workflows.getActiveWorkflow(db, project.id);
-  if (!active.ok) return active;
-  const workflow = active.workflow;
-  const definition = workflow
-    ? {
-        states: workflow.states || [],
-        transitions: workflow.transitions || [],
-        roles: workflow.roles || {},
-      }
-    : workflows.builtinDefinition();
-  // The package is only served for roles this project's workflow
+  const entry = addressedEntry(loaded, workflowId || null);
+  if (!entry) {
+    return { ok: false, status: 404, error: 'workflow_not_found', message: 'Workflow not found.' };
+  }
+  const workflow = entry.workflow;
+  const definition = entry.definition;
+  // The package is only served for roles the addressed workflow
   // actually uses (ticket 8594dd73): agents created under a previous
   // or broader workflow keep their accounts, but a role outside the
   // workflow has no agent here — 404 agent_not_found, the same error
   // as a missing agent. This one gate covers both the admin and the
   // agent endpoints, since both go through getOnboardingPackage. A
-  // project with no chosen workflow falls back to the built-in
+  // project that includes no workflow falls back to the built-in
   // definition, so it still serves all built-in roles (same as
   // creation). Ordering: after the global role, unknown-project and
   // not-external checks above — an invalid role is still 400
@@ -366,14 +435,17 @@ async function buildOnboardingDocument(db, { projectId, role }) {
   }
   const flowName = workflow ? workflow.name : 'Built-in flow';
   const label = roleLabel(role);
-  const room = chatRoomLabel(project.name, role);
+  const multiWorkflow = loaded.entries.length > 1;
+  const room = chatRoomLabel(project.name, role, multiWorkflow ? flowName : null);
   const states = ownedStates(definition, role);
   const generatedAt = new Date().toISOString();
   // The onboarding version (ticket 474f772a, D1): the fingerprint of
-  // the live inputs this document was generated from. A workflow /
-  // rules / project change changes the version, so the document
-  // carries the version it was generated from.
-  const version = computePackageVersion({ definition, project });
+  // the inputs this document was generated from — every included
+  // workflow's pinned definition (ticket 0dec4b81, S3), the rules
+  // and the project. A pin upgrade / rules / project change changes
+  // the version, so the document carries the version it was
+  // generated from.
+  const version = computePackageVersion({ definitions: fingerprintDefinitions(loaded), project });
   // The onboarding mode (ticket 20559c3f, D4/D4b): 'platform' builds
   // exactly the document below, byte-identical to before this
   // ticket — the one-agent flow is ADDITIVE and displaces nothing.
@@ -455,6 +527,8 @@ async function buildOnboardingDocument(db, { projectId, role }) {
     role,
     role_label: label,
     workflow_name: flowName,
+    workflow_id: workflow ? workflow.id : null,
+    workflow_version: entry.version,
     chat_room: room,
     states,
   };
@@ -478,44 +552,33 @@ async function buildOnboardingDocument(db, { projectId, role }) {
 // handoff (shown once at project creation); in one-agent mode it
 // travels with the chatroom handoff at binding instead (Dylan
 // provides it in the chatroom) — the bundle only says how to use it.
-async function buildProjectPromptBundle(db, { projectId, baseUrl, origin }) {
-  const { rows: projectRows } = await db.query('SELECT * FROM projects WHERE id = $1', [projectId]);
-  const project = projectRows[0];
-  if (!project) {
-    return { ok: false, status: 400, error: 'unknown_project', message: `Unknown project: ${projectId}.` };
-  }
+async function buildProjectPromptBundle(db, { projectId, baseUrl, origin, workspaceId }) {
+  const loaded = await loadPackageDefinitions(db, projectId, workspaceId);
+  if (!loaded.ok) return loaded;
+  const project = loaded.project;
   if (project.type !== 'external') {
     return { ok: false, status: 400, error: 'not_external', message: 'Onboarding packages are for external projects only.' };
   }
-  const active = await workflows.getActiveWorkflow(db, project.id);
-  if (!active.ok) return active;
-  const workflow = active.workflow;
-  const definition = workflow
-    ? {
-        states: workflow.states || [],
-        transitions: workflow.transitions || [],
-        roles: workflow.roles || {},
-      }
-    : workflows.builtinDefinition();
-  const flowName = workflow ? workflow.name : 'Built-in flow';
+  // Every included workflow, at the addressed Workspace's pinned
+  // version (ticket 0dec4b81, S3): a multi-workflow Project's
+  // bundle carries one Workflow section per included workflow; a
+  // single-workflow bundle is byte-identical to before S3.
+  const entries = loaded.entries;
+  const entryName = (e) => (e.workflow ? e.workflow.name : 'Built-in flow');
+  const flowName = entries.map(entryName).join(', ');
   const base = resolvePublicUrl({ baseUrl, origin });
   const generatedAt = new Date().toISOString();
   // Same version as the document (ticket 474f772a, D1): the bundle
-  // is generated from the same live inputs, so it carries the same
+  // is generated from the same inputs, so it carries the same
   // fingerprint.
-  const version = computePackageVersion({ definition, project });
+  const version = computePackageVersion({ definitions: fingerprintDefinitions(loaded), project });
   // The onboarding mode (ticket 20559c3f, D4/D4b): the bundle is the
   // FULL project context in both modes — the mode only switches the
   // key-source sentences below. The platform text is the exact
   // wording from before this ticket, so a platform bundle is
   // byte-identical to before.
   const mode = projectOnboardingMode(project);
-  const stateLabel = (code) => {
-    const found = definition.states.find((s) => s.code === code);
-    return found ? (found.label || found.code) : code;
-  };
-  const roles = workflows.flowRolesFromDefinition(definition);
-  const terminal = definition.states.filter((s) => s.is_terminal);
+  const roles = [...new Set(entries.flatMap((e) => workflows.flowRolesFromDefinition(e.definition)))];
   const lines = [
     `# Project prompt — ${project.name}`,
     '',
@@ -531,34 +594,47 @@ async function buildProjectPromptBundle(db, { projectId, baseUrl, origin }) {
     '',
     'You are joining this project as a role agent. Your role, the states you own, and your chat room are in your onboarding document — this bundle is the whole project context, shared by every role agent on the project.',
     '',
-    `## Workflow: ${flowName}`,
-    '',
   ];
-  if (roles.length === 0) {
-    lines.push('No role owns a state in this flow.');
-  } else {
-    for (const role of roles) {
-      lines.push(`### ${roleLabel(role)}`, '');
-      for (const s of ownedStates(definition, role)) {
-        lines.push(`- **${s.label}** — ${s.responsibilities}`);
+  for (const entry of entries) {
+    const definition = entry.definition;
+    const stateLabel = (code) => {
+      const found = definition.states.find((s) => s.code === code);
+      return found ? (found.label || found.code) : code;
+    };
+    const entryRoles = workflows.flowRolesFromDefinition(definition);
+    const terminal = definition.states.filter((s) => s.is_terminal);
+    lines.push(`## Workflow: ${entryName(entry)}`, '');
+    if (entryRoles.length === 0) {
+      lines.push('No role owns a state in this flow.');
+    } else {
+      for (const role of entryRoles) {
+        lines.push(`### ${roleLabel(role)}`, '');
+        for (const s of ownedStates(definition, role)) {
+          lines.push(`- **${s.label}** — ${s.responsibilities}`);
+        }
+        lines.push('');
       }
-      lines.push('');
     }
-  }
-  if (terminal.length > 0) {
-    lines.push(`Terminal states: ${terminal.map((s) => s.label || s.code).join(', ')} — no further action.`, '');
-  }
-  lines.push('### Transitions', '');
-  if (definition.transitions.length === 0) {
-    lines.push('No transitions defined in this flow.');
-  } else {
-    for (const t of definition.transitions) {
-      const flags = [];
-      if (t.requiresReason) flags.push('requires a reason');
-      if (t.requiresHandoff) flags.push('requires a handoff note');
-      lines.push(`- **${stateLabel(t.from)}** → **${stateLabel(t.to)}** — ${roleLabel(t.role)} (${t.kind || 'forward'})${flags.length > 0 ? `; ${flags.join('; ')}` : ''}`);
+    if (terminal.length > 0) {
+      lines.push(`Terminal states: ${terminal.map((s) => s.label || s.code).join(', ')} — no further action.`, '');
     }
+    lines.push('### Transitions', '');
+    if (definition.transitions.length === 0) {
+      lines.push('No transitions defined in this flow.');
+    } else {
+      for (const t of definition.transitions) {
+        const flags = [];
+        if (t.requiresReason) flags.push('requires a reason');
+        if (t.requiresHandoff) flags.push('requires a handoff note');
+        lines.push(`- **${stateLabel(t.from)}** → **${stateLabel(t.to)}** — ${roleLabel(t.role)} (${t.kind || 'forward'})${flags.length > 0 ? `; ${flags.join('; ')}` : ''}`);
+      }
+    }
+    lines.push('');
   }
+  // The standing-rules block below opens with its own blank line;
+  // drop the section separator just pushed so a single-workflow
+  // bundle stays byte-identical to before S3.
+  lines.pop();
   lines.push(
     '',
     '## Standing operating rules',
@@ -608,6 +684,12 @@ async function buildProjectPromptBundle(db, { projectId, baseUrl, origin }) {
     base_url: base,
     project: { id: project.id, name: project.name, type: project.type },
     workflow_name: flowName,
+    workflows: entries.map((e) => ({
+      id: e.workflow ? e.workflow.id : null,
+      name: entryName(e),
+      version: e.version,
+      roles: workflows.flowRolesFromDefinition(e.definition),
+    })),
     roles,
   };
 }
@@ -631,36 +713,72 @@ async function buildProjectPromptBundle(db, { projectId, baseUrl, origin }) {
 // unknown and the lookup would throw, and an admin package / key
 // rotation is not a duty path that must survive the window —
 // never a 500 (design doc ch. 46).
-async function requireDefaultWorkspaceMembership(db, actor, projectId) {
-  if (!actor) return { ok: true };
-  if (actor.degraded) {
+async function requireWorkspaceMembership(db, actor, projectId, workspaceId) {
+  // A degraded actor fails closed before any Workspace query: the
+  // tables may not exist yet (the migration window), and the
+  // package/rotation are not duty paths.
+  if (actor && actor.degraded) {
     return { ok: false, status: 404, error: 'project_not_found', message: 'Project not found.' };
   }
-  const workspace = await workspaces.defaultWorkspaceForProject(db, projectId);
-  if (!workspace || !workspaces.visibleWorkspaceIds(actor).has(workspace.id)) {
+  // The addressed Workspace (ticket 0dec4b81, S3) or the Project's
+  // default: the package and rotation act on that Workspace's
+  // agents, so membership in it is required.
+  const workspace = workspaceId
+    ? await workspaces.getWorkspace(db, workspaceId)
+    : await workspaces.defaultWorkspaceForProject(db, projectId);
+  if (!actor) return { ok: true, workspace };
+  if (!workspace || workspace.project_id !== projectId
+    || !workspaces.visibleWorkspaceIds(actor).has(workspace.id)) {
     return { ok: false, status: 404, error: 'project_not_found', message: 'Project not found.' };
   }
-  return { ok: true };
+  return { ok: true, workspace };
 }
 
-async function getOnboardingPackage(db, { projectId, role, baseUrl, origin, actor }) {
-  const doc = await buildOnboardingDocument(db, { projectId, role });
-  if (!doc.ok) return doc;
-  const gate = await requireDefaultWorkspaceMembership(db, actor, doc.project.id);
-  if (!gate.ok) return gate;
-  const bundle = await buildProjectPromptBundle(db, { projectId, baseUrl, origin });
-  if (!bundle.ok) return bundle;
+async function requireDefaultWorkspaceMembership(db, actor, projectId) {
+  return requireWorkspaceMembership(db, actor, projectId, null);
+}
+
+// The role agent a package/rotation addresses. The package must
+// name the agent whose key still works: a deactivated agent's key
+// is dead (resolveApiKey returns null for a deactivated user), so a
+// deactivated agent is skipped even when it is the oldest one for
+// the role — e.g. after a type flip replaced it with a fresh agent.
+// Among active agents the oldest wins, as before — except when a
+// workflow is addressed (ticket 0dec4b81, S3): then the agent
+// holding that workflow's slot assignment in the Workspace wins,
+// because a multi-workflow Project has a different PM per workflow
+// and the oldest PM overall may be the other workflow's.
+async function findRoleAgent(db, { projectId, role, workflowId, workspaceId }) {
   const { rows: agents } = await db.query(
     `SELECT * FROM users WHERE kind = 'agent' AND project_id = $1 ORDER BY created_at ASC, id ASC`,
-    [doc.project.id]
+    [projectId]
   );
-  // The package must name the agent whose key still works: a
-  // deactivated agent's key is dead (resolveApiKey returns null for a
-  // deactivated user), so a deactivated agent is skipped even when it
-  // is the oldest one for the role — e.g. after a type flip replaced
-  // it with a fresh agent. Among active agents the oldest wins, as
-  // before.
-  const agent = agents.find((u) => u.is_active && (u.roles || []).includes(role));
+  const active = agents.filter((u) => u.is_active && (u.roles || []).includes(role));
+  if (workflowId && workspaceId && active.length > 1) {
+    const { rows: assignments } = await db.query(
+      'SELECT * FROM workspace_role_assignments WHERE workspace_id = $1 AND workflow_id = $2 AND role = $3',
+      [workspaceId, workflowId, role]
+    );
+    const assigned = new Set(assignments.map((a) => a.user_id));
+    const preferred = active.find((u) => assigned.has(u.id));
+    if (preferred) return preferred;
+  }
+  return active[0] || null;
+}
+
+async function getOnboardingPackage(db, { projectId, role, baseUrl, origin, actor, workflowId, workspaceId }) {
+  const doc = await buildOnboardingDocument(db, { projectId, role, workflowId, workspaceId });
+  if (!doc.ok) return doc;
+  const gate = await requireWorkspaceMembership(db, actor, doc.project.id, workspaceId || null);
+  if (!gate.ok) return gate;
+  const bundle = await buildProjectPromptBundle(db, { projectId, baseUrl, origin, workspaceId });
+  if (!bundle.ok) return bundle;
+  const agent = await findRoleAgent(db, {
+    projectId: doc.project.id,
+    role,
+    workflowId: workflowId || null,
+    workspaceId: gate.workspace ? gate.workspace.id : null,
+  });
   if (!agent) {
     return { ok: false, status: 404, error: 'agent_not_found', message: `No ${roleLabel(role)} agent exists for this project.` };
   }
@@ -681,6 +799,8 @@ async function getOnboardingPackage(db, { projectId, role, baseUrl, origin, acto
     role: doc.role,
     role_label: doc.role_label,
     workflow_name: doc.workflow_name,
+    workflow_id: doc.workflow_id,
+    workflow_version: doc.workflow_version,
     agent: auth.publicUser(agent),
     key: key
       ? { ...key, masked: `${key.key_prefix}…` }
@@ -735,21 +855,21 @@ function abort(result) {
 // button IS recorded (ticket 46af7899): actorId, the acting admin,
 // is stored as the new key's created_by and shown on the dedicated
 // key page; omitted, the key is recorded without an issuer.
-async function rotateOnboardingKey(db, { projectId, role, actorId, actor }) {
-  const doc = await buildOnboardingDocument(db, { projectId, role });
+async function rotateOnboardingKey(db, { projectId, role, actorId, actor, workflowId, workspaceId }) {
+  const doc = await buildOnboardingDocument(db, { projectId, role, workflowId, workspaceId });
   if (!doc.ok) return doc;
-  const gate = await requireDefaultWorkspaceMembership(db, actor, doc.project.id);
+  const gate = await requireWorkspaceMembership(db, actor, doc.project.id, workspaceId || null);
   if (!gate.ok) return gate;
   try {
     return await db.withTransaction(async (client) => {
-      const { rows: agents } = await client.query(
-        `SELECT * FROM users WHERE kind = 'agent' AND project_id = $1 ORDER BY created_at ASC, id ASC`,
-        [doc.project.id]
-      );
-      // Same oldest-active-wins rule as getOnboardingPackage: a
-      // deactivated agent is skipped even when it is the oldest one
-      // for the role.
-      const agent = agents.find((u) => u.is_active && (u.roles || []).includes(role));
+      // Same agent rule as getOnboardingPackage (oldest active, or
+      // the addressed workflow's slot holder).
+      const agent = await findRoleAgent(client, {
+        projectId: doc.project.id,
+        role,
+        workflowId: workflowId || null,
+        workspaceId: gate.workspace ? gate.workspace.id : null,
+      });
       if (!agent) {
         return { ok: false, status: 404, error: 'agent_not_found', message: `No ${roleLabel(role)} agent exists for this project.` };
       }
@@ -764,7 +884,16 @@ async function rotateOnboardingKey(db, { projectId, role, actorId, actor }) {
         // fewer live keys than it started with.
         if (!revoked.ok) abort(revoked);
       }
-      const created = await auth.createApiKey(client, { userId: agent.id, name: `${agent.username} key`, createdBy: actorId });
+      // The fresh key keeps the scope the rotated key had (ticket
+      // 0dec4b81, S3): an addressed Workspace wins, else the old
+      // key's Workspace, else createApiKey's default-Workspace
+      // scope — rotation never silently widens or moves a key.
+      const scopeWorkspaceId = workspaceId
+        || (activeKeys[0] && activeKeys[0].workspace_id)
+        || undefined;
+      const created = await auth.createApiKey(client, {
+        userId: agent.id, name: `${agent.username} key`, createdBy: actorId, workspaceId: scopeWorkspaceId,
+      });
       // A failed create must abort, not return: returning would
       // commit the revoke above and leave the agent keyless.
       if (!created.ok) abort(created);
@@ -802,7 +931,7 @@ function getOperatingRules() {
 // a key, not the full key, not a masked prefix, not a hash. A
 // caller with no project assignment, or asking for another project
 // or a role it does not hold, is 403 out_of_scope.
-async function getOwnOnboardingPackage(db, { actor, actorContext, projectId, role, baseUrl, origin }) {
+async function getOwnOnboardingPackage(db, { actor, actorContext, projectId, role, baseUrl, origin, workflowId }) {
   const actorRoles = (actor && actor.roles) || [];
   if (!actor || !actor.project_id || actor.project_id !== projectId || !actorRoles.includes(role)) {
     return { ok: false, status: 403, error: 'out_of_scope', message: 'You can only read your own onboarding package: your assigned project and a role you hold.' };
@@ -816,7 +945,12 @@ async function getOwnOnboardingPackage(db, { actor, actorContext, projectId, rol
   if (actorContext && !workspaces.actorProjectIds(actorContext).has(projectId)) {
     return { ok: false, status: 403, error: 'out_of_scope', message: 'You can only read your own onboarding package: your assigned project and a role you hold.' };
   }
-  const result = await getOnboardingPackage(db, { projectId, role, baseUrl, origin });
+  // A scoped key reads its own Workspace's pins (ticket 0dec4b81,
+  // S3); workflowId addresses one included workflow's document.
+  const workspaceId = actorContext && actorContext.key_workspace_id
+    ? actorContext.key_workspace_id
+    : undefined;
+  const result = await getOnboardingPackage(db, { projectId, role, baseUrl, origin, workflowId, workspaceId });
   if (!result.ok) return result;
   const { key: _key, ...pkg } = result;
   return pkg;
@@ -831,6 +965,7 @@ module.exports = {
   ownedStates,
   nextSteps,
   computePackageVersion,
+  loadPackageDefinitions,
   computeOnboardingVersion,
   getSyncRow,
   recordSyncVersion,

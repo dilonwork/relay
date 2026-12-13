@@ -31,6 +31,8 @@ class FakeDb {
     this.workspaces = [];
     this.workspaceMembers = [];
     this.workspaceRoleAssignments = [];
+    this.workflowVersions = [];
+    this.workspacePins = [];
     this.documents = [];
   }
 
@@ -356,6 +358,113 @@ class FakeDb {
       }
       return { rows: [] };
     }
+
+    // S3 (ticket 0dec4b81): included workflows, published versions,
+    // Workspace pins, member users.
+    if (sql.startsWith('SELECT wf.* FROM workflows wf JOIN projects p')) {
+      const p = this.projects.find((x) => x.id === params[0]);
+      if (!p) return { rows: [] };
+      const rows = this.workflows.filter((w) => w.project_id === p.id || w.id === p.workflow_id);
+      return { rows: rows.map((w) => ({ ...w })) };
+    }
+    if (sql.startsWith('INSERT INTO workflow_versions')) {
+      const row = {
+        id: `wv-${++this.seq}`, workflow_id: params[0], version: params[1],
+        definition: JSON.parse(params[2]), published_at: new Date().toISOString(), published_by: params[3],
+      };
+      this.workflowVersions.push(row);
+      return { rows: [{ ...row }] };
+    }
+    if (sql.startsWith('SELECT * FROM workflow_versions WHERE workflow_id = $1 ORDER BY version DESC')) {
+      const rows = this.workflowVersions.filter((v) => v.workflow_id === params[0])
+        .sort((a, b) => b.version - a.version);
+      return { rows: rows.slice(0, 1).map((r) => ({ ...r })) };
+    }
+    if (sql.startsWith('SELECT * FROM workflow_versions WHERE workflow_id = $1 ORDER BY version ASC')) {
+      const rows = this.workflowVersions.filter((v) => v.workflow_id === params[0])
+        .sort((a, b) => a.version - b.version);
+      return { rows: rows.map((r) => ({ ...r })) };
+    }
+    if (sql.startsWith('SELECT * FROM workflow_versions WHERE id = ANY($1)')) {
+      return { rows: this.workflowVersions.filter((v) => params[0].includes(v.id)).map((r) => ({ ...r })) };
+    }
+    if (sql.startsWith('SELECT * FROM workflow_versions WHERE id = $1')) {
+      const v = this.workflowVersions.find((x) => x.id === params[0]);
+      return { rows: v ? [{ ...v }] : [] };
+    }
+    if (sql.startsWith('INSERT INTO workspace_workflow_pins')) {
+      const existing = this.workspacePins.find(
+        (p) => p.workspace_id === params[0] && p.workflow_id === params[1]
+      );
+      if (existing) {
+        if (sql.includes('DO UPDATE')) {
+          existing.workflow_version_id = params[2];
+          existing.updated_at = new Date().toISOString();
+          return { rows: [{ ...existing }] };
+        }
+        return { rows: [] };
+      }
+      const row = {
+        workspace_id: params[0], workflow_id: params[1], workflow_version_id: params[2],
+        created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+      };
+      this.workspacePins.push(row);
+      return { rows: [{ ...row }] };
+    }
+    if (sql.startsWith('SELECT * FROM workspace_workflow_pins WHERE workspace_id = $1 AND workflow_id = $2')) {
+      const pin = this.workspacePins.find(
+        (p) => p.workspace_id === params[0] && p.workflow_id === params[1]
+      );
+      return { rows: pin ? [{ ...pin }] : [] };
+    }
+    if (sql.startsWith('SELECT * FROM workspace_workflow_pins WHERE workspace_id = $1')) {
+      return { rows: this.workspacePins.filter((p) => p.workspace_id === params[0]).map((r) => ({ ...r })) };
+    }
+    if (sql.startsWith('SELECT * FROM workspaces WHERE project_id = $1')) {
+      return { rows: this.workspaces.filter((w) => w.project_id === params[0]).map((w) => ({ ...w })) };
+    }
+    if (sql.startsWith('SELECT u.* FROM users u JOIN workspace_members m')) {
+      const ids = this.workspaceMembers.filter((m) => m.workspace_id === params[0]).map((m) => m.user_id);
+      return { rows: this.users.filter((u) => ids.includes(u.id)).map((u) => ({ ...u })) };
+    }
+
+    if (sql.startsWith('SELECT * FROM workspace_role_assignments WHERE workspace_id = $1 AND workflow_id = $2 AND role = $3')) {
+      return { rows: this.workspaceRoleAssignments.filter(
+        (a) => a.workspace_id === params[0] && a.workflow_id === params[1] && a.role === params[2]
+      ).map((a) => ({ ...a })) };
+    }
+    if (sql.startsWith('SELECT * FROM workspace_role_assignments WHERE workspace_id = $1 AND workflow_id = $2')) {
+      return { rows: this.workspaceRoleAssignments.filter(
+        (a) => a.workspace_id === params[0] && a.workflow_id === params[1]
+      ).map((a) => ({ ...a })) };
+    }
+    if (sql.startsWith('SELECT * FROM workspace_role_assignments WHERE workspace_id = $1')) {
+      return { rows: this.workspaceRoleAssignments.filter(
+        (a) => a.workspace_id === params[0]
+      ).map((a) => ({ ...a })) };
+    }
+
+    if (sql.startsWith('INSERT INTO workflows')) {
+      const row = {
+        id: `test-workflow-${++this.seq}`, name: params[0], project_id: params[1],
+        roles: JSON.parse(params[2]), states: JSON.parse(params[3]),
+        transitions: JSON.parse(params[4]), created_by: params[5],
+        created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+      };
+      this.workflows.push(row);
+      return { rows: [{ ...row }] };
+    }
+    if (sql.startsWith('UPDATE workflows SET name = $1, project_id = $2')) {
+      const w = this.workflows.find((x) => x.id === params[5]);
+      if (!w) return { rows: [] };
+      w.name = params[0];
+      w.project_id = params[1];
+      w.roles = JSON.parse(params[2]);
+      w.states = JSON.parse(params[3]);
+      w.transitions = JSON.parse(params[4]);
+      w.updated_at = new Date().toISOString();
+      return { rows: [{ ...w }] };
+    }
     throw new Error(`FakeDb: unhandled query: ${sql}`);
   }
 
@@ -368,6 +477,8 @@ class FakeDb {
       workspaces: this.workspaces,
       workspaceMembers: this.workspaceMembers,
       workspaceRoleAssignments: this.workspaceRoleAssignments,
+      workflowVersions: this.workflowVersions,
+      workspacePins: this.workspacePins,
       workflows: this.workflows,
       documents: this.documents,
     });
@@ -382,6 +493,8 @@ class FakeDb {
       this.workspaces = restored.workspaces;
       this.workspaceMembers = restored.workspaceMembers;
       this.workspaceRoleAssignments = restored.workspaceRoleAssignments;
+      this.workflowVersions = restored.workflowVersions;
+      this.workspacePins = restored.workspacePins;
       this.workflows = restored.workflows;
       this.documents = restored.documents;
       throw err;
@@ -1571,6 +1684,183 @@ async function main() {
     });
     assert.equal(noop.ok, true, JSON.stringify(noop));
     assert.deepEqual([noop.ticket.project_id, noop.ticket.workspace_id], [null, null]);
+  });
+
+
+  // ---- S3 multi-workflow provisioning (ticket 0dec4b81) ----
+  const s3TopicDef = {
+    roles: {
+      scanning: { role: 'worker', responsibilities: 'Scan.' },
+      decision: { role: 'pm', responsibilities: 'Decide.' },
+      feedback: { role: null, responsibilities: 'Done.' },
+    },
+    states: [
+      { code: 'scanning', label: 'Scanning', is_start: true, is_terminal: false },
+      { code: 'decision', label: 'Decision', is_start: false, is_terminal: false },
+      { code: 'feedback', label: 'Feedback', is_start: false, is_terminal: true },
+    ],
+    transitions: [
+      { from: 'scanning', to: 'decision', role: 'worker', kind: 'forward', requiresReason: false, requiresHandoff: false },
+      { from: 'decision', to: 'feedback', role: 'pm', kind: 'forward', requiresReason: false, requiresHandoff: false },
+    ],
+  };
+
+  await ok('S3: a workflow added to an external Project provisions its own slot agents and scoped keys; no cross-grant (ticket 0dec4b81)', async () => {
+    const db = new FakeDb();
+    db.seedActor('admin-1', ['admin']);
+    const flow = db.seedGlobalWorkflow();
+    const created = await projects.createProject(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], name: 'YouTube', description: '',
+      type: 'external', workflowId: flow.id,
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    const project = created.project;
+    const workspace = db.workspaces.find((w) => w.project_id === project.id);
+    // Creation agents hold the chosen workflow's slot only.
+    assert.ok(db.workspaceRoleAssignments.length > 0);
+    assert.ok(db.workspaceRoleAssignments.every((a) => a.workflow_id === flow.id));
+    const pmAgent = created.agents.find((a) => a.user.roles.includes('pm'));
+    // Add a second workflow (the route then calls
+    // provisionWorkflowAgents; here the service pair is exercised).
+    const topic = await workflows.createWorkflow(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], name: 'Topic Selection',
+      projectId: project.id, ...s3TopicDef,
+    });
+    assert.equal(topic.ok, true, JSON.stringify(topic));
+    const provisioned = await projects.provisionWorkflowAgents(db, {
+      projectId: project.id, workflowId: topic.workflow.id, actorId: 'admin-1',
+    });
+    assert.equal(provisioned.ok, true, JSON.stringify(provisioned));
+    assert.deepEqual(
+      provisioned.agents.map((a) => a.user.roles[0]).sort(), ['pm', 'worker'],
+      'one agent per flow role of the new workflow',
+    );
+    const topicPm = provisioned.agents.find((a) => a.user.roles.includes('pm'));
+    assert.notEqual(topicPm.user.id, pmAgent.user.id, 'a different PM per workflow');
+    assert.ok(topicPm.key, 'fresh key shown once');
+    const topicKey = db.apiKeys.find((k) => k.user_id === topicPm.user.id);
+    assert.equal(topicKey.workspace_id, workspace.id, 'key scoped to the Workspace');
+    assert.ok(topicPm.onboarding.markdown.includes('Topic Selection'));
+    assert.equal(topicPm.onboarding.chat_room, 'YouTube Topic Selection PM');
+    // The original PM gained no topic slot.
+    assert.equal(
+      db.workspaceRoleAssignments.filter(
+        (a) => a.user_id === pmAgent.user.id && a.workflow_id === topic.workflow.id
+      ).length, 0,
+    );
+    // Idempotent: a second call provisions nothing.
+    const again = await projects.provisionWorkflowAgents(db, {
+      projectId: project.id, workflowId: topic.workflow.id, actorId: 'admin-1',
+    });
+    assert.deepEqual(again.agents, []);
+  });
+
+  await ok('S3: provisionWorkflowAgents is a no-op for internal projects (ticket 0dec4b81)', async () => {
+    const db = new FakeDb();
+    db.seedActor('admin-1', ['admin']);
+    const created = await projects.createProject(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], name: 'Relay', description: '', type: 'internal',
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    const topic = await workflows.createWorkflow(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], name: 'Topic Selection',
+      projectId: created.project.id, ...s3TopicDef,
+    });
+    assert.equal(topic.ok, true, JSON.stringify(topic));
+    const provisioned = await projects.provisionWorkflowAgents(db, {
+      projectId: created.project.id, workflowId: topic.workflow.id, actorId: 'admin-1',
+    });
+    assert.deepEqual([provisioned.ok, provisioned.agents], [true, []]);
+  });
+
+  await ok('S3: flipping a multi-workflow Project to external provisions every missing slot (ticket 0dec4b81)', async () => {
+    const db = new FakeDb();
+    db.seedActor('admin-1', ['admin']);
+    const created = await projects.createProject(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], name: 'YouTube', description: '', type: 'internal',
+    });
+    const project = created.project;
+    const topic = await workflows.createWorkflow(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], name: 'Topic Selection',
+      projectId: project.id, ...s3TopicDef,
+    });
+    assert.equal(topic.ok, true, JSON.stringify(topic));
+    const prod = await workflows.createWorkflow(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], name: 'Video Production',
+      projectId: project.id,
+      roles: {
+        topic_selection: { role: 'pm', responsibilities: 'Confirm.' },
+        script: { role: 'engineer', responsibilities: 'Write.' },
+        published: { role: null, responsibilities: 'Done.' },
+      },
+      states: [
+        { code: 'topic_selection', label: 'Topic selection', is_start: true, is_terminal: false },
+        { code: 'script', label: 'Script', is_start: false, is_terminal: false },
+        { code: 'published', label: 'Published', is_start: false, is_terminal: true },
+      ],
+      transitions: [
+        { from: 'topic_selection', to: 'script', role: 'pm', kind: 'forward', requiresReason: false, requiresHandoff: false },
+        { from: 'script', to: 'published', role: 'engineer', kind: 'forward', requiresReason: false, requiresHandoff: false },
+      ],
+    });
+    assert.equal(prod.ok, true, JSON.stringify(prod));
+    const flipped = await projects.updateProjectType(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: project.id, type: 'external',
+    });
+    assert.equal(flipped.ok, true, JSON.stringify(flipped));
+    // Slots: topic worker + topic pm + prod pm + prod engineer.
+    assert.equal(flipped.agents.length, 4, JSON.stringify(flipped.agents.map((a) => a.user.username)));
+    const pms = flipped.agents.filter((a) => a.user.roles.includes('pm'));
+    assert.equal(pms.length, 2, 'one PM agent per workflow');
+    assert.notEqual(pms[0].user.id, pms[1].user.id);
+    assert.deepEqual(pms.map((a) => a.workflow_id).sort(), [prod.workflow.id, topic.workflow.id].sort());
+    // Re-flip provisions nothing new.
+    await projects.updateProjectType(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: project.id, type: 'internal',
+    });
+    const back = await projects.updateProjectType(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: project.id, type: 'external',
+    });
+    assert.deepEqual(back.agents, []);
+  });
+
+  await ok('S3: workflow-addressed pre-provisioning is per slot, not per role (ticket 0dec4b81)', async () => {
+    const db = new FakeDb();
+    db.seedActor('admin-1', ['admin']);
+    const flow = db.seedGlobalWorkflow();
+    const created = await projects.createProject(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], name: 'YouTube', description: '',
+      type: 'external', workflowId: flow.id,
+    });
+    const project = created.project;
+    const topic = await workflows.createWorkflow(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], name: 'Topic Selection',
+      projectId: project.id, ...s3TopicDef,
+    });
+    assert.equal(topic.ok, true, JSON.stringify(topic));
+    // A PM agent exists (chosen workflow) — the topic PM slot is
+    // still free and pre-provisionable.
+    const provisioned = await projects.preprovisionProjectAgent(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: project.id,
+      role: 'pm', workflowId: topic.workflow.id,
+    });
+    assert.equal(provisioned.ok, true, JSON.stringify(provisioned));
+    assert.equal(provisioned.workflow_id, topic.workflow.id);
+    const duplicate = await projects.preprovisionProjectAgent(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: project.id,
+      role: 'pm', workflowId: topic.workflow.id,
+    });
+    assert.deepEqual([duplicate.ok, duplicate.status, duplicate.error], [false, 409, 'username_taken']);
+    const wrongRole = await projects.preprovisionProjectAgent(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: project.id,
+      role: 'engineer', workflowId: topic.workflow.id,
+    });
+    assert.deepEqual([wrongRole.ok, wrongRole.status, wrongRole.error], [false, 404, 'agent_not_found']);
+    const notIncluded = await projects.preprovisionProjectAgent(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: project.id,
+      role: 'pm', workflowId: 'no-such-workflow',
+    });
+    assert.deepEqual([notIncluded.ok, notIncluded.status, notIncluded.error], [false, 404, 'workflow_not_found']);
   });
 
   console.log(`\n${passed} project service tests passed.`);
