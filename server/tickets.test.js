@@ -3907,6 +3907,149 @@ async function main() {
     assert.equal(db.tickets.filter((t) => t.title === 'Production').length, 0, 'nothing created by refused handoffs');
   });
 
+  // Simulated zero-basis acceptance (ticket 96e7d046): a fresh
+  // partner team following ONLY the onboarding package instructions
+  // — PM creates with an explicit workflow_id, the worker reads its
+  // queue, claims and transitions as two separate verified steps,
+  // clarification goes back with a reason, and the handoff files
+  // the linked production ticket. Each step asserts the exact
+  // behavior the package promises.
+  await ok('zero-basis acceptance: package-only partner operates end to end (ticket 96e7d046)', async () => {
+    const db = new FakeDb();
+    db.projects.push({
+      id: 'proj-yt', name: 'YouTube', description: '', type: 'external', workflow_id: null,
+      archived_at: null, merged_into_project_id: null,
+    });
+    db.seedWorkspace({ id: 'ws-partner', project_id: 'proj-yt', is_default: false, name: 'Partner Team' });
+    const topicWf = db.seedCustomWorkflow({
+      name: 'Topic Selection',
+      states: [
+        { code: 'scanning', is_start: true, is_terminal: false },
+        { code: 'scoring', is_start: false, is_terminal: false },
+        { code: 'needs_clarification', is_start: false, is_terminal: false },
+        { code: 'handoff', is_start: false, is_terminal: false },
+        { code: 'feedback', is_start: false, is_terminal: true },
+      ],
+      transitions: [
+        { from: 'scanning', to: 'scoring', role: 'worker' },
+        { from: 'scanning', to: 'needs_clarification', role: 'worker', requiresReason: true },
+        { from: 'needs_clarification', to: 'scanning', role: 'pm' },
+        { from: 'scoring', to: 'handoff', role: 'pm' },
+        { from: 'handoff', to: 'feedback', role: 'pm' },
+      ],
+      roles: {
+        scanning: { role: 'worker', responsibilities: 'Scan' },
+        scoring: { role: 'planner', responsibilities: 'Score' },
+        needs_clarification: { role: 'pm', responsibilities: 'Ask the human owner' },
+        handoff: { role: 'pm', responsibilities: 'Open the production ticket' },
+        feedback: { role: null, responsibilities: 'Done' },
+      },
+    }, 'proj-yt');
+    const prodWf = db.seedCustomWorkflow({
+      name: 'Video Production',
+      states: [
+        { code: 'topic_selection', is_start: true, is_terminal: false },
+        { code: 'published', is_start: false, is_terminal: true },
+      ],
+      transitions: [{ from: 'topic_selection', to: 'published', role: 'pm' }],
+      roles: {
+        topic_selection: { role: 'pm', responsibilities: 'Confirm topic' },
+        published: { role: null, responsibilities: 'Done' },
+      },
+    }, 'proj-yt');
+    const slot = (userId, workflowId, role) => s2Actor({
+      userId, memberOf: ['ws-partner'], authType: 'api_key', keyWorkspaceId: 'ws-partner',
+      assignments: [{ workspace_id: 'ws-partner', workflow_id: workflowId, role }],
+    });
+    db.workspaceRoleAssignments.push(
+      { workspace_id: 'ws-partner', workflow_id: topicWf.id, user_id: 'pm-topic', role: 'pm' },
+      { workspace_id: 'ws-partner', workflow_id: topicWf.id, user_id: 'worker-1', role: 'worker' },
+      { workspace_id: 'ws-partner', workflow_id: prodWf.id, user_id: 'pm-prod', role: 'pm' },
+    );
+    const topicPm = slot('pm-topic', topicWf.id, 'pm');
+    const worker = slot('worker-1', topicWf.id, 'worker');
+    const prodPm = slot('pm-prod', prodWf.id, 'pm');
+
+    // PM creates: multi-workflow without workflow_id is refused
+    // exactly as the package says; explicit workflow_id succeeds.
+    const ambiguous = await tickets.createTicket(db, {
+      actorId: 'pm-topic', actorRoles: ['pm'], title: 'Scan topics', description: 'Goal.',
+      projectId: 'proj-yt', workspaceId: 'ws-partner', actor: topicPm,
+    });
+    assert.deepEqual([ambiguous.ok, ambiguous.status, ambiguous.error], [false, 400, 'ambiguous_workflow']);
+    const filed = await tickets.createTicket(db, {
+      actorId: 'pm-topic', actorRoles: ['pm'], title: 'Scan topics', description: 'Goal.',
+      projectId: 'proj-yt', workflowId: topicWf.id, workspaceId: 'ws-partner', actor: topicPm,
+    });
+    assert.equal(filed.ok, true, JSON.stringify(filed));
+    assert.equal(filed.ticket.status, 'scanning');
+    assert.equal(filed.ticket.workspace_id, 'ws-partner');
+
+    // Worker queue shows it; claim is step one and does not move
+    // the ticket; the assignee is verified before transitioning.
+    const queue = await tickets.listClaimable(db, ['worker'], null, 'proj-yt', worker);
+    assert.deepEqual(queue.map((q) => q.id), [filed.ticket.id], 'worker queue lists the scanning ticket');
+    const claimed = await tickets.claimTicket(db, filed.ticket.id, {
+      actorId: 'worker-1', actorRoles: ['worker'], actor: worker,
+    });
+    assert.equal(claimed.ok, true, JSON.stringify(claimed));
+    assert.equal(claimed.ticket.assignee_id, 'worker-1');
+    assert.equal(claimed.ticket.status, 'scanning', 'claim never moves the ticket');
+    // A second claim by the PM slot stops at already_assigned /
+    // wrong_role — the package rule is stop, never transition.
+    const second = await tickets.claimTicket(db, filed.ticket.id, {
+      actorId: 'pm-topic', actorRoles: ['pm'], actor: topicPm,
+    });
+    assert.equal(second.ok, false, 'second claim refused');
+
+    // Unclear spec: back for clarification with a reason; the PM
+    // (who takes it to the human owner) returns it to scanning.
+    const clarify = await tickets.transitionTicket(db, filed.ticket.id, {
+      actorId: 'worker-1', actorRoles: ['worker'], toStatus: 'needs_clarification',
+      reason: 'Which audience?', actor: worker,
+    });
+    assert.equal(clarify.ok, true, JSON.stringify(clarify));
+    const resumed = await tickets.transitionTicket(db, filed.ticket.id, {
+      actorId: 'pm-topic', actorRoles: ['pm'], toStatus: 'scanning',
+      reason: 'Owner answered: beginners.', actor: topicPm,
+    });
+    assert.equal(resumed.ok, true, JSON.stringify(resumed));
+
+    // Worker finishes scanning and hands onward with a note.
+    const scored = await tickets.transitionTicket(db, filed.ticket.id, {
+      actorId: 'worker-1', actorRoles: ['worker'], toStatus: 'scoring',
+      handoff: 'Three candidates attached.', actor: worker,
+    });
+    assert.equal(scored.ok, true, JSON.stringify(scored));
+
+    // Handoff: unlinked cross-workflow create is 403; the linked
+    // create lands in the same Workspace; the production PM owns it.
+    const unlinked = await tickets.createTicket(db, {
+      actorId: 'pm-topic', actorRoles: ['pm'], title: 'Produce', description: 'Goal.',
+      projectId: 'proj-yt', workflowId: prodWf.id, workspaceId: 'ws-partner', actor: topicPm,
+    });
+    assert.deepEqual([unlinked.ok, unlinked.status, unlinked.error], [false, 403, 'wrong_role']);
+    const handoff = await tickets.createTicket(db, {
+      actorId: 'pm-topic', actorRoles: ['pm'], title: 'Produce', description: 'Goal.',
+      projectId: 'proj-yt', workflowId: prodWf.id, workspaceId: 'ws-partner',
+      handoffFromTicketId: filed.ticket.id, actor: topicPm,
+    });
+    assert.equal(handoff.ok, true, JSON.stringify(handoff));
+    assert.equal(handoff.ticket.handoff_from_ticket_id, filed.ticket.id);
+    const prodClaim = await tickets.claimTicket(db, handoff.ticket.id, {
+      actorId: 'pm-prod', actorRoles: ['pm'], actor: prodPm,
+    });
+    assert.equal(prodClaim.ok, true, JSON.stringify(prodClaim));
+    // Status report: both tickets readable with history by their
+    // owners, invisible to a foreign Workspace actor (404 shape).
+    const foreign = s2Actor({ userId: 'outsider', memberOf: ['ws-elsewhere'], authType: 'api_key', keyWorkspaceId: 'ws-elsewhere' });
+    const seen = await tickets.getTicketDetail(db, handoff.ticket.id, {
+      actorId: 'outsider', actorRoles: ['pm'], actor: foreign,
+    });
+    assert.equal(seen.ok, false, 'foreign Workspace ticket is invisible');
+    assert.equal(seen.status, 404);
+  });
+
   console.log(`\n${passed} ticket service tests passed.`);
 }
 

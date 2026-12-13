@@ -376,6 +376,16 @@ class FakeDb {
       );
       return { rows: [] };
     }
+    // Key authentication (ticket 96e7d046 acceptance): resolve a
+    // package key to its agent exactly as the live auth path does.
+    if (sql.startsWith('SELECT * FROM api_keys WHERE key_prefix = $1 AND revoked_at IS NULL')) {
+      return { rows: this.apiKeys.filter((k) => k.key_prefix === params[0] && !k.revoked_at).map((k) => ({ ...k })) };
+    }
+    if (sql.startsWith('UPDATE api_keys SET last_used_at')) {
+      const k = this.apiKeys.find((x) => x.id === params[0]);
+      if (k) k.last_used_at = new Date().toISOString();
+      return { rows: [] };
+    }
     if (sql.startsWith('SELECT * FROM api_keys WHERE workspace_id = $1')) {
       return { rows: this.apiKeys.filter((k) => k.workspace_id === params[0]).map((k) => ({ ...k })) };
     }
@@ -1480,6 +1490,50 @@ async function main() {
     for (const slot of result.provisioned) {
       assert.ok(!JSON.stringify(detail.keys).includes(slot.key), 'detail never re-serves a full key');
     }
+  });
+
+  // Simulated zero-basis acceptance (ticket 96e7d046): provision a
+  // fresh partner Workspace, then act as the partner Muse holding
+  // ONLY package_markdown — parse the base URL, usernames, chat
+  // rooms and keys out of it, verify each key authenticates as its
+  // slot, and confirm the isolation the package promises.
+  await ok('zero-basis acceptance: package alone sets up a working partner team (ticket 96e7d046)', async () => {
+    const { db, ws, defaultWs } = await s6Seed();
+    const result = await provision(db, ws, s4Actor(db, 'joiner'));
+    assert.equal(result.ok, true, JSON.stringify(result));
+    const pkg = result.package_markdown;
+
+    // The package teaches setup before it lists any key.
+    assert.ok(pkg.indexOf('Start here — setup for a fresh Muse') < pkg.indexOf('## Provisioned agents'),
+      'setup guide precedes the keys');
+    assert.ok(pkg.includes('**Base URL:** http://relay.test'), 'package names the base URL');
+    assert.ok(pkg.includes('install -m 600'), 'key-file storage step present');
+    assert.ok(pkg.includes('relay-helper.sh'), 'helper script present');
+    assert.ok(pkg.includes('two separate verified steps'), 'claim/transition discipline present');
+    assert.ok(pkg.includes('checks the queues hourly'), 'duty loop present');
+    assert.ok(pkg.includes('Workspace isolation is absolute'), 'isolation expectations present');
+
+    // Parse slots from the package text alone: username + key.
+    const parsed = [...pkg.matchAll(/- \*\*Username:\*\* (\S+)[\s\S]*?- \*\*API key \(shown once\):\*\* (\S+)/g)]
+      .map((m) => ({ username: m[1], key: m[2] }));
+    assert.equal(parsed.length, 9, 'nine slots parse out of the package');
+    const auth = require('./auth.js');
+    for (const slot of parsed) {
+      assert.ok(pkg.includes(`~/.relay-${slot.username}-api-key`), `key file named for ${slot.username}`);
+      const record = await auth.authenticateApiKeyRecord(db, slot.key);
+      assert.ok(record, `key from the package authenticates: ${slot.username}`);
+      assert.equal(record.user.username, slot.username, 'key belongs to its slot agent');
+      assert.equal(record.keyWorkspaceId, ws.id, 'key scoped to the partner Workspace');
+      // Isolation as promised: the partner key sees its Workspace
+      // only, never the default Workspace of the same Project.
+      const actor = await workspaces.resolveActorContext(db, record.user, record.keyWorkspaceId, 'api_key');
+      const visible = workspaces.visibleWorkspaceIds(actor);
+      assert.ok(visible.has(ws.id), 'partner Workspace visible');
+      assert.ok(!visible.has(defaultWs.id), 'default Workspace invisible to the partner key');
+    }
+    // Both PM chats are named distinctly in the setup map.
+    assert.ok(pkg.includes('YouTube Topic Selection PM'), 'topic PM chat named');
+    assert.ok(pkg.includes('YouTube Video Production PM'), 'production PM chat named');
   });
 
   await ok('S6: gate order — foreign 404, api_key 403 session_required, plain member 403 wrong_role (ticket 9f8086c9)', async () => {
