@@ -626,8 +626,16 @@ async function buildProjectPromptBundle(db, { projectId, baseUrl, origin }) {
 // are members of every default Workspace, so Dylan's flow is
 // unchanged; a non-member admin gets the same 404 as a nonexistent
 // Project. No actor (internal callers, pre-S2 tests) skips the gate.
+// A degraded actor (Workspace tables missing, the S1 migration
+// window) fails closed with the same explicit 404: membership is
+// unknown and the lookup would throw, and an admin package / key
+// rotation is not a duty path that must survive the window —
+// never a 500 (design doc ch. 46).
 async function requireDefaultWorkspaceMembership(db, actor, projectId) {
   if (!actor) return { ok: true };
+  if (actor.degraded) {
+    return { ok: false, status: 404, error: 'project_not_found', message: 'Project not found.' };
+  }
   const workspace = await workspaces.defaultWorkspaceForProject(db, projectId);
   if (!workspace || !workspaces.visibleWorkspaceIds(actor).has(workspace.id)) {
     return { ok: false, status: 404, error: 'project_not_found', message: 'Project not found.' };

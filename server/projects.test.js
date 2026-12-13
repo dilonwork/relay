@@ -31,20 +31,30 @@ class FakeDb {
     this.workspaces = [];
     this.workspaceMembers = [];
     this.workspaceRoleAssignments = [];
+    this.documents = [];
   }
 
   _norm(sql) {
     return sql.replace(/\s+/g, ' ').trim();
   }
 
-  seedTicket(id, projectId, workspaceId) {
+  seedTicket(id, projectId, workspaceId, workflowId) {
     const t = {
       id,
       project_id: projectId === undefined ? null : projectId,
       workspace_id: workspaceId === undefined ? null : workspaceId,
+      workflow_id: workflowId === undefined ? null : workflowId,
     };
     this.tickets.push(t);
     return t;
+  }
+
+  // Seed a document for the assignTicketProject linked-document
+  // consistency check (ticket fdc8d948, S2).
+  seedDocument({ id, project_id = null, workspace_id = null, implementation_ticket_id = null, parent_document_id = null }) {
+    const row = { id, project_id, workspace_id, implementation_ticket_id, parent_document_id };
+    this.documents.push(row);
+    return row;
   }
 
   seedUser(username) {
@@ -322,6 +332,30 @@ class FakeDb {
     if (sql.startsWith('SELECT workspace_id, workflow_id, role FROM workspace_role_assignments')) {
       return { rows: this.workspaceRoleAssignments.filter((a) => a.user_id === params[0]).map((a) => ({ ...a })) };
     }
+    if (sql.startsWith('SELECT role FROM workspace_role_assignments WHERE workspace_id = $1')) {
+      const rows = this.workspaceRoleAssignments
+        .filter((a) => a.workspace_id === params[0] && a.workflow_id === params[1])
+        .slice(0, 1)
+        .map((a) => ({ role: a.role }));
+      return { rows };
+    }
+    if (sql.startsWith('UPDATE documents SET project_id')) {
+      // Linked-document consistency on assign (ticket fdc8d948, S2):
+      // params are [projectId, workspaceId, ticketId, sourceWorkspaceId];
+      // the prototype linked to the ticket and its attached plans
+      // follow from the source Workspace only.
+      const linkedIds = this.documents
+        .filter((d) => d.implementation_ticket_id === params[2])
+        .map((d) => d.id);
+      for (const d of this.documents) {
+        const inSource = (d.workspace_id || null) === (params[3] || null);
+        if (inSource && (d.implementation_ticket_id === params[2] || linkedIds.includes(d.parent_document_id))) {
+          d.project_id = params[0];
+          d.workspace_id = params[1];
+        }
+      }
+      return { rows: [] };
+    }
     throw new Error(`FakeDb: unhandled query: ${sql}`);
   }
 
@@ -335,6 +369,7 @@ class FakeDb {
       workspaceMembers: this.workspaceMembers,
       workspaceRoleAssignments: this.workspaceRoleAssignments,
       workflows: this.workflows,
+      documents: this.documents,
     });
     try {
       return await fn(this);
@@ -348,6 +383,7 @@ class FakeDb {
       this.workspaceMembers = restored.workspaceMembers;
       this.workspaceRoleAssignments = restored.workspaceRoleAssignments;
       this.workflows = restored.workflows;
+      this.documents = restored.documents;
       throw err;
     }
   }
@@ -1318,10 +1354,10 @@ async function main() {
 
 
   // ---- S2 Workspace enforcement (ticket fdc8d948) ----------------
-  const s2Actor = ({ userId = 'user-1', memberOf = [], keyWorkspaceId = null, authType = 'session' } = {}) => ({
+  const s2Actor = ({ userId = 'user-1', memberOf = [], assignments = [], keyWorkspaceId = null, authType = 'session' } = {}) => ({
     user_id: userId,
     memberships: memberOf.map((id) => ({ workspace_id: id, project_id: 'proj-x', name: 'Default', is_default: true })),
-    role_assignments: [],
+    role_assignments: assignments,
     key_workspace_id: keyWorkspaceId,
     auth_type: authType,
   });
@@ -1377,6 +1413,164 @@ async function main() {
     });
     assert.equal(filed.ok, true, JSON.stringify(filed));
     assert.equal(filed.ticket.workspace_id, wsA.id);
+  });
+
+  await ok('S2: API-key actors cannot create projects — scoped or NULL-scope, internal or external; session unchanged', async () => {
+    const db = new FakeDb();
+    db.seedActor('admin-1', ['admin']);
+    const scopedPmKey = s2Actor({ userId: 'pm-1', memberOf: ['ws-home'], keyWorkspaceId: 'ws-home', authType: 'api_key' });
+    const nullScopePmKey = s2Actor({ userId: 'pm-1', memberOf: [], keyWorkspaceId: null, authType: 'api_key' });
+    for (const [actor, type] of [
+      [scopedPmKey, 'internal'],
+      [scopedPmKey, 'external'],
+      [nullScopePmKey, 'internal'],
+      [nullScopePmKey, 'external'],
+    ]) {
+      const denied = await projects.createProject(db, {
+        actorId: 'pm-1', actorRoles: ['pm'], name: `Nope ${type}`, description: '', type, actor,
+      });
+      assert.deepEqual([denied.ok, denied.status, denied.error], [false, 403, 'api_key_cannot_create_project'], type);
+    }
+    // Nothing was minted by the refused creations.
+    assert.equal(db.projects.length, 0, 'no project created');
+    assert.equal(db.workspaces.length, 0, 'no Workspace created');
+    assert.equal(db.apiKeys.length, 0, 'no keys created');
+    assert.equal(db.users.filter((u) => u.kind === 'agent').length, 0, 'no role agents created');
+    // Session PM/Admin creation is unchanged; external keys are
+    // returned to the session actor.
+    const sessionPm = s2Actor({ userId: 'pm-1', memberOf: [] });
+    const internal = await projects.createProject(db, {
+      actorId: 'pm-1', actorRoles: ['pm'], name: 'Session Internal', description: '', actor: sessionPm,
+    });
+    assert.equal(internal.ok, true, JSON.stringify(internal));
+    const sessionAdmin = s2Actor({ userId: 'admin-1', memberOf: [] });
+    const external = await projects.createProject(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], name: 'Session External', description: '', type: 'external', actor: sessionAdmin,
+    });
+    assert.equal(external.ok, true, JSON.stringify(external));
+    assert.ok(external.agents.length > 0, 'role agents provisioned for the session');
+    assert.ok(external.agents.every((a) => a.key), 'fresh keys returned to the session actor');
+  });
+
+  await ok('S2: assignTicketProject gates — source/target pm assignment, no downgrade to legacy, linked documents follow', async () => {
+    const db = new FakeDb();
+    const a = await projects.createProject(db, { actorId: 'pm-1', actorRoles: ['pm'], name: 'Alpha', description: '' });
+    const b = await projects.createProject(db, { actorId: 'pm-1', actorRoles: ['pm'], name: 'Beta', description: '' });
+    const wsA = db.workspaces.find((w) => w.project_id === a.project.id && w.is_default);
+    const wsB = db.workspaces.find((w) => w.project_id === b.project.id && w.is_default);
+    // wf-1 is provisioned into both Workspaces; pm-a holds pm in
+    // both, pm-b is a member of both with no assignment.
+    db.workspaceRoleAssignments.push(
+      { workspace_id: wsA.id, workflow_id: 'wf-1', user_id: 'pm-a', role: 'pm' },
+      { workspace_id: wsB.id, workflow_id: 'wf-1', user_id: 'pm-a', role: 'pm' },
+    );
+    const pmBoth = s2Actor({
+      userId: 'pm-a', memberOf: [wsA.id, wsB.id],
+      assignments: [
+        { workspace_id: wsA.id, workflow_id: 'wf-1', role: 'pm' },
+        { workspace_id: wsB.id, workflow_id: 'wf-1', role: 'pm' },
+      ],
+    });
+    const memberNonPm = s2Actor({ userId: 'pm-b', memberOf: [wsA.id, wsB.id], assignments: [] });
+    db.seedTicket('t-in-a', a.project.id, wsA.id, 'wf-1');
+    db.seedDocument({ id: 'doc-proto', project_id: a.project.id, workspace_id: wsA.id, implementation_ticket_id: 't-in-a' });
+    db.seedDocument({ id: 'doc-plan', project_id: a.project.id, workspace_id: wsA.id, parent_document_id: 'doc-proto' });
+
+    // Member without the pm assignment cannot move the ticket.
+    const byMember = await projects.assignTicketProject(db, {
+      actorId: 'pm-b', actorRoles: ['pm'], ticketId: 't-in-a', projectId: b.project.id, actor: memberNonPm,
+    });
+    assert.deepEqual([byMember.ok, byMember.status, byMember.error], [false, 403, 'wrong_role']);
+    assert.equal(db.tickets.find((t) => t.id === 't-in-a').workspace_id, wsA.id, 'ticket not moved');
+
+    // No downgrade: a scoped ticket cannot go back to uncategorized,
+    // even for its Workspace PM.
+    const downgrade = await projects.assignTicketProject(db, {
+      actorId: 'pm-a', actorRoles: ['pm'], ticketId: 't-in-a', projectId: null, actor: pmBoth,
+    });
+    assert.deepEqual([downgrade.ok, downgrade.status, downgrade.error], [false, 400, 'uncategorized_not_allowed']);
+    assert.equal(db.tickets.find((t) => t.id === 't-in-a').project_id, a.project.id, 'ticket not downgraded');
+
+    // Legitimate PM move between the two Workspaces succeeds;
+    // workspace_id updates and the linked prototype + its plan follow.
+    const moved = await projects.assignTicketProject(db, {
+      actorId: 'pm-a', actorRoles: ['pm'], ticketId: 't-in-a', projectId: b.project.id, actor: pmBoth,
+    });
+    assert.equal(moved.ok, true, JSON.stringify(moved));
+    assert.deepEqual([moved.ticket.project_id, moved.ticket.workspace_id], [b.project.id, wsB.id]);
+    for (const docId of ['doc-proto', 'doc-plan']) {
+      const doc = db.documents.find((d) => d.id === docId);
+      assert.deepEqual([doc.project_id, doc.workspace_id], [b.project.id, wsB.id], `${docId} follows the ticket`);
+    }
+
+    // Moving into a Workspace the actor does not belong to: the
+    // same 404 as a nonexistent Workspace — no existence leak.
+    db.seedTicket('t2-in-a', a.project.id, wsA.id, 'wf-1');
+    const pmAOnly = s2Actor({
+      userId: 'pm-a', memberOf: [wsA.id],
+      assignments: [{ workspace_id: wsA.id, workflow_id: 'wf-1', role: 'pm' }],
+    });
+    const foreign = await projects.assignTicketProject(db, {
+      actorId: 'pm-a', actorRoles: ['pm'], ticketId: 't2-in-a', projectId: b.project.id, actor: pmAOnly,
+    });
+    assert.deepEqual([foreign.ok, foreign.status, foreign.error], [false, 404, 'workspace_not_found']);
+    assert.equal(db.tickets.find((t) => t.id === 't2-in-a').workspace_id, wsA.id, 'ticket not moved');
+
+    // A session admin who is a member may move without a pm
+    // assignment; an admin API key gets no such exception.
+    const sessionAdmin = s2Actor({ userId: 'admin-1', memberOf: [wsA.id, wsB.id], assignments: [] });
+    const byAdmin = await projects.assignTicketProject(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], ticketId: 't2-in-a', projectId: b.project.id, actor: sessionAdmin,
+    });
+    assert.equal(byAdmin.ok, true, JSON.stringify(byAdmin));
+    assert.equal(byAdmin.ticket.workspace_id, wsB.id);
+    db.seedTicket('t3-in-a', a.project.id, wsA.id, 'wf-1');
+    const adminKey = s2Actor({
+      userId: 'admin-1', memberOf: [wsA.id, wsB.id], assignments: [],
+      keyWorkspaceId: wsA.id, authType: 'api_key',
+    });
+    const byAdminKey = await projects.assignTicketProject(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], ticketId: 't3-in-a', projectId: b.project.id, actor: adminKey,
+    });
+    assert.deepEqual([byAdminKey.ok, byAdminKey.status, byAdminKey.error], [false, 403, 'wrong_role']);
+  });
+
+  await ok('S2: legacy ticket moving in requires the target pm assignment; legacy to uncategorized stays a no-op', async () => {
+    const db = new FakeDb();
+    const a = await projects.createProject(db, { actorId: 'pm-1', actorRoles: ['pm'], name: 'Alpha', description: '' });
+    const wsA = db.workspaces.find((w) => w.project_id === a.project.id && w.is_default);
+    db.workspaceRoleAssignments.push(
+      { workspace_id: wsA.id, workflow_id: 'wf-1', user_id: 'pm-a', role: 'pm' },
+    );
+    db.seedTicket('t-legacy', null, null, 'wf-1');
+    db.seedDocument({ id: 'doc-legacy-link', project_id: null, workspace_id: null, implementation_ticket_id: 't-legacy' });
+    const memberNonPm = s2Actor({ userId: 'pm-b', memberOf: [wsA.id], assignments: [] });
+    const denied = await projects.assignTicketProject(db, {
+      actorId: 'pm-b', actorRoles: ['pm'], ticketId: 't-legacy', projectId: a.project.id, actor: memberNonPm,
+    });
+    assert.deepEqual([denied.ok, denied.status, denied.error], [false, 403, 'wrong_role']);
+    assert.equal(db.tickets.find((t) => t.id === 't-legacy').workspace_id, null, 'legacy ticket not filed');
+    // The target Workspace PM files it in; the linked legacy
+    // document follows into the Workspace.
+    const targetPm = s2Actor({
+      userId: 'pm-a', memberOf: [wsA.id],
+      assignments: [{ workspace_id: wsA.id, workflow_id: 'wf-1', role: 'pm' }],
+    });
+    const filed = await projects.assignTicketProject(db, {
+      actorId: 'pm-a', actorRoles: ['pm'], ticketId: 't-legacy', projectId: a.project.id, actor: targetPm,
+    });
+    assert.equal(filed.ok, true, JSON.stringify(filed));
+    assert.deepEqual([filed.ticket.project_id, filed.ticket.workspace_id], [a.project.id, wsA.id]);
+    const doc = db.documents.find((d) => d.id === 'doc-legacy-link');
+    assert.deepEqual([doc.project_id, doc.workspace_id], [a.project.id, wsA.id], 'linked document follows');
+    // A legacy ticket assigned to uncategorized is unchanged (it is
+    // already legacy; only scoped tickets cannot downgrade).
+    db.seedTicket('t-legacy-2', null, null, 'wf-1');
+    const noop = await projects.assignTicketProject(db, {
+      actorId: 'pm-a', actorRoles: ['pm'], ticketId: 't-legacy-2', projectId: null, actor: targetPm,
+    });
+    assert.equal(noop.ok, true, JSON.stringify(noop));
+    assert.deepEqual([noop.ticket.project_id, noop.ticket.workspace_id], [null, null]);
   });
 
   console.log(`\n${passed} project service tests passed.`);

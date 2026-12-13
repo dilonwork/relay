@@ -97,8 +97,8 @@ class FakeDb {
       const p = this.projects.find((x) => x.id === params[0]);
       return { rows: p ? [{ ...p }] : [] };
     }
-    if (sql === 'SELECT id, status FROM tickets WHERE id = ANY($1)') {
-      return { rows: this.tickets.filter((t) => params[0].includes(t.id)).map((t) => ({ id: t.id, status: t.status })) };
+    if (sql === 'SELECT id, status, workspace_id FROM tickets WHERE id = ANY($1)') {
+      return { rows: this.tickets.filter((t) => params[0].includes(t.id)).map((t) => ({ id: t.id, status: t.status, workspace_id: t.workspace_id || null })) };
     }
     if (sql === 'SELECT status, workflow_id, assignee_id, workspace_id FROM tickets WHERE project_id = $1') {
       return {
@@ -140,11 +140,11 @@ class FakeDb {
       this.categories.push(row);
       return { rows: [{ ...row }] };
     }
-    if (sql === 'SELECT id, parent_document_id, title FROM documents WHERE parent_document_id = ANY($1) ORDER BY created_at ASC, id ASC') {
+    if (sql === 'SELECT id, parent_document_id, title, workspace_id FROM documents WHERE parent_document_id = ANY($1) ORDER BY created_at ASC, id ASC') {
       const rows = this.documents
         .filter((d) => params[0].includes(d.parent_document_id))
         .sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : a.id < b.id ? -1 : 1))
-        .map((d) => ({ id: d.id, parent_document_id: d.parent_document_id, title: d.title }));
+        .map((d) => ({ id: d.id, parent_document_id: d.parent_document_id, title: d.title, workspace_id: d.workspace_id || null }));
       return { rows };
     }
     if (sql === 'SELECT * FROM documents WHERE category_id = $1 AND project_id = $2 AND parent_document_id IS NULL ORDER BY created_at ASC, id ASC') {
@@ -1075,6 +1075,53 @@ async function main() {
     });
     assert.equal(filed.ok, true, JSON.stringify(filed));
     assert.equal(filed.document.workspace_id, 'ws-b');
+  });
+
+  await ok('S2: document extras never leak across Workspaces — attached plan and implementation badge filter by actor', async () => {
+    const db = new FakeDb();
+    // Two Workspaces under one Project: a parent prototype in ws-a
+    // with a child plan explicitly filed into ws-b, and a linked
+    // implementation ticket sitting in ws-b.
+    db.seedWorkspace({ id: 'ws-a', project_id: 'proj-1' });
+    db.seedWorkspace({ id: 'ws-b', project_id: 'proj-1', is_default: false });
+    db.seedTicket({ id: 't-b-done', status: 'delivered', project_id: 'proj-1', workspace_id: 'ws-b' });
+    db.seedTicket({ id: 't-a-done', status: 'delivered', project_id: 'proj-1', workspace_id: 'ws-a' });
+    const parent = db.seedDocument({
+      id: 'doc-parent', project_id: 'proj-1', workspace_id: 'ws-a', title: 'Parent proto',
+      implementation_ticket_id: 't-b-done',
+    });
+    // The ws-b plan is the earliest child; a ws-a plan follows.
+    db.seedDocument({ id: 'doc-plan-1', project_id: 'proj-1', workspace_id: 'ws-b', title: 'Secret B plan', parent_document_id: parent.id });
+    db.seedDocument({ id: 'doc-plan-2', project_id: 'proj-1', workspace_id: 'ws-a', title: 'A plan', parent_document_id: parent.id });
+    const ownLinked = db.seedDocument({
+      id: 'doc-own', project_id: 'proj-1', workspace_id: 'ws-a', title: 'Own proto',
+      implementation_ticket_id: 't-a-done',
+    });
+    const memberA = s2Actor({ userId: 'pm-a', memberOf: ['ws-a'] });
+    const memberB = s2Actor({ userId: 'pm-b', memberOf: ['ws-b'] });
+
+    // Member of ws-a, list and detail: the ws-b plan's id/title and
+    // the ws-b ticket's badge never appear; the earliest VISIBLE
+    // plan attaches instead.
+    for (const row of [
+      (await documents.listDocuments(db, { actor: memberA })).find((d) => d.id === parent.id),
+      (await documents.getDocument(db, parent.id, { actor: memberA })).document,
+    ]) {
+      assert.deepEqual(row.attached_plan, { id: 'doc-plan-2', title: 'A plan' });
+      assert.equal(row.implementation_status, null, 'badge from another Workspace is null');
+    }
+    // A linked ticket in the actor's own Workspace still badges.
+    const own = await documents.getDocument(db, ownLinked.id, { actor: memberA });
+    assert.equal(own.document.implementation_status, 'implemented');
+    // Member of ws-b: the parent itself is invisible (404), and the
+    // list carries neither parent nor plans.
+    assert.equal((await documents.getDocument(db, parent.id, { actor: memberB })).status, 404);
+    const listedB = await documents.listDocuments(db, { actor: memberB });
+    assert.ok(!listedB.some((d) => d.id === parent.id || d.id === 'doc-plan-1' || d.id === 'doc-plan-2'));
+    // No actor (internal caller): extras attach unfiltered, as before.
+    const internal = await documents.getDocument(db, parent.id, {});
+    assert.deepEqual(internal.document.attached_plan, { id: 'doc-plan-1', title: 'Secret B plan' });
+    assert.equal(internal.document.implementation_status, 'implemented');
   });
 
   console.log(`\n${passed} document service tests passed.`);

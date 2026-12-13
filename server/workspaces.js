@@ -306,8 +306,16 @@ async function hasAnyRoleAssignment(db, workspaceId, workflowId) {
 //   account role instead of locking every member out. Once S3/S4
 //   provision assignments for the pair, the gate bites. The
 //   visibility boundary (membership, 404) applies either way.
+// - a degraded actor context (Workspace tables missing, the S1
+//   migration window): assignments are unknown, not known-empty,
+//   and hasAnyRoleAssignment would throw on the missing table.
+//   The gate degrades to pass — visibility is already governed by
+//   the key's preserved scope (visibleWorkspaceIds), so a duty key
+//   keeps claiming/transitioning/creating through the window
+//   instead of 500ing (design doc ch. 46).
 async function checkScopedRole(db, actor, { workspaceId, workflowId, role }) {
   if (!actor || !workspaceId || !workflowId || !role) return { ok: true };
+  if (actor.degraded) return { ok: true };
   if (contextHasWorkflowRole(actor, { workspaceId, workflowId, role })) return { ok: true };
   if (!(await hasAnyRoleAssignment(db, workspaceId, workflowId))) return { ok: true };
   return {
@@ -332,6 +340,17 @@ async function checkScopedRole(db, actor, { workspaceId, workflowId, role }) {
 // work as legacy. Without an actor (internal callers, pre-S2
 // tests) resolution is bookkeeping only: the default Workspace
 // when one exists, legacy otherwise, never a refusal.
+//
+// Degraded actor (Workspace tables missing): the lookups below
+// would throw, so resolution never queries. A scoped key lands in
+// its preserved scope — the key row names it, and visibility of
+// the created row is governed by that scope — whether the caller
+// named that Workspace explicitly or named only its Project; an
+// explicit Workspace outside the scope is the same 404 as ever. A
+// degraded session or NULL-scope key has no anchor and fails
+// closed with the explicit 404 (never a 500, never legacy).
+// Legacy creation (no Project, no Workspace) needs no lookup and
+// is unchanged.
 async function resolveCreationWorkspace(db, actor, { projectId, workspaceId }) {
   const cleanWorkspaceId = workspaceId === undefined || workspaceId === null || !String(workspaceId).trim()
     ? null
@@ -342,6 +361,21 @@ async function resolveCreationWorkspace(db, actor, { projectId, workspaceId }) {
   const notFound = {
     ok: false, status: 404, error: 'workspace_not_found', message: 'Workspace not found.',
   };
+  if (actor && actor.degraded) {
+    if (cleanWorkspaceId) {
+      if (actor.key_workspace_id && cleanWorkspaceId === actor.key_workspace_id) {
+        return { ok: true, workspaceId: cleanWorkspaceId, projectId: cleanProjectId };
+      }
+      return notFound;
+    }
+    if (!cleanProjectId) {
+      return { ok: true, workspaceId: null, projectId: null };
+    }
+    if (actor.key_workspace_id) {
+      return { ok: true, workspaceId: actor.key_workspace_id, projectId: cleanProjectId };
+    }
+    return notFound;
+  }
   if (cleanWorkspaceId) {
     const workspace = await getWorkspace(db, cleanWorkspaceId);
     if (!workspace) return notFound;

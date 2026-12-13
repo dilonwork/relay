@@ -5,11 +5,14 @@
 // is needed to test the service logic.
 //
 // Projects are a formal list (Project view, 2026-11-11): the PM or an
-// Admin creates them (name + description). A ticket belongs to one
-// project; tickets created before projects existed are uncategorized
+// Admin creates them (name + description) — from a signed-in session
+// only; an API key is scoped to a Workspace and cannot create
+// Projects (ticket fdc8d948, S2). A ticket belongs to one project;
+// tickets created before projects existed are uncategorized
 // (project_id NULL) and can be assigned later. Project assignment is a
-// PM concern — the same role that creates tickets — so only the PM may
-// move a ticket between projects (or back to uncategorized).
+// PM concern — the same role that creates tickets — so only the PM
+// (or a member session Admin) may move a ticket between projects,
+// and a Workspace ticket can never move back to uncategorized.
 //
 // A project name is unique: the database index is the final authority,
 // and a collision answers 409 (same convention as auth.js usernames).
@@ -85,7 +88,21 @@ async function joinDefaultWorkspace(client, { projectId, workspaceId, userId, ro
 // be chosen here — the project does not exist yet, so no workflow
 // can belong to it. Without a workflow the project has none, and
 // external role agents come from the built-in flow instead.
-async function createProject(db, { actorId, actorRoles, name, description, type, workflowId, origin }) {
+async function createProject(db, { actorId, actorRoles, name, description, type, workflowId, origin, actor }) {
+  // Workspace enforcement (ticket fdc8d948, S2, Leader ruling): an
+  // API key is scoped to one Workspace (or, legacy NULL-scope, to
+  // legacy data only) — it must not mint a new Project, a new
+  // default Workspace, role agents and fresh keys outside its
+  // scope. Internal and external alike, every API-key actor is
+  // rejected; Project creation is a session PM/Admin action, so
+  // external-project keys are only ever returned to a session.
+  // No actor (internal callers, pre-S2 tests) is unchanged.
+  if (actor && actor.auth_type === 'api_key') {
+    return {
+      ok: false, status: 403, error: 'api_key_cannot_create_project',
+      message: 'API keys are scoped to a Workspace and cannot create projects; project creation requires a signed-in PM or Admin session.',
+    };
+  }
   if (!actorRoles || (!actorRoles.includes('pm') && !actorRoles.includes('admin'))) {
     return { ok: false, status: 403, error: 'wrong_role', message: 'Only the PM or an Admin may create a project.' };
   }
@@ -492,8 +509,25 @@ async function getProject(db, id) {
 // Move a ticket into a project, or back to uncategorized (projectId null
 // or blank). The ticket row is locked for the check-then-update so two
 // assignments cannot race.
+//
+// Workspace enforcement (ticket fdc8d948, S2, Leader ruling): a
+// scoped ticket may only be moved by an actor who belongs to its
+// Workspace and holds that workflow's pm assignment there (a
+// session admin who is a member is also allowed — human admins are
+// members of every default Workspace); it can never be downgraded
+// back to legacy-unscoped, which would make private work visible
+// to every authenticated actor. Moving into a Workspace likewise
+// requires membership plus the pm assignment there, workspace_id
+// updates with the move, and documents linked to the ticket (the
+// prototype it implements, plus that prototype's attached plans)
+// follow from the source Workspace so the link stays consistent.
+// A legacy ticket moving in needs the target pm assignment the
+// same way. Without an actor (internal callers, pre-S2 tests) the
+// prior bookkeeping behavior is unchanged.
 async function assignTicketProject(db, { actorId, actorRoles, ticketId, projectId, actor }) {
-  if (!actorRoles || !actorRoles.includes('pm')) {
+  const isPm = Boolean(actorRoles && actorRoles.includes('pm'));
+  const isAdmin = Boolean(actorRoles && actorRoles.includes('admin'));
+  if (!isPm && !isAdmin) {
     return { ok: false, status: 403, error: 'wrong_role', message: 'Only the PM may assign a ticket to a project.' };
   }
   if (!ticketId || !String(ticketId).trim()) {
@@ -502,6 +536,10 @@ async function assignTicketProject(db, { actorId, actorRoles, ticketId, projectI
   const target = projectId === undefined || projectId === null || !String(projectId).trim()
     ? null
     : String(projectId).trim();
+  // A signed-in admin who belongs to the Workspace may move its
+  // tickets without a pm assignment; an API key never gets this
+  // exception — keys act only inside their scope and assignments.
+  const sessionAdmin = Boolean(actor && actor.auth_type === 'session' && isAdmin);
 
   return db.withTransaction(async (client) => {
     const { rows } = await client.query(
@@ -511,16 +549,46 @@ async function assignTicketProject(db, { actorId, actorRoles, ticketId, projectI
     const ticket = rows[0];
     // Workspace visibility (ticket fdc8d948, S2): moving a ticket
     // the actor cannot see answers exactly like a nonexistent
-    // ticket — 404, never 403 (locked decision 4).
+    // ticket — 404, never 403 (locked decision 4). For a scoped
+    // ticket, visibility already proves membership (or, degraded,
+    // the key's preserved scope).
     if (!ticket || !workspaces.rowVisibleTo(actor, ticket)) {
       return { ok: false, status: 404, error: 'ticket_not_found', message: 'Ticket not found.' };
     }
+    // Source gate: membership (above) plus the workflow's pm
+    // assignment in the ticket's Workspace. The effective workflow
+    // is the ticket's own, else its current Project's chosen one.
+    if (actor && ticket.workspace_id && !sessionAdmin) {
+      let workflowId = ticket.workflow_id || null;
+      if (!workflowId && ticket.project_id) {
+        const { rows: sourceRows } = await client.query(
+          'SELECT * FROM projects WHERE id = $1',
+          [ticket.project_id]
+        );
+        workflowId = sourceRows[0] ? sourceRows[0].workflow_id || null : null;
+      }
+      const sourceGate = await workspaces.checkScopedRole(client, actor, {
+        workspaceId: ticket.workspace_id, workflowId, role: 'pm',
+      });
+      if (!sourceGate.ok) return sourceGate;
+    }
+    // No downgrade to legacy: a scoped ticket cannot go back to
+    // uncategorized (NULL project / NULL Workspace), where every
+    // authenticated actor could read it.
+    if (actor && !target && ticket.workspace_id) {
+      return {
+        ok: false, status: 400, error: 'uncategorized_not_allowed',
+        message: 'A ticket in a Workspace cannot be moved back to uncategorized; assign it to a project instead.',
+      };
+    }
+    let targetProject = null;
     if (target) {
       const { rows: projectRows } = await client.query(
         'SELECT * FROM projects WHERE id = $1',
         [target]
       );
-      if (!projectRows[0]) {
+      targetProject = projectRows[0] || null;
+      if (!targetProject) {
         return { ok: false, status: 400, error: 'unknown_project', message: `Unknown project: ${target}.` };
       }
     }
@@ -531,20 +599,53 @@ async function assignTicketProject(db, { actorId, actorRoles, ticketId, projectI
     // Workspace — filing a ticket into a Workspace you cannot see
     // answers the same 404 as a nonexistent Workspace, and a
     // Project with no default Workspace yet fails closed for an
-    // enforcing actor instead of filing private work as legacy.
+    // enforcing actor instead of filing private work as legacy. A
+    // degraded actor cannot resolve the target Workspace (the
+    // lookup would throw on the missing tables) and fails closed
+    // with the same explicit 404, never a 500.
     let workspaceId = null;
     if (target) {
+      if (actor && actor.degraded) {
+        return { ok: false, status: 404, error: 'workspace_not_found', message: 'Workspace not found.' };
+      }
       const workspace = await workspaces.defaultWorkspaceForProject(client, target);
       if (actor && (!workspace || !workspaces.visibleWorkspaceIds(actor).has(workspace.id))) {
         return { ok: false, status: 404, error: 'workspace_not_found', message: 'Workspace not found.' };
       }
       workspaceId = workspace ? workspace.id : null;
+      // Target gate: membership (above) plus the pm assignment in
+      // the target Workspace, for the ticket's workflow (else the
+      // target Project's chosen workflow). A legacy ticket moving
+      // in is gated exactly the same way.
+      if (actor && workspaceId && !sessionAdmin) {
+        const targetGate = await workspaces.checkScopedRole(client, actor, {
+          workspaceId,
+          workflowId: ticket.workflow_id || targetProject.workflow_id || null,
+          role: 'pm',
+        });
+        if (!targetGate.ok) return targetGate;
+      }
     }
     const { rows: updatedRows } = await client.query(
       `UPDATE tickets SET project_id = $1, workspace_id = $2, updated_at = CURRENT_TIMESTAMP
        WHERE id = $3 RETURNING *`,
       [target, workspaceId, ticket.id]
     );
+    if (target) {
+      // Linked-document consistency: the prototype this ticket
+      // implements (and its attached plans) follow the ticket from
+      // the source Workspace, so the link, badge and duplicate
+      // guard stay inside one Workspace. A linked document sitting
+      // in some other Workspace is left where it is — the extras
+      // and duplicate-guard redaction already cover that shape.
+      await client.query(
+        `UPDATE documents SET project_id = $1, workspace_id = $2, updated_at = CURRENT_TIMESTAMP
+         WHERE workspace_id IS NOT DISTINCT FROM $4
+           AND (implementation_ticket_id = $3
+             OR parent_document_id IN (SELECT id FROM documents WHERE implementation_ticket_id = $3))`,
+        [target, workspaceId, ticket.id, ticket.workspace_id || null]
+      );
+    }
     return { ok: true, status: 200, ticket: updatedRows[0] };
   });
 }

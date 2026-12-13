@@ -427,6 +427,8 @@ app.post('/api/projects', async (req, res) => {
     const result = await projects.createProject(db, {
       actorId: req.user.id,
       actorRoles: req.user.roles,
+      // S2 (ticket fdc8d948): API-key actors cannot create projects.
+      actor: req.actor,
       name: req.body ? req.body.name : undefined,
       description: req.body ? req.body.description : undefined,
       type: req.body ? req.body.type : undefined,

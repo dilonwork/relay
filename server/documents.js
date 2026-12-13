@@ -228,20 +228,26 @@ function implementationStatusFor(ticketStatus) {
 // implementation_ticket_id plus the status derived from the linked
 // ticket, in one query for the whole list. Rows without a link get
 // implementation_status null, so callers can always read the field.
-// The linked ticket lives in the document's own project (Implement
-// inherits it), so the badge never leaks across the project scope
-// the list already enforces.
-async function attachImplementationStatus(db, docs) {
+// The linked ticket usually lives in the document's own project
+// (Implement inherits it), but it can sit in another Workspace of
+// that Project — so the badge is Workspace-filtered like every
+// other read (ticket fdc8d948, S2, locked decision 4): a linked
+// ticket the actor cannot see yields a null badge, never its
+// status. Without an actor (internal callers) nothing is filtered.
+async function attachImplementationStatus(db, docs, actor) {
   for (const doc of docs) {
     doc.implementation_status = null;
   }
   const linked = docs.filter((d) => d.implementation_ticket_id);
   if (!linked.length) return docs;
   const ids = [...new Set(linked.map((d) => d.implementation_ticket_id))];
-  const { rows } = await db.query('SELECT id, status FROM tickets WHERE id = ANY($1)', [ids]);
-  const byId = new Map(rows.map((r) => [r.id, r.status]));
+  const { rows } = await db.query('SELECT id, status, workspace_id FROM tickets WHERE id = ANY($1)', [ids]);
+  const byId = new Map(rows.map((r) => [r.id, r]));
   for (const doc of linked) {
-    doc.implementation_status = implementationStatusFor(byId.get(doc.implementation_ticket_id));
+    const ticket = byId.get(doc.implementation_ticket_id);
+    doc.implementation_status = ticket && workspaces.rowVisibleTo(actor, ticket)
+      ? implementationStatusFor(ticket.status)
+      : null;
   }
   return docs;
 }
@@ -253,19 +259,26 @@ async function attachImplementationStatus(db, docs) {
 // displayed in Documents. Rows with no plan get attached_plan null,
 // so callers can always read the field. Only top-level rows carry
 // one: attached plans never appear in the list, so they never need
-// one of their own.
-async function attachAttachedPlans(db, docs) {
+// one of their own. A child plan filed into another Workspace
+// (explicit workspace_id at creation) is Workspace-filtered like
+// every other read (ticket fdc8d948, S2, locked decision 4): the
+// earliest plan the actor can see attaches, an invisible one
+// yields attached_plan null — its id and title never leak to a
+// member of the parent's Workspace. Without an actor (internal
+// callers) nothing is filtered.
+async function attachAttachedPlans(db, docs, actor) {
   for (const doc of docs) {
     doc.attached_plan = null;
   }
   if (!docs.length) return docs;
   const ids = docs.map((d) => d.id);
   const { rows } = await db.query(
-    'SELECT id, parent_document_id, title FROM documents WHERE parent_document_id = ANY($1) ORDER BY created_at ASC, id ASC',
+    'SELECT id, parent_document_id, title, workspace_id FROM documents WHERE parent_document_id = ANY($1) ORDER BY created_at ASC, id ASC',
     [ids]
   );
   const byParent = new Map();
   for (const row of rows) {
+    if (!workspaces.rowVisibleTo(actor, row)) continue;
     if (!byParent.has(row.parent_document_id)) {
       byParent.set(row.parent_document_id, { id: row.id, title: row.title });
     }
@@ -278,8 +291,12 @@ async function attachAttachedPlans(db, docs) {
 
 // Both read-time attachments, in one place: the implementation badge
 // (ticket b14207c5) and the attached build plan (ticket 6df4ba74).
-async function attachDocumentExtras(db, docs) {
-  return attachAttachedPlans(db, await attachImplementationStatus(db, docs));
+// Both filter by the actor's Workspace visibility (ticket
+// fdc8d948, S2): filtering the parent rows first is not enough,
+// because the extras reach across to child plans and linked
+// tickets that may sit in another Workspace.
+async function attachDocumentExtras(db, docs, actor) {
+  return attachAttachedPlans(db, await attachImplementationStatus(db, docs, actor), actor);
 }
 
 // All categories, by name, so the order is deterministic everywhere:
@@ -334,9 +351,10 @@ async function createDocumentCategory(db, { actorId, actorRoles, name }) {
 // row carries it as attached_plan (see attachAttachedPlans above).
 //
 // Workspace visibility (ticket fdc8d948, S2) filters the rows
-// before the extras attach, so a document in a Workspace the actor
-// cannot see never appears — and neither does its attached plan's
-// title or its implementation status.
+// before the extras attach, and the extras themselves filter by
+// the same predicate, so a document in a Workspace the actor
+// cannot see never appears — and neither does an attached plan's
+// title or an implementation status from another Workspace.
 async function listDocuments(db, { projectId, categoryId, assignedProjectId, actor } = {}) {
   const effectiveProject = assignedProjectId || cleanProjectId(projectId);
   if (assignedProjectId && projectId && cleanProjectId(projectId) !== assignedProjectId) {
@@ -352,36 +370,36 @@ async function listDocuments(db, { projectId, categoryId, assignedProjectId, act
         `SELECT * FROM documents WHERE category_id = $1 AND project_id IS NULL AND parent_document_id IS NULL ${order}`,
         [cleanCategoryId]
       );
-      return attachDocumentExtras(db, workspaces.filterVisible(actor, rows));
+      return attachDocumentExtras(db, workspaces.filterVisible(actor, rows), actor);
     }
     const { rows } = await db.query(
       `SELECT * FROM documents WHERE category_id = $1 AND project_id = $2 AND parent_document_id IS NULL ${order}`,
       [cleanCategoryId, effectiveProject]
     );
-    return attachDocumentExtras(db, workspaces.filterVisible(actor, rows));
+    return attachDocumentExtras(db, workspaces.filterVisible(actor, rows), actor);
   }
   if (cleanCategoryId) {
     const { rows } = await db.query(
       `SELECT * FROM documents WHERE category_id = $1 AND parent_document_id IS NULL ${order}`,
       [cleanCategoryId]
     );
-    return attachDocumentExtras(db, workspaces.filterVisible(actor, rows));
+    return attachDocumentExtras(db, workspaces.filterVisible(actor, rows), actor);
   }
   if (effectiveProject) {
     if (effectiveProject === 'none') {
       const { rows } = await db.query(
         `SELECT * FROM documents WHERE project_id IS NULL AND parent_document_id IS NULL ${order}`
       );
-      return attachDocumentExtras(db, workspaces.filterVisible(actor, rows));
+      return attachDocumentExtras(db, workspaces.filterVisible(actor, rows), actor);
     }
     const { rows } = await db.query(
       `SELECT * FROM documents WHERE project_id = $1 AND parent_document_id IS NULL ${order}`,
       [effectiveProject]
     );
-    return attachDocumentExtras(db, workspaces.filterVisible(actor, rows));
+    return attachDocumentExtras(db, workspaces.filterVisible(actor, rows), actor);
   }
   const { rows } = await db.query(`SELECT * FROM documents WHERE parent_document_id IS NULL ${order}`);
-  return attachDocumentExtras(db, workspaces.filterVisible(actor, rows));
+  return attachDocumentExtras(db, workspaces.filterVisible(actor, rows), actor);
 }
 
 async function getDocument(db, id, { assignedProjectId, actor } = {}) {
@@ -398,7 +416,7 @@ async function getDocument(db, id, { assignedProjectId, actor } = {}) {
   if (!documentVisibleTo(row, assignedProjectId)) {
     return { ok: false, status: 403, error: 'out_of_scope', message: 'This document belongs to a different project than the one you are assigned to.' };
   }
-  const [document] = await attachDocumentExtras(db, [row]);
+  const [document] = await attachDocumentExtras(db, [row], actor);
   return { ok: true, status: 200, document };
 }
 

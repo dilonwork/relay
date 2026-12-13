@@ -514,6 +514,47 @@ async function main() {
     assert.deepEqual([r.ok, r.workspaceId], [true, 'ws-a']);
   });
 
+  // Degraded write paths (S2 review defect 3): with the Workspace
+  // tables missing, every query against them throws — the gate and
+  // creation resolution must degrade, never 500.
+  const missingTablesDb = {
+    query: async () => { throw new Error('relation "workspaces" does not exist'); },
+  };
+
+  await ok('S2: checkScopedRole degrades to pass under a degraded actor — no table query, no 500', async () => {
+    const degradedKey = actorCtx({ memberOf: [], keyWorkspaceId: 'ws-a', authType: 'api_key', degraded: true });
+    // Assignments unknown (not known-empty): the key's preserved
+    // scope already governed visibility, so the gate passes.
+    assert.equal((await workspaces.checkScopedRole(missingTablesDb, degradedKey, { workspaceId: 'ws-a', workflowId: 'wf-x', role: 'pm' })).ok, true);
+    const degradedSession = actorCtx({ memberOf: [], authType: 'session', degraded: true });
+    assert.equal((await workspaces.checkScopedRole(missingTablesDb, degradedSession, { workspaceId: 'ws-a', workflowId: 'wf-x', role: 'pm' })).ok, true);
+  });
+
+  await ok('S2: resolveCreationWorkspace under a degraded actor lands on the key scope or fails closed 404', async () => {
+    const degradedKey = actorCtx({ memberOf: [], keyWorkspaceId: 'ws-a', authType: 'api_key', degraded: true });
+    // Project-only creation lands in the key's preserved scope, so
+    // duty keys keep filing through the migration window.
+    let r = await workspaces.resolveCreationWorkspace(missingTablesDb, degradedKey, { projectId: 'proj-a', workspaceId: null });
+    assert.deepEqual([r.ok, r.workspaceId, r.projectId], [true, 'ws-a', 'proj-a']);
+    // Explicitly naming its own scope is fine; any other Workspace
+    // is the same existence-hiding 404 as ever.
+    r = await workspaces.resolveCreationWorkspace(missingTablesDb, degradedKey, { projectId: 'proj-a', workspaceId: 'ws-a' });
+    assert.deepEqual([r.ok, r.workspaceId], [true, 'ws-a']);
+    r = await workspaces.resolveCreationWorkspace(missingTablesDb, degradedKey, { projectId: null, workspaceId: 'ws-b' });
+    assert.deepEqual([r.ok, r.status, r.error], [false, 404, 'workspace_not_found']);
+    // Degraded session and NULL-scope key have no anchor: explicit
+    // 404 for Project creation, never a 500 and never legacy.
+    const degradedSession = actorCtx({ memberOf: [], authType: 'session', degraded: true });
+    const degradedNullKey = actorCtx({ memberOf: [], keyWorkspaceId: null, authType: 'api_key', degraded: true });
+    for (const actor of [degradedSession, degradedNullKey]) {
+      const denied = await workspaces.resolveCreationWorkspace(missingTablesDb, actor, { projectId: 'proj-a', workspaceId: null });
+      assert.deepEqual([denied.ok, denied.status, denied.error], [false, 404, 'workspace_not_found']);
+    }
+    // Legacy creation needs no lookup and is unchanged.
+    r = await workspaces.resolveCreationWorkspace(missingTablesDb, degradedKey, { projectId: null, workspaceId: null });
+    assert.deepEqual([r.ok, r.workspaceId, r.projectId], [true, null, null]);
+  });
+
   console.log(`\n${passed} workspace service tests passed.`);
 }
 
