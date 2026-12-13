@@ -1264,6 +1264,47 @@ async function main() {
     assert.deepEqual([denied.ok, denied.status, denied.error], [false, 404, 'workflow_not_found']);
   });
 
+  await ok('S3 fix: moving a workflow into a foreign Project is 404 and provisions nothing (ticket 0dec4b81)', async () => {
+    const db = new FakeDb();
+    const global = db.seedWorkflow({ name: 'Global flow', project_id: null });
+    // The target Project has a default Workspace with a member, so a
+    // move that got through would pin the workflow and write human
+    // assignments there (and the route would mint agent keys).
+    db.workspaces.push({
+      id: 'ws-b', project_id: 'proj-2', name: 'Default', is_default: true,
+      created_by: 'admin-1', created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+    });
+    db.users.push({
+      id: 'member-b', username: 'member-b', display_name: 'Member B', kind: 'human',
+      roles: ['pm'], project_id: 'proj-2', is_active: true,
+    });
+    db.workspaceMembers.push({ workspace_id: 'ws-b', user_id: 'member-b' });
+    const outsider = {
+      user_id: 'admin-9',
+      memberships: [{ workspace_id: 'ws-a', project_id: 'proj-1', name: 'Default', is_default: true }],
+      role_assignments: [], key_workspace_id: null, auth_type: 'session',
+    };
+    const denied = await workflows.updateWorkflow(db, global.id, {
+      actorId: 'admin-9', actorRoles: ['admin'], projectId: 'proj-2', actor: outsider,
+    });
+    assert.deepEqual([denied.ok, denied.status, denied.error], [false, 404, 'project_not_found']);
+    assert.equal(db.workflows.find((w) => w.id === global.id).project_id, null, 'workflow stays Global');
+    assert.equal(db.workspacePins.length, 0, 'no pin provisioned');
+    assert.equal(db.workspaceRoleAssignments.length, 0, 'no assignment provisioned');
+    // A member admin moving it in still works and provisions.
+    const member = {
+      user_id: 'member-b',
+      memberships: [{ workspace_id: 'ws-b', project_id: 'proj-2', name: 'Default', is_default: true }],
+      role_assignments: [], key_workspace_id: null, auth_type: 'session',
+    };
+    const moved = await workflows.updateWorkflow(db, global.id, {
+      actorId: 'member-b', actorRoles: ['admin'], projectId: 'proj-2', actor: member,
+    });
+    assert.equal(moved.ok, true, JSON.stringify(moved));
+    assert.equal(moved.workflow.project_id, 'proj-2');
+    assert.equal(db.workspacePins.length, 1, 'member move pins the workflow');
+  });
+
   console.log(`\n${passed} workflow service tests passed.`);
 }
 

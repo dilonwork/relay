@@ -25,6 +25,7 @@ class FakeDb {
     this.documents = [];
     this.tickets = [];
     this.workflows = [];
+    this.workflowVersions = [];
     this.projects = [
       { id: 'proj-1', name: 'Relay', description: '' },
       { id: 'proj-2', name: 'WebTracker', description: '' },
@@ -75,9 +76,18 @@ class FakeDb {
   // status matter) and for the agent upload rule (assignee_id,
   // project_id, status and workflow_id decide whether the holder may
   // upload; a ticket with no workflow_id follows the built-in flow).
-  seedTicket({ id, status = 'requirement', assignee_id = null, project_id = null, workflow_id = null, workspace_id = null }) {
-    const row = { id: id || `ticket-${++this.seq}`, status, assignee_id, project_id, workflow_id, workspace_id };
+  seedTicket({ id, status = 'requirement', assignee_id = null, project_id = null, workflow_id = null, workflow_version_id = null, workspace_id = null }) {
+    const row = { id: id || `ticket-${++this.seq}`, status, assignee_id, project_id, workflow_id, workflow_version_id, workspace_id };
     this.tickets.push(row);
+    return row;
+  }
+
+  // Seed a workflow version snapshot row (ticket 0dec4b81, S3): the
+  // upload anchor judges a snapshot ticket by this definition, not
+  // the workflow row's live one.
+  seedWorkflowVersion({ id, workflow_id, version = 1, definition }) {
+    const row = { id: id || `wfver-${++this.seq}`, workflow_id, version, definition };
+    this.workflowVersions.push(row);
     return row;
   }
 
@@ -100,12 +110,16 @@ class FakeDb {
     if (sql === 'SELECT id, status, workspace_id FROM tickets WHERE id = ANY($1)') {
       return { rows: this.tickets.filter((t) => params[0].includes(t.id)).map((t) => ({ id: t.id, status: t.status, workspace_id: t.workspace_id || null })) };
     }
-    if (sql === 'SELECT status, workflow_id, assignee_id, workspace_id FROM tickets WHERE project_id = $1') {
+    if (sql === 'SELECT status, workflow_id, workflow_version_id, assignee_id, workspace_id FROM tickets WHERE project_id = $1') {
       return {
         rows: this.tickets
           .filter((t) => t.project_id === params[0])
-          .map((t) => ({ status: t.status, workflow_id: t.workflow_id || null, assignee_id: t.assignee_id || null, workspace_id: t.workspace_id || null })),
+          .map((t) => ({ status: t.status, workflow_id: t.workflow_id || null, workflow_version_id: t.workflow_version_id || null, assignee_id: t.assignee_id || null, workspace_id: t.workspace_id || null })),
       };
+    }
+    if (sql === 'SELECT * FROM workflow_versions WHERE id = $1') {
+      const v = this.workflowVersions.find((x) => x.id === params[0]);
+      return { rows: v ? [{ ...v }] : [] };
     }
     if (sql.startsWith('SELECT * FROM workspaces WHERE project_id = $1 AND is_default')) {
       const w = this.workspaces.find((x) => x.project_id === params[0] && x.is_default);
@@ -1122,6 +1136,105 @@ async function main() {
     const internal = await documents.getDocument(db, parent.id, {});
     assert.deepEqual(internal.document.attached_plan, { id: 'doc-plan-1', title: 'Secret B plan' });
     assert.equal(internal.document.implementation_status, 'implemented');
+  });
+
+  await ok('S3 fix: the upload anchor judges a snapshot ticket by its version definition, not the live one (ticket 0dec4b81)', async () => {
+    const b64 = Buffer.from('x', 'utf8').toString('base64');
+    const upload = (db, actorId, actorRoles) => documents.uploadDocument(db, {
+      actorId, actorRoles, title: 'Snapshot proto', categoryId: 'cat-proto',
+      projectId: 'proj-1', contentBase64: b64,
+    });
+    // v1: spec_generation is a working state owned by ui_ux. The
+    // live workflow row (v2) removed the state entirely — judging
+    // by the live definition would refuse the in-flight ticket.
+    const v1 = {
+      states: [
+        { code: 'feature_planning', label: 'Feature planning', is_start: true, is_terminal: false },
+        { code: 'spec_generation', label: 'Spec generation', is_start: false, is_terminal: false },
+        { code: 'delivered', label: 'Delivered', is_start: false, is_terminal: true },
+      ],
+      transitions: [
+        { from: 'feature_planning', to: 'spec_generation', role: 'leader', kind: 'forward' },
+        { from: 'spec_generation', to: 'delivered', role: 'ui_ux', kind: 'forward' },
+      ],
+      roles: {
+        feature_planning: { role: 'leader', responsibilities: '' },
+        spec_generation: { role: 'ui_ux', responsibilities: '' },
+        delivered: { role: null, responsibilities: '' },
+      },
+    };
+    const db = new FakeDb();
+    const live = db.seedWorkflow({
+      id: 'wf-snap', name: 'Snapshot flow', project_id: 'proj-1',
+      states: [
+        { code: 'feature_planning', label: 'Feature planning', is_start: true, is_terminal: false },
+        { code: 'delivered', label: 'Delivered', is_start: false, is_terminal: true },
+      ],
+      transitions: [{ from: 'feature_planning', to: 'delivered', role: 'leader', kind: 'forward' }],
+      roles: {
+        feature_planning: { role: 'leader', responsibilities: '' },
+        delivered: { role: null, responsibilities: '' },
+      },
+    });
+    const version = db.seedWorkflowVersion({ id: 'wv-snap-1', workflow_id: live.id, version: 1, definition: v1 });
+    db.seedTicket({
+      status: 'spec_generation', assignee_id: null, project_id: 'proj-1',
+      workflow_id: live.id, workflow_version_id: version.id,
+    });
+    const admitted = await upload(db, 'uiux-1', ['ui_ux']);
+    assert.equal(admitted.ok, true, JSON.stringify(admitted));
+    assert.equal(admitted.status, 201);
+    // The same ticket without the snapshot follows the live
+    // definition, where the state no longer exists: refused.
+    const dbLive = new FakeDb();
+    dbLive.workflows.push({ ...live });
+    dbLive.seedTicket({
+      status: 'spec_generation', assignee_id: null, project_id: 'proj-1', workflow_id: live.id,
+    });
+    const refusedLive = await upload(dbLive, 'uiux-1', ['ui_ux']);
+    assert.equal(refusedLive.status, 403);
+    assert.equal(refusedLive.error, 'no_in_progress_ticket');
+    // Reverse: v1 made 'review' terminal, the live definition
+    // re-opened it as a working reviewer state. A snapshot ticket
+    // sitting in review is done under its own definition and must
+    // not anchor an upload.
+    const dbRev = new FakeDb();
+    const liveRev = dbRev.seedWorkflow({
+      id: 'wf-rev', name: 'Review flow', project_id: 'proj-1',
+      states: [
+        { code: 'draft', label: 'Draft', is_start: true, is_terminal: false },
+        { code: 'review', label: 'Review', is_start: false, is_terminal: false },
+        { code: 'delivered', label: 'Delivered', is_start: false, is_terminal: true },
+      ],
+      transitions: [
+        { from: 'draft', to: 'review', role: 'engineer', kind: 'forward' },
+        { from: 'review', to: 'delivered', role: 'reviewer', kind: 'forward' },
+      ],
+      roles: {
+        draft: { role: 'engineer', responsibilities: '' },
+        review: { role: 'reviewer', responsibilities: '' },
+        delivered: { role: null, responsibilities: '' },
+      },
+    });
+    const v1Rev = {
+      states: [
+        { code: 'draft', label: 'Draft', is_start: true, is_terminal: false },
+        { code: 'review', label: 'Review', is_start: false, is_terminal: true },
+      ],
+      transitions: [{ from: 'draft', to: 'review', role: 'engineer', kind: 'forward' }],
+      roles: {
+        draft: { role: 'engineer', responsibilities: '' },
+        review: { role: null, responsibilities: '' },
+      },
+    };
+    const versionRev = dbRev.seedWorkflowVersion({ id: 'wv-rev-1', workflow_id: liveRev.id, version: 1, definition: v1Rev });
+    dbRev.seedTicket({
+      status: 'review', assignee_id: null, project_id: 'proj-1',
+      workflow_id: liveRev.id, workflow_version_id: versionRev.id,
+    });
+    const refusedSnap = await upload(dbRev, 'rev-1', ['reviewer']);
+    assert.equal(refusedSnap.status, 403);
+    assert.equal(refusedSnap.error, 'no_in_progress_ticket');
   });
 
   console.log(`\n${passed} document service tests passed.`);

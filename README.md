@@ -338,8 +338,8 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-830 tests in total: state machine 22, tickets 110, tasks 13, projects 46, workspaces 21, onboarding 54, agent-readable operating rules 13, public base URL 5, auth 38,
-admin 9, API keys 10, monitor 19, workflows 41, quick-create builder 12, documents 40, document tickets 16, document render 18, gantt helpers 35, admin nav 5, view hash 8, migrations 58, role lists 6, title bar 11, dashboard redesign 17, ticket detail redesign 20, projects redesign 22, tickets list redesign 24, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 7, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 9, admin users redesign 11.
+835 tests in total: state machine 22, tickets 110, tasks 13, projects 47, workspaces 21, onboarding 55, agent-readable operating rules 13, public base URL 5, auth 39,
+admin 9, API keys 10, monitor 19, workflows 42, quick-create builder 12, documents 41, document tickets 16, document render 18, gantt helpers 35, admin nav 5, view hash 8, migrations 58, role lists 6, title bar 11, dashboard redesign 17, ticket detail redesign 20, projects redesign 22, tickets list redesign 24, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 7, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 9, admin users redesign 11.
 
 ## Accounts & authentication
 
@@ -735,7 +735,9 @@ each sub-page owns its own form state and handlers.
   (`400 ambiguous_workflow` otherwise; the New Ticket form asks),
   and agents hold exactly the slots they were provisioned for — a
   workflow added to an external Project provisions its own role
-  agents rather than cross-granting the existing ones. Management
+  agents rather than cross-granting the existing ones, and
+  unaddressed pre-provisioning of a role several included
+  workflows use is likewise `400 ambiguous_workflow`. Management
   UI is S4. See the design doc, ch. 45-47.
 - **Single-project view:** the ticket list has a project filter (all
   projects / uncategorized / one project). Picking a project shows only

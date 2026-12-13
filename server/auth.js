@@ -294,30 +294,40 @@ async function createAgent(db, { username, displayName, role, roles, projectId, 
       });
       workspaceId = workspace.id;
     }
-    const created = await createAgentTx(client, {
-      username, displayName, roles: roleList, projectId: cleanProjectId, createdBy: actorId, workspaceId,
-    });
-    if (!created.ok || !workspaceId) return created;
     // Slot scope (ticket 0dec4b81, S3): an explicitly named
     // workflow, else the Project's chosen workflow, else the sole
     // included workflow. A multi-workflow Project with no chosen
     // workflow grants membership only — slots are assigned
     // explicitly, so creating a PM never silently makes it every
-    // workflow's PM.
-    const { rows: projectRows } = await client.query('SELECT * FROM projects WHERE id = $1', [cleanProjectId]);
-    const chosenId = projectRows[0] && projectRows[0].workflow_id;
-    const included = await workspaces.includedWorkflows(client, cleanProjectId);
+    // workflow's PM. An explicitly named workflow the Project does
+    // not include is rejected before anything is created (S3
+    // review fix): silently falling back to another workflow's
+    // slot would grant authorization the admin never asked for.
     const cleanWorkflowId = workflowId === undefined || workflowId === null || !String(workflowId).trim()
       ? null
       : String(workflowId).trim();
     let slotWorkflowIds = [];
-    if (cleanWorkflowId && included.some((w) => w.id === cleanWorkflowId)) {
-      slotWorkflowIds = [cleanWorkflowId];
-    } else if (chosenId) {
-      slotWorkflowIds = [chosenId];
-    } else if (included.length === 1) {
-      slotWorkflowIds = [included[0].id];
+    if (cleanProjectId) {
+      const { rows: projectRows } = await client.query('SELECT * FROM projects WHERE id = $1', [cleanProjectId]);
+      const chosenId = projectRows[0] && projectRows[0].workflow_id;
+      const included = await workspaces.includedWorkflows(client, cleanProjectId);
+      if (cleanWorkflowId && !included.some((w) => w.id === cleanWorkflowId)) {
+        return { ok: false, status: 404, error: 'workflow_not_found', message: 'Workflow not found.' };
+      }
+      if (cleanWorkflowId) {
+        slotWorkflowIds = [cleanWorkflowId];
+      } else if (chosenId) {
+        slotWorkflowIds = [chosenId];
+      } else if (included.length === 1) {
+        slotWorkflowIds = [included[0].id];
+      }
+    } else if (cleanWorkflowId) {
+      return { ok: false, status: 404, error: 'workflow_not_found', message: 'Workflow not found.' };
     }
+    const created = await createAgentTx(client, {
+      username, displayName, roles: roleList, projectId: cleanProjectId, createdBy: actorId, workspaceId,
+    });
+    if (!created.ok || !workspaceId) return created;
     await workspaces.addWorkspaceMember(client, workspaceId, created.user.id);
     await workspaces.addRoleAssignments(client, {
       workspaceId, workflowIds: slotWorkflowIds, userId: created.user.id, roles: roleList,

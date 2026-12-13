@@ -1863,6 +1863,41 @@ async function main() {
     assert.deepEqual([notIncluded.ok, notIncluded.status, notIncluded.error], [false, 404, 'workflow_not_found']);
   });
 
+  await ok('S3 fix: unaddressed pre-provisioning in a multi-workflow Project is ambiguous, never a cross-grant (ticket 0dec4b81)', async () => {
+    const db = new FakeDb();
+    db.seedActor('admin-1', ['admin']);
+    const flow = db.seedGlobalWorkflow();
+    const created = await projects.createProject(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], name: 'YouTube', description: '',
+      type: 'external', workflowId: flow.id,
+    });
+    const project = created.project;
+    const topic = await workflows.createWorkflow(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], name: 'Topic Selection',
+      projectId: project.id, ...s3TopicDef,
+    });
+    assert.equal(topic.ok, true, JSON.stringify(topic));
+    const usersBefore = db.users.length;
+    const assignmentsBefore = db.workspaceRoleAssignments.length;
+    // pm is a slot in both included workflows: unaddressed refuses
+    // and creates nothing — no agent silently becomes both PMs.
+    const ambiguous = await projects.preprovisionProjectAgent(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: project.id, role: 'pm',
+    });
+    assert.deepEqual([ambiguous.ok, ambiguous.status, ambiguous.error], [false, 400, 'ambiguous_workflow']);
+    assert.match(ambiguous.message, /Topic Selection/);
+    assert.equal(db.users.length, usersBefore, 'no agent created');
+    assert.equal(db.workspaceRoleAssignments.length, assignmentsBefore, 'no slot granted');
+    // worker exists in only one included workflow: unaddressed is
+    // unambiguous and grants exactly that slot.
+    const worker = await projects.preprovisionProjectAgent(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], projectId: project.id, role: 'worker',
+    });
+    assert.equal(worker.ok, true, JSON.stringify(worker));
+    const granted = db.workspaceRoleAssignments.filter((a) => a.user_id === worker.user.id);
+    assert.deepEqual(granted.map((a) => [a.workflow_id, a.role]), [[topic.workflow.id, 'worker']]);
+  });
+
   console.log(`\n${passed} project service tests passed.`);
 }
 

@@ -2070,6 +2070,38 @@ async function main() {
     assert.equal(own.key, undefined, 'own package carries no key');
   });
 
+  await ok('S3 fix: addressed onboarding with no slot holder 404s and never touches the other workflow agent (ticket 0dec4b81)', async () => {
+    const { db, project, topic, prod } = await s3YouTube();
+    // Only the Video Production PM exists; the Topic Selection PM
+    // slot is absent.
+    const prodPm = await auth.createAgent(db, {
+      username: 'youtube-pm', displayName: 'YouTube PM', role: 'pm', projectId: project.id,
+    });
+    assert.equal(prodPm.ok, true, JSON.stringify(prodPm));
+    db.workspaceRoleAssignments.push(
+      { workspace_id: 'ws-yt', workflow_id: prod.id, user_id: prodPm.user.id, role: 'pm' },
+    );
+    const pkg = await onboarding.getOnboardingPackage(db, {
+      projectId: project.id, role: 'pm', workflowId: topic.id,
+    });
+    assert.deepEqual([pkg.ok, pkg.status, pkg.error], [false, 404, 'agent_not_found']);
+    const rotated = await onboarding.rotateOnboardingKey(db, {
+      projectId: project.id, role: 'pm', workflowId: topic.id,
+    });
+    assert.deepEqual([rotated.ok, rotated.status, rotated.error], [false, 404, 'agent_not_found']);
+    // The production PM's key was not revoked or re-issued.
+    const prodKeys = db.apiKeys.filter((k) => k.user_id === prodPm.user.id);
+    assert.equal(prodKeys.length, 1);
+    assert.equal(prodKeys[0].revoked_at, null, 'other workflow key untouched');
+    assert.ok(await auth.authenticateApiKey(db, prodPm.key), 'production PM key still works');
+    // Addressing the workflow whose slot holder exists still works.
+    const prodPkg = await onboarding.getOnboardingPackage(db, {
+      projectId: project.id, role: 'pm', workflowId: prod.id,
+    });
+    assert.equal(prodPkg.ok, true, JSON.stringify(prodPkg));
+    assert.equal(prodPkg.agent.username, 'youtube-pm');
+  });
+
   console.log(`\n${passed} onboarding package tests passed.`);
 }
 

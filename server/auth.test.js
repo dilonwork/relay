@@ -1205,6 +1205,36 @@ async function main() {
     }
   });
 
+  await ok('S3 fix: createAgent with an explicit non-included workflow is rejected, nothing created (ticket 0dec4b81)', async () => {
+    const db = new FakeDb();
+    db.projects.push({ id: 'proj-1', name: 'YouTube', workflow_id: 'wf-prod' });
+    db.workflows.push(
+      { id: 'wf-prod', project_id: 'proj-1', name: 'Video Production' },
+      { id: 'wf-topic', project_id: 'proj-1', name: 'Topic Selection' },
+      { id: 'wf-foreign', project_id: 'proj-2', name: 'Foreign flow' },
+    );
+    // Explicitly addressing a workflow the Project does not include
+    // must not silently fall back to the chosen slot.
+    const rejected = await auth.createAgent(db, {
+      username: 'yt-pm-x', displayName: 'YT PM X', role: 'pm',
+      projectId: 'proj-1', workflowId: 'wf-foreign',
+    });
+    assert.deepEqual([rejected.ok, rejected.status, rejected.error], [false, 404, 'workflow_not_found']);
+    assert.equal(db.users.length, 0, 'no agent created');
+    assert.equal(db.apiKeys.length, 0, 'no key minted');
+    assert.equal(db.workspaceRoleAssignments.length, 0, 'no slot granted');
+    // An explicit included workflow grants exactly that slot.
+    const created = await auth.createAgent(db, {
+      username: 'yt-topic-pm', displayName: 'YT Topic PM', role: 'pm',
+      projectId: 'proj-1', workflowId: 'wf-topic',
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    assert.deepEqual(
+      db.workspaceRoleAssignments.map((a) => [a.workflow_id, a.role]),
+      [['wf-topic', 'pm']],
+    );
+  });
+
   console.log(`\n${passed} auth service tests passed.`);
 }
 

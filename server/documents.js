@@ -150,8 +150,12 @@ function responsibleRoleFor(definition, status) {
 // ticket at spec_generation counts while a ticket waiting on the PM
 // in require_clarify does not. A ticket naming a workflow that no
 // longer exists counts as not in progress (the delete guard makes
-// this unreachable in practice). Definitions are cached per workflow
-// within the call, so one workflow is loaded at most once.
+// this unreachable in practice). The definition is the one the
+// ticket follows — its version snapshot when it carries one
+// (ticket 0dec4b81, S3), so a later publish that removes a state or
+// changes a responsible role does not misjudge an in-flight ticket.
+// Definitions are cached per version (or workflow) within the call,
+// so one definition is loaded at most once.
 //
 // The anchor is the caller being the assignee, OR holding the role
 // responsible for the ticket's current state (definition.roles —
@@ -170,7 +174,7 @@ function responsibleRoleFor(definition, status) {
 // S2), and the upload lands in the anchor's Workspace.
 async function findInProgressTicketInProject(db, actorId, actorRoles, projectId, actor) {
   const { rows } = await db.query(
-    'SELECT status, workflow_id, assignee_id, workspace_id FROM tickets WHERE project_id = $1',
+    'SELECT status, workflow_id, workflow_version_id, assignee_id, workspace_id FROM tickets WHERE project_id = $1',
     [projectId]
   );
   const definitions = new Map();
@@ -178,12 +182,10 @@ async function findInProgressTicketInProject(db, actorId, actorRoles, projectId,
   const roles = Array.isArray(actorRoles) ? actorRoles : [];
   for (const ticket of rows) {
     if (!workspaces.rowVisibleTo(actor, ticket)) continue;
-    const key = ticket.workflow_id || '';
+    const key = ticket.workflow_version_id || ticket.workflow_id || '';
     if (!definitions.has(key)) {
-      definitions.set(
-        key,
-        key ? await workflows.getWorkflowDefinition(db, key) : sm.BUILTIN_DEFINITION
-      );
+      const resolved = await workflows.definitionForTicket(db, ticket);
+      definitions.set(key, resolved.missing ? null : resolved.definition);
     }
     const definition = definitions.get(key);
     if (!definition || !isInProgressStatus(definition, ticket.status)) continue;
