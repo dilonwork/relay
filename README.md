@@ -387,8 +387,14 @@ admin 10, API keys 10, monitor 20, workflows 42, quick-create builder 12, docume
 - **Admin:** accounts holding the `admin` role manage users and API keys
   from the Admin area (see [Admin](#admin)) and view the system
   overview (`GET /api/admin/overview`: user count and list without
-  password hashes, ticket counts by status, total transition count, the
-  10 most recent audit entries, database health). The last active admin
+  password hashes, ticket counts by status plus
+  `tickets.terminalStatuses` — the sorted status codes that are
+  terminal for the visible tickets: the built-in terminals and the
+  universal `cancelled` are always named, plus terminal codes read
+  from the visible tickets' pinned workflow definitions (ticket
+  9d47da27), which the Admin Overview bars use for their Active/Done
+  grouping — total transition count, the 10 most recent audit
+  entries, database health). The last active admin
   cannot be deactivated or stripped of the admin role — and cannot be
   removed either. An admin can remove any other account
   (`DELETE /api/admin/users/:id`): in one transaction it unassigns the
@@ -456,7 +462,8 @@ admin 10, API keys 10, monitor 20, workflows 42, quick-create builder 12, docume
   pinned workflow definition — `published`, `feedback`, `done`,
   `delivered`, `cancelled` — counts as Done in the Done tab, the
   status-group chips and grouping, tab and group counts, Dashboard
-  buckets, and the Gantt (bar ends at `updated_at`, never stalled),
+  buckets, the Admin Overview bars, and the Gantt (bar ends at
+  `updated_at`, never stalled),
   while its badge keeps the actual state label. `cancelled` is
   terminal in every workflow even when unlisted; legacy tickets
   without a workflow follow the built-in flow. List rows carry a
@@ -638,10 +645,17 @@ each sub-page owns its own form state and handlers.
   (database down, tickets waiting on clarification, or a rejected
   transition in the recent audit; "Nothing needs attention." when
   clear) — then tickets by status as grouped proportional bars
-  (Active / Done groups; zero-count states behind a "Show empty
-  states" toggle; clarification states amber with a warning mark when
-  they hold tickets; clicking a status row opens the Tickets list
-  filtered to that status), an Onboarding sync section (ticket 474f772a:
+  (Active / Done groups, including custom workflow statuses present
+  in the counts; terminal statuses from the visible tickets' pinned
+  workflow definitions — for example `published` and `feedback` —
+  group under Done instead of Active (ticket 9d47da27). A bare status
+  count carries no workflow, so a code that is terminal in one
+  visible pinned definition groups as Done in these bars even if
+  another workflow keeps that code active; per-ticket surfaces use
+  the `is_terminal` flag instead. Zero-count states sit behind a
+  "Show empty states" toggle; clarification states amber with a
+  warning mark when they hold tickets; clicking a status row opens
+  the Tickets list filtered to that status), an Onboarding sync section (ticket 474f772a:
   per project the current onboarding version, the agents whose recorded
   version is stale, and the stale / current / never-recorded counts —
   an agent that never recorded a version is listed as never-recorded,
@@ -1210,7 +1224,7 @@ log records the role actually exercised.
 | `DELETE` | `/api/workflows/:id` | Delete a workflow (admin only; refused while tickets reference it, or while a project has chosen it) |
 | `GET` | `/api/projects/:id/active-workflow` | The workflow in force for a project: `{workflow}` (null when none is chosen) |
 | `POST` | `/api/projects/:id/active-workflow` | Set a project's chosen workflow (`workflow_id`, or null to clear it; admin only) |
-| `GET` | `/api/admin/overview` | System overview (admin only) |
+| `GET` | `/api/admin/overview` | System overview (admin only); `tickets.terminalStatuses` names the terminal status codes behind the Overview bars' Active/Done grouping (ticket 9d47da27) |
 | `GET` | `/api/admin/users` | List accounts with kind and, for agents, key status (admin only) |
 | `POST` | `/api/admin/users` | Create an account (admin only); accepts `kind` (human default) |
 | `POST` | `/api/admin/users/agents` | Create an agent account with its first API key; body takes `roles` (one or more workflow roles, at least one required); full key returned exactly once (admin only) |
