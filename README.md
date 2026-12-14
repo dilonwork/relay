@@ -1073,7 +1073,10 @@ each sub-page owns its own form state and handlers.
 ## Tickets list
 
 - **Ten tabs, one per workflow state:** All, Claimable, and one tab per
-  state (Done covers delivered and cancelled). Every tab shows its count,
+  state (Done covers every terminal state of each ticket's own pinned
+  workflow definition — `delivered` and `cancelled` in the built-in
+  flow, `published`, `feedback` and the like in custom workflows;
+  ticket 9d47da27). Every tab shows its count,
   and the Claimable tab is highlighted amber while it has work — the tab
   row alone answers "where is the work?". The list loads the whole
   project once when the view is entered (all tickets plus the claimable
