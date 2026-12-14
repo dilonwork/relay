@@ -3496,3 +3496,79 @@ statements anywhere in the package. Deferred: invite links and
 cross-Workspace agent sharing (unchanged from ch. 50); the live
 partner Workspace is provisioned by Dylan only after this
 package is approved.
+
+## 52. Every Workflow Terminal State Counts as Done (ticket 9d47da27)
+
+Done is a bucket, not a rename and not a status list. A ticket in
+any terminal state of its own pinned workflow version definition
+(`published`, `feedback`, `done`, `delivered`, `cancelled`, ...)
+counts as Done everywhere the platform groups, filters, counts, or
+judges completion, while its badge keeps the actual state label.
+`cancelled` is terminal in every workflow even when unlisted.
+Legacy tickets without a workflow follow the built-in definition.
+Terminal-ness always comes from the ticket's pinned definition
+(`isTerminalFor` over the version snapshot), never the live
+template and never a global list; the built-in
+`delivered`/`cancelled` set survives only as the built-in flow's
+own terminals and the fallback for unannotated rows.
+
+### Mechanism
+
+- `GET /api/tickets` rows carry a server-computed `is_terminal`
+  flag (`attachTerminalFlags` in `server/tickets.js`), judged per
+  ticket against its pinned definition, one definition lookup per
+  distinct version/workflow. Client grouping, the Done tab and its
+  count, group chips and counts, Dashboard buckets, project
+  attention, and the Gantt (bar end, stall rule) all read that flag
+  (`isTerminalTicket` in `src/helpers.ts`), so every surface agrees
+  with the pinned definition; rows without the flag fall back to a
+  workflow definition when given, else the built-in set.
+- The Done filter is `GET /api/tickets?status=__terminal__`, a
+  reserved token resolved server-side per ticket; combined with
+  plain statuses it unions. The Done tab sends that token, never
+  `status=delivered,cancelled`. List counts and filter results use
+  the same classification, so they agree.
+- One client classification (`statusGroupKeyFor`) drives the
+  status-group filter, counts, and grouping: terminal is Done,
+  otherwise the fixed group listing the status, otherwise Other. A
+  status named like a built-in terminal but non-terminal in its own
+  workflow is not Done.
+- Already-correct paths verified by tests: dependency satisfaction
+  (`terminalStatesOf`), the stall monitor, the claimable queue and
+  claim refusal, Gantt end-time.
+- Fixed leftovers: account removal keeps `assignee_id` on tickets
+  in any terminal state and unassigns only non-terminal ones
+  (judged per ticket in `server/auth.js`, not a SQL status list);
+  the prototype implementation badge is Implemented for any
+  non-cancelled terminal state and null for cancelled
+  (`implementationStatusFor` in `server/documents.js`, judged
+  against the linked ticket's pinned definition); the plan lock
+  refuses any terminal ticket and names its actual state.
+- Legitimate keeps: the built-in Default definition itself,
+  workflow examples, CSS badge class names, the universal-cancel
+  rule, and the cancelled-specific rules (a cancelled implementation
+  attempt does not block a fresh one; cancelling abandons open
+  Tasks).
+
+### Tests
+
+Regression tests use a custom workflow with two non-cancelled
+terminal states, `published` and `feedback`: list flags and the
+`__terminal__` filter, dependency satisfaction, queue exclusion and
+claim refusal, plan-lock message (`tickets.test.js`); assignee
+preservation (`auth.test.js`); implementation badge
+(`documents.test.js`); stall exclusion (`monitor.test.js`); Done
+grouping/filter/counts/tab, Dashboard done count, overview bars
+(`dashboard.test.js`); Gantt end-time and stall (`gantt.test.js`).
+Existing delivered/cancelled behaviour is unchanged.
+
+### Known gaps deferred
+
+The Admin Overview status bars receive bare per-status counts with
+no workflow attached, so `overviewStatusGroups` can only group
+custom terminal states as Done when the caller names them
+(`terminalStatuses`); custom statuses are at least included in the
+bars instead of vanishing. Wiring the terminal set through the
+overview payload (`server/admin.js`, `src/api.ts`,
+`src/AdminOverview.tsx`) is a follow-up outside this ticket's plan
+files.

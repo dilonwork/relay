@@ -9,10 +9,19 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const {
+  QUEUE_TABS,
   buildDashboardEntries,
+  countTicketsByProject,
+  countTicketsByStatusGroup,
+  countTicketsByTab,
   filterDashboardEntries,
+  filterTicketsByStatusGroup,
+  groupTicketsByStatus,
+  overviewStatusGroups,
   sortDashboardEntries,
+  statusBucketFor,
   sumProjectCounts,
+  ticketsForTab,
 } = require('../src/helpers.ts');
 
 const SRC = path.join(__dirname, '..', 'src');
@@ -249,6 +258,78 @@ async function main() {
     const css = readSrc('index.css');
     assert.match(css, /@media \(max-width: 720px\) \{[^}]*\.dashboard-stats \{[^}]*grid-template-columns: repeat\(2, 1fr\)/, 'the stat cards must go 2-up on mobile');
     assert.match(css, /\.dashboard-grid \{[^}]*grid-template-columns: 1fr/, 'the project cards must go single column on mobile');
+  });
+
+
+  // ---- Terminal-state Done semantics (ticket 9d47da27) ----------
+  // Rows as the list endpoint returns them: is_terminal judged
+  // server-side against each ticket's pinned definition. Published
+  // and feedback are terminal in their workflow; scanning is not.
+  const terminalRows = () => ([
+    { id: 'pub', status: 'published', is_terminal: true, project_id: 'p1', workflow_id: 'wf-pub', title: 'Pub' },
+    { id: 'feed', status: 'feedback', is_terminal: true, project_id: 'p1', workflow_id: 'wf-pub', title: 'Feed' },
+    { id: 'scan', status: 'scanning', is_terminal: false, project_id: 'p1', workflow_id: 'wf-pub', title: 'Scan' },
+    { id: 'del', status: 'delivered', is_terminal: true, project_id: 'p1', workflow_id: null, title: 'Del' },
+    { id: 'dev', status: 'in_dev', is_terminal: false, project_id: 'p1', workflow_id: null, title: 'Dev' },
+  ]);
+
+  await ok('9d47da27: Done grouping, filter and counts include published/feedback, out of Active/Other', () => {
+    const rows = terminalRows();
+    const grouped = groupTicketsByStatus(rows);
+    const byKey = Object.fromEntries(grouped.map((g) => [g.group.key, g.rows.map((r) => r.id)]));
+    assert.deepEqual(byKey.done.sort(), ['del', 'feed', 'pub']);
+    assert.deepEqual(byKey.other, ['scan'], 'non-terminal custom state stays in Other');
+    assert.deepEqual(byKey.working, ['dev']);
+    assert.deepEqual(
+      filterTicketsByStatusGroup(rows, 'done').map((r) => r.id).sort(),
+      ['del', 'feed', 'pub']
+    );
+    const counts = countTicketsByStatusGroup(rows);
+    assert.equal(counts.done, 3);
+    assert.equal(counts.other, 1);
+    assert.equal(counts.all, 5);
+    assert.equal(
+      Object.entries(counts).filter(([k]) => k !== 'all').reduce((n, [, v]) => n + v, 0),
+      counts.all,
+      'group counts sum to all'
+    );
+  });
+
+  await ok('9d47da27: Done tab uses the __terminal__ token; tab count agrees with its rows', () => {
+    const doneTab = QUEUE_TABS.find((t) => t.key === 'done');
+    assert.equal(doneTab.status, '__terminal__', 'never a hard-coded delivered,cancelled list');
+    const rows = terminalRows();
+    assert.deepEqual(ticketsForTab(rows, 'done').map((r) => r.id).sort(), ['del', 'feed', 'pub']);
+    const counts = countTicketsByTab(rows, [], '');
+    assert.equal(counts.done, 3);
+    assert.equal(counts.all, 5);
+  });
+
+  await ok('9d47da27: dashboard done count includes published/feedback via the pinned flag', () => {
+    const counts = countTicketsByProject(terminalRows(), undefined);
+    assert.deepEqual(counts.p1, { active: 1, pending: 1, done: 3, total: 5 });
+    assert.equal(statusBucketFor(undefined, 'published', true), 'done');
+    assert.equal(statusBucketFor(undefined, 'published', false), 'pending');
+    // Unannotated rows fall back to the workflow definition.
+    const workflow = {
+      states: [
+        { code: 'scanning', is_terminal: false },
+        { code: 'published', is_terminal: true },
+      ],
+    };
+    assert.equal(statusBucketFor(workflow, 'published'), 'done');
+    assert.equal(statusBucketFor(workflow, 'cancelled'), 'done', 'cancelled is terminal in every workflow');
+  });
+
+  await ok('9d47da27: overview bars include custom statuses and group named terminals as Done', () => {
+    const groups = overviewStatusGroups(
+      { in_dev: 2, published: 3, feedback: 1, scanning: 4, delivered: 5 },
+      ['published', 'feedback', 'delivered', 'cancelled']
+    );
+    const active = groups.find((g) => g.key === 'active').rows.filter((r) => r.count > 0);
+    const done = groups.find((g) => g.key === 'done').rows.filter((r) => r.count > 0);
+    assert.deepEqual(active.map((r) => r.status).sort(), ['in_dev', 'scanning']);
+    assert.deepEqual(done.map((r) => r.status).sort(), ['delivered', 'feedback', 'published']);
   });
 
   console.log(`\n${passed} dashboard redesign tests passed.`);

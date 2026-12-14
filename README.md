@@ -353,8 +353,8 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-875 tests in total: state machine 22, tickets 114, tasks 13, projects 50, workspaces 40, onboarding 56, agent-readable operating rules 13, public base URL 5, auth 40,
-admin 9, API keys 10, monitor 19, workflows 42, quick-create builder 12, documents 41, document tickets 16, document render 18, gantt helpers 35, admin nav 5, view hash 8, migrations 61, role lists 6, title bar 11, dashboard redesign 17, ticket detail redesign 20, projects redesign 27, tickets list redesign 25, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 10, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 9, admin users redesign 11.
+886 tests in total: state machine 22, tickets 117, tasks 13, projects 50, workspaces 40, onboarding 56, agent-readable operating rules 13, public base URL 5, auth 41,
+admin 9, API keys 10, monitor 20, workflows 42, quick-create builder 12, documents 42, document tickets 16, document render 18, gantt helpers 36, admin nav 5, view hash 8, migrations 61, role lists 6, title bar 11, dashboard redesign 21, ticket detail redesign 20, projects redesign 27, tickets list redesign 25, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 10, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 9, admin users redesign 11.
 
 ## Accounts & authentication
 
@@ -451,7 +451,25 @@ admin 9, API keys 10, monitor 19, workflows 42, quick-create builder 12, documen
   guard there is process: never chain claim and transition in one
   command without checking the claim result; a 409 means stop.
   Clarification and
-  terminal tickets are never claimable. One exception (ch. 40, ticket
+  terminal tickets are never claimable. Done is a bucket, not a state
+  name (ticket 9d47da27): a ticket in any terminal state of its own
+  pinned workflow definition — `published`, `feedback`, `done`,
+  `delivered`, `cancelled` — counts as Done in the Done tab, the
+  status-group chips and grouping, tab and group counts, Dashboard
+  buckets, and the Gantt (bar ends at `updated_at`, never stalled),
+  while its badge keeps the actual state label. `cancelled` is
+  terminal in every workflow even when unlisted; legacy tickets
+  without a workflow follow the built-in flow. List rows carry a
+  server-computed `is_terminal` flag judged against the pinned
+  definition, and `GET /api/tickets?status=__terminal__` is the Done
+  filter (resolved per ticket server-side, unioned with any plain
+  statuses in the same parameter) — never a hard-coded
+  `delivered,cancelled` list. The same rule governs dependency
+  satisfaction, the stall monitor, account removal (terminal tickets
+  keep their assignee; only non-terminal ones return to the queue),
+  prototype implementation badges (any non-cancelled terminal state
+  is Implemented; cancelled clears the badge), and the plan lock
+  (a terminal ticket's plan cannot change). One exception (ch. 40, ticket
   d9f355b4): a ticket whose dependencies are unmet or whose files
   overlap with an in-progress ticket still appears in the queue, but
   cannot be claimed until its dependencies have reached a terminal state and no
@@ -1160,8 +1178,8 @@ log records the role actually exercised.
 | `GET` | `/api/auth/me` | Current account and roles |
 | `GET` | `/api/meta/transitions` | Legal transition table (source of truth for the UI); `?workflow_id=` returns that workflow's table instead of the built-in one |
 | `POST` | `/api/tickets` | Create a ticket (PM role required; optional `project_id` and `workflow_id`, defaulting to the built-in flow; optional `depends_on` (UUID[] — ticket ids this ticket depends on) and `files` (TEXT[] — repo-relative paths this ticket will touch); entries are trimmed and de-duplicated, a non-UUID dependency or an empty file string is 400; both default to empty, so existing tickets carry no constraint) |
-| `PATCH` | `/api/tickets/:id/plan` | Set or adjust a ticket's plan after creation (leader only; the ticket must exist and not be terminal — a delivered ticket's plan is history; a field left out keeps its current value, null clears it; no transition row is written, since this is not a state change; verified to work on an `in_dev` ticket as well, ticket a0767724) |
-| `GET` | `/api/tickets?status=<state>&project_id=<id\|none>` | List tickets, optionally filtered by state and project; an assigned caller only sees their project's tickets |
+| `PATCH` | `/api/tickets/:id/plan` | Set or adjust a ticket's plan after creation (leader only; the ticket must exist and not be terminal — a terminal ticket's plan is history; a field left out keeps its current value, null clears it; no transition row is written, since this is not a state change; verified to work on an `in_dev` ticket as well, ticket a0767724) |
+| `GET` | `/api/tickets?status=<state>&project_id=<id\|none>` | List tickets, optionally filtered by state and project; `status=__terminal__` lists Done (any terminal state of each ticket's pinned workflow, ticket 9d47da27) and unions with plain states; every row carries `is_terminal`; an assigned caller only sees their project's tickets |
 | `GET` | `/api/tickets/:id` | One ticket with its full transition history; reading another project's ticket is rejected 403 `out_of_scope` for an assigned caller |
 | `GET` | `/api/tickets/:id/transitions` | Transition history of one ticket; same scope check as the detail |
 | `POST` | `/api/tickets/:id/transitions` | Transition a ticket (`to_status`, `reason`, `handoff`, `artifacts`); a transition on another project's ticket is rejected 403 `out_of_scope` for an assigned caller; a move into a terminal state is rejected 409 `tasks_incomplete` while any Task of the ticket is still open (the message names the open Tasks; moving to `cancelled` stays allowed) |

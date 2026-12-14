@@ -16,6 +16,8 @@
 // server/database.js (db.query / db.withTransaction); tests inject an
 // in-memory fake, so no live database is needed.
 const crypto = require('crypto');
+const sm = require('./stateMachine');
+const workflows = require('./workflows');
 const workspaces = require('./workspaces');
 
 const WORKFLOW_ROLES = ['pm', 'leader', 'engineer', 'reviewer', 'tester', 'deployer', 'ui_ux', 'video_producer', 'planner', 'worker', 'reporter'];
@@ -410,8 +412,10 @@ async function updateUser(db, id, { displayName, roles, isActive, kind }) {
 // transaction: tickets in non-terminal states assigned to the user
 // are unassigned (assignee_id NULL, so they return to the claimable
 // queue — the deletion is NOT blocked by in-progress tickets), while
-// delivered and cancelled tickets keep their owner, so the ticket
-// still shows who delivered it (ticket c1ff08e3); all of the user's
+// tickets in any terminal state of their own pinned workflow
+// definition (delivered, published, feedback, cancelled, ...) keep
+// their owner, so the ticket still shows who finished it (tickets
+// c1ff08e3, 9d47da27); all of the user's
 // API keys are revoked, all of their sessions are ended, and the
 // users row is deleted. The keys are revoked explicitly rather than
 // left to the ON DELETE CASCADE, so the operation is correct on its
@@ -436,7 +440,36 @@ async function deleteUser(db, id, requesterId) {
     }
   }
   await db.withTransaction(async (client) => {
-    await client.query("UPDATE tickets SET assignee_id = NULL WHERE assignee_id = $1 AND status NOT IN ('delivered', 'cancelled')", [id]);
+    // Terminal-ness is per ticket (its pinned definition), so it
+    // cannot be a status list in SQL: read the assigned tickets,
+    // judge each against its definition, unassign only the
+    // non-terminal ones (ticket 9d47da27). A ticket whose workflow
+    // row is gone counts as non-terminal unless cancelled, the
+    // universal terminal state.
+    const { rows: assigned } = await client.query(
+      'SELECT id, status, workflow_id, workflow_version_id FROM tickets WHERE assignee_id = $1',
+      [id]
+    );
+    const definitions = new Map();
+    const unassignIds = [];
+    for (const ticket of assigned) {
+      const key = ticket.workflow_version_id || ticket.workflow_id || '__builtin__';
+      if (!definitions.has(key)) {
+        const resolved = await workflows.definitionForTicket(client, ticket);
+        definitions.set(key, resolved.missing ? null : resolved.definition);
+      }
+      const definition = definitions.get(key);
+      const terminal = definition
+        ? sm.isTerminalFor(definition, ticket.status)
+        : ticket.status === 'cancelled';
+      if (!terminal) unassignIds.push(ticket.id);
+    }
+    if (unassignIds.length > 0) {
+      await client.query(
+        'UPDATE tickets SET assignee_id = NULL WHERE id = ANY($1)',
+        [unassignIds]
+      );
+    }
     await client.query('UPDATE api_keys SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = $1 AND revoked_at IS NULL', [id]);
     await client.query('DELETE FROM sessions WHERE user_id = $1', [id]);
     await client.query('DELETE FROM users WHERE id = $1', [id]);
