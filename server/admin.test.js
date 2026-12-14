@@ -5,6 +5,7 @@
 const assert = require('node:assert/strict');
 const admin = require('./admin.js');
 const onboarding = require('./onboarding.js');
+const { overviewStatusGroups } = require('../src/helpers.ts');
 
 let passed = 0;
 function ok(name, fn) {
@@ -60,22 +61,28 @@ class FakeDb {
       u.updated_at = new Date().toISOString();
       return { rows: [{ ...u, roles: [...u.roles] }] };
     }
-    if (sql === 'SELECT COUNT(*) AS count FROM tickets') {
-      return { rows: [{ count: String(this.tickets.length) }] };
-    }
-    if (sql === 'SELECT status, COUNT(*) AS count FROM tickets GROUP BY status') {
-      const counts = {};
-      for (const t of this.tickets) counts[t.status] = (counts[t.status] || 0) + 1;
-      return { rows: Object.entries(counts).map(([status, count]) => ({ status, count: String(count) })) };
-    }
     if (sql === 'SELECT COUNT(*) AS count FROM ticket_transitions') {
       return { rows: [{ count: String(this.transitions.length) }] };
     }
-    // S2 actor-filtered overview (ticket fdc8d948): ticket rows
-    // with their Workspace, transition ticket ids, and a wider
-    // recent window the service filters down to visible tickets.
-    if (sql === 'SELECT id, status, workspace_id FROM tickets') {
-      return { rows: this.tickets.map((t) => ({ id: t.id, status: t.status, workspace_id: t.workspace_id ?? null })) };
+    // Ticket rows with their Workspace and pinned workflow, so the
+    // overview can count by status and name the terminal statuses
+    // from the definitions (tickets fdc8d948, 9d47da27); transition
+    // ticket ids and a wider recent window follow for the
+    // actor-filtered path.
+    if (sql === 'SELECT id, status, workspace_id, workflow_id, workflow_version_id FROM tickets') {
+      return {
+        rows: this.tickets.map((t) => ({
+          id: t.id,
+          status: t.status,
+          workspace_id: t.workspace_id ?? null,
+          workflow_id: t.workflow_id ?? null,
+          workflow_version_id: t.workflow_version_id ?? null,
+        })),
+      };
+    }
+    if (sql === 'SELECT * FROM workflows WHERE id = $1') {
+      const w = this.workflows.find((x) => x.id === params[0]);
+      return { rows: w ? [{ ...w }] : [] };
     }
     if (sql === 'SELECT ticket_id FROM ticket_transitions') {
       return { rows: this.transitions.map((t) => ({ ticket_id: t.ticket_id })) };
@@ -385,6 +392,41 @@ async function main() {
     const full = await admin.getOverview(db);
     assert.equal(full.tickets.total, 4);
     assert.equal(full.transitions.total, 17);
+  });
+
+  await ok('9d47da27: overview names terminal statuses from pinned definitions, so published groups as Done', async () => {
+    const db = seedDb();
+    db.workflows = [{
+      id: 'wf-pub',
+      name: 'Publishing',
+      project_id: 'proj-1',
+      states: [
+        { code: 'scanning', label: 'Scanning', is_start: true, is_terminal: false },
+        { code: 'published', label: 'Published', is_start: false, is_terminal: true },
+        { code: 'feedback', label: 'Feedback', is_start: false, is_terminal: true },
+      ],
+      transitions: [],
+      roles: { scanning: { role: 'worker' }, published: { role: null }, feedback: { role: null } },
+    }];
+    db.tickets.push(
+      { id: 't-pub', status: 'published', workflow_id: 'wf-pub' },
+      { id: 't-scan', status: 'scanning', workflow_id: 'wf-pub' }
+    );
+    const overview = await admin.getOverview(db);
+    assert.equal(overview.tickets.byStatus.published, 1);
+    assert.ok(overview.tickets.terminalStatuses.includes('published'), 'published is terminal in its definition');
+    assert.ok(overview.tickets.terminalStatuses.includes('feedback'), 'the definition terminal states are named');
+    assert.ok(overview.tickets.terminalStatuses.includes('delivered'), 'built-in terminals are named');
+    assert.ok(overview.tickets.terminalStatuses.includes('cancelled'), 'cancelled is universal');
+    assert.ok(!overview.tickets.terminalStatuses.includes('scanning'), 'scanning stays active');
+    assert.ok(!overview.tickets.terminalStatuses.includes('in_dev'), 'in_dev stays active');
+    const groups = overviewStatusGroups(overview.tickets.byStatus, overview.tickets.terminalStatuses);
+    const active = groups.find((g) => g.key === 'active').rows.filter((r) => r.count > 0).map((r) => r.status);
+    const done = groups.find((g) => g.key === 'done').rows.filter((r) => r.count > 0).map((r) => r.status);
+    assert.ok(done.includes('published'), 'published ticket groups under Done');
+    assert.ok(done.includes('delivered'), 'delivered ticket groups under Done');
+    assert.ok(active.includes('scanning'), 'scanning ticket groups under Active');
+    assert.ok(!active.includes('published'), 'published is not Active');
   });
 
   console.log(`\n${passed} admin overview tests passed.`);

@@ -10,7 +10,6 @@
 // unchanged.
 import { useState } from 'react';
 import {
-  ALL_STATUSES,
   formatTime,
   overviewAttention,
   overviewStatusGroups,
@@ -55,8 +54,10 @@ export default function AdminOverview({
         return true;
       })
     : [];
+  // Every counted status, custom workflow statuses included — a
+  // large published bar must not exceed 100% width (ticket 9d47da27).
   const maxCount = overview
-    ? Math.max(0, ...ALL_STATUSES.map((status) => overview.tickets.byStatus[status] || 0))
+    ? Math.max(0, ...Object.values(overview.tickets.byStatus))
     : 0;
 
   return (
@@ -94,7 +95,7 @@ export default function AdminOverview({
             </div>
           </div>
           <h3 className="section">Tickets by status</h3>
-          {overviewStatusGroups(overview.tickets.byStatus).map((group) => {
+          {overviewStatusGroups(overview.tickets.byStatus, overview.tickets.terminalStatuses).map((group) => {
             const rows = group.rows.filter((row) => showEmpty || row.count > 0);
             if (rows.length === 0) return null;
             return (

@@ -15,6 +15,8 @@
 // tests) the overview is the full one, as before.
 const { publicUser } = require('./auth');
 const onboarding = require('./onboarding');
+const sm = require('./stateMachine');
+const workflows = require('./workflows');
 const workspaces = require('./workspaces');
 
 async function getOverview(db, actor) {
@@ -24,31 +26,63 @@ async function getOverview(db, actor) {
     throw new Error('Database health check failed.');
   }
   const users = await db.query('SELECT * FROM users ORDER BY created_at ASC, id ASC');
-  let ticketTotalCount;
-  let byStatusMap = {};
+  // Ticket rows, not bare SQL counts: the status bars need each
+  // visible ticket's pinned workflow definition to know which
+  // statuses are terminal (ticket 9d47da27 — a published ticket is
+  // Done, not Active). One definition lookup per distinct
+  // version/workflow, as in attachTerminalFlags (server/tickets.js).
+  const { rows: ticketRows } = await db.query(
+    'SELECT id, status, workspace_id, workflow_id, workflow_version_id FROM tickets'
+  );
+  const visibleTickets = actor ? workspaces.filterVisible(actor, ticketRows) : ticketRows;
+  const ticketTotalCount = visibleTickets.length;
+  const byStatusMap = {};
+  for (const t of visibleTickets) {
+    byStatusMap[t.status] = (byStatusMap[t.status] || 0) + 1;
+  }
+  // The terminal status codes among the visible tickets, read off
+  // their pinned definitions' is_terminal flags — never a hard-coded
+  // list. The built-in definition's own terminals are always named
+  // (its zero-count rows still group as Done), and 'cancelled' is
+  // terminal in every workflow even when unlisted. A bare status
+  // count carries no workflow, so a code terminal in one visible
+  // definition groups as Done even if another workflow keeps it
+  // active; per-ticket surfaces read the is_terminal flag instead.
+  const terminalStatuses = new Set(['cancelled']);
+  const definitions = new Map();
+  function addTerminalStates(definition) {
+    for (const state of (definition && definition.states) || []) {
+      if (sm.isTerminalFor(definition, state.code)) terminalStatuses.add(state.code);
+    }
+  }
+  async function definitionFor(ticket) {
+    const key = ticket.workflow_version_id || ticket.workflow_id || '__builtin__';
+    if (!definitions.has(key)) {
+      const resolved = await workflows.definitionForTicket(db, ticket);
+      const definition = resolved.missing ? null : resolved.definition;
+      definitions.set(key, definition);
+      addTerminalStates(definition);
+    }
+    return definitions.get(key);
+  }
+  addTerminalStates(sm.BUILTIN_DEFINITION);
+  for (const t of visibleTickets) {
+    const definition = await definitionFor(t);
+    if (definition && sm.isTerminalFor(definition, t.status)) {
+      terminalStatuses.add(t.status);
+    }
+  }
   let transitionTotalCount;
   let recentRows;
   if (!actor) {
-    const ticketTotal = await db.query('SELECT COUNT(*) AS count FROM tickets');
-    const byStatus = await db.query('SELECT status, COUNT(*) AS count FROM tickets GROUP BY status');
     const transitionTotal = await db.query('SELECT COUNT(*) AS count FROM ticket_transitions');
     const recent = await db.query(
       'SELECT * FROM ticket_transitions ORDER BY created_at DESC, id DESC LIMIT 10'
     );
-    ticketTotalCount = parseInt(ticketTotal.rows[0].count, 10);
-    for (const row of byStatus.rows) {
-      byStatusMap[row.status] = parseInt(row.count, 10);
-    }
     transitionTotalCount = parseInt(transitionTotal.rows[0].count, 10);
     recentRows = recent.rows;
   } else {
-    const { rows: ticketRows } = await db.query('SELECT id, status, workspace_id FROM tickets');
-    const visibleTickets = workspaces.filterVisible(actor, ticketRows);
     const visibleTicketIds = new Set(visibleTickets.map((t) => t.id));
-    ticketTotalCount = visibleTickets.length;
-    for (const t of visibleTickets) {
-      byStatusMap[t.status] = (byStatusMap[t.status] || 0) + 1;
-    }
     const { rows: transitionTicketRows } = await db.query('SELECT ticket_id FROM ticket_transitions');
     transitionTotalCount = transitionTicketRows.filter((r) => visibleTicketIds.has(r.ticket_id)).length;
     // Recent audit rows: fetch a generous window and keep the
@@ -118,6 +152,7 @@ async function getOverview(db, actor) {
     tickets: {
       total: ticketTotalCount,
       byStatus: byStatusMap,
+      terminalStatuses: [...terminalStatuses].sort(),
     },
     transitions: {
       total: transitionTotalCount,

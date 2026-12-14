@@ -427,7 +427,11 @@ export interface LoginResponse {
 
 export interface AdminOverview {
   users: { count: number; list: User[] };
-  tickets: { total: number; byStatus: Record<string, number> };
+  // terminalStatuses: the status codes that are terminal in the
+  // visible tickets' pinned workflow definitions (plus the built-in
+  // terminals and the universal cancelled), so the status bars group
+  // published/feedback as Done, not Active (ticket 9d47da27).
+  tickets: { total: number; byStatus: Record<string, number>; terminalStatuses: string[] };
   transitions: { total: number; recent: Transition[] };
   onboarding_sync: {
     projects: {

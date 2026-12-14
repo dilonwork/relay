@@ -71,6 +71,7 @@ Tickets carry project development work through a pipeline: the PM creates a requ
 49. YouTube Merge: One Multi-Workflow Project, Archived Source, Handoff Link (S5)
 50. Workspace Onboarding: One-Click Slot Provisioning with Keys and Onboarding Documents
 51. Zero-Basis Partner Package: Self-Sufficient Setup Guide and Simulated Acceptance
+52. Every Workflow Terminal State Counts as Done
 - Appendix A State Code Reference
 - Appendix B Ticket Lifecycle Example
 
@@ -3559,16 +3560,27 @@ claim refusal, plan-lock message (`tickets.test.js`); assignee
 preservation (`auth.test.js`); implementation badge
 (`documents.test.js`); stall exclusion (`monitor.test.js`); Done
 grouping/filter/counts/tab, Dashboard done count, overview bars
-(`dashboard.test.js`); Gantt end-time and stall (`gantt.test.js`).
+(`dashboard.test.js`); overview `terminalStatuses` wiring grouping
+a published ticket under Done (`admin.test.js`,
+`adminOverview.test.js`); Gantt end-time and stall
+(`gantt.test.js`).
 Existing delivered/cancelled behaviour is unchanged.
 
-### Known gaps deferred
+### Admin Overview bars
 
 The Admin Overview status bars receive bare per-status counts with
-no workflow attached, so `overviewStatusGroups` can only group
-custom terminal states as Done when the caller names them
-(`terminalStatuses`); custom statuses are at least included in the
-bars instead of vanishing. Wiring the terminal set through the
-overview payload (`server/admin.js`, `src/api.ts`,
-`src/AdminOverview.tsx`) is a follow-up outside this ticket's plan
-files.
+no workflow attached, so the overview payload names the terminal
+set alongside the counts: `GET /api/admin/overview` returns
+`terminalStatuses`, derived in `server/admin.js` from the visible
+tickets' pinned definitions' `is_terminal` flags (plus the
+built-in definition's own terminals and the universal
+`cancelled`), and `src/AdminOverview.tsx` passes it to
+`overviewStatusGroups(byStatus, terminalStatuses)` — a published
+or feedback ticket groups under Done, not Active. A bare count
+carries no workflow, so a code terminal in one visible definition
+groups as Done even if another workflow keeps it active;
+per-ticket surfaces read the `is_terminal` flag instead. The bar
+scale (`maxCount`) covers every counted status, custom ones
+included, so no bar exceeds 100% width. The Gantt bar end reads
+the same pinned flag (`isTerminalTicket(t, workflow)` in
+`src/TicketGantt.tsx`), never the live template.
