@@ -212,18 +212,23 @@ async function getCategoryRow(db, id) {
 }
 
 // Implementation status of a prototype, derived from its linked
-// implementation ticket (ticket b14207c5, design doc ch. 26):
-// 'delivered' -> the prototype is implemented; 'cancelled' -> the
-// link is dead (no badge, and Implement is allowed again — a
-// cancelled attempt must not block a fresh one); any other status
-// -> the implementation is in progress. A document with no link has
-// no status. The status is derived at read time, never stored: the
-// ticket moves on, the badge follows it.
-function implementationStatusFor(ticketStatus) {
+// implementation ticket (ticket b14207c5, design doc ch. 26;
+// terminal semantics ticket 9d47da27): any non-cancelled terminal
+// state of the ticket's own pinned workflow definition (delivered,
+// published, feedback, done, ...) -> the prototype is implemented;
+// 'cancelled' -> the link is dead (no badge, and Implement is
+// allowed again — a cancelled attempt must not block a fresh one);
+// any other status -> the implementation is in progress. A document
+// with no link has no status. The status is derived at read time,
+// never stored: the ticket moves on, the badge follows it. Without
+// a definition the built-in flow's terminals apply (legacy tickets).
+function implementationStatusFor(ticketStatus, definition) {
   if (!ticketStatus) return null;
-  if (ticketStatus === 'delivered') return 'implemented';
   if (ticketStatus === 'cancelled') return null;
-  return 'in_progress';
+  const terminal = definition
+    ? sm.isTerminalFor(definition, ticketStatus)
+    : sm.isTerminalFor(sm.BUILTIN_DEFINITION, ticketStatus);
+  return terminal ? 'implemented' : 'in_progress';
 }
 
 // Attach the implementation badge data to document rows: the stored
@@ -243,13 +248,34 @@ async function attachImplementationStatus(db, docs, actor) {
   const linked = docs.filter((d) => d.implementation_ticket_id);
   if (!linked.length) return docs;
   const ids = [...new Set(linked.map((d) => d.implementation_ticket_id))];
-  const { rows } = await db.query('SELECT id, status, workspace_id FROM tickets WHERE id = ANY($1)', [ids]);
+  const { rows } = await db.query(
+    'SELECT id, status, workspace_id, workflow_id, workflow_version_id FROM tickets WHERE id = ANY($1)',
+    [ids]
+  );
   const byId = new Map(rows.map((r) => [r.id, r]));
+  // Terminal-ness follows each linked ticket's pinned definition
+  // (ticket 9d47da27), cached per version/workflow like the upload
+  // anchor above. A missing workflow row leaves only the universal
+  // cancelled rule, which implementationStatusFor applies first.
+  const definitions = new Map();
+  async function definitionFor(ticket) {
+    const key = ticket.workflow_version_id || ticket.workflow_id || '';
+    if (!definitions.has(key)) {
+      const resolved = await workflows.definitionForTicket(db, ticket);
+      definitions.set(key, resolved.missing ? null : resolved.definition);
+    }
+    return definitions.get(key);
+  }
   for (const doc of linked) {
     const ticket = byId.get(doc.implementation_ticket_id);
-    doc.implementation_status = ticket && workspaces.rowVisibleTo(actor, ticket)
-      ? implementationStatusFor(ticket.status)
-      : null;
+    if (!ticket || !workspaces.rowVisibleTo(actor, ticket)) {
+      doc.implementation_status = null;
+      continue;
+    }
+    const definition = await definitionFor(ticket);
+    doc.implementation_status = definition
+      ? implementationStatusFor(ticket.status, definition)
+      : (ticket.status === 'cancelled' ? null : 'in_progress');
   }
   return docs;
 }

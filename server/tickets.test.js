@@ -4050,6 +4050,87 @@ async function main() {
     assert.equal(seen.status, 404);
   });
 
+
+  // ---- Terminal-state Done semantics (ticket 9d47da27) ----------
+  // A custom workflow with two non-cancelled terminal states,
+  // published and feedback: every Done surface must treat them as
+  // Done, driven by the pinned definition, never a status list.
+  const terminalFlow = (db) => db.seedCustomWorkflow({
+    name: 'Publish flow',
+    states: [
+      { code: 'scanning', is_start: true, is_terminal: false },
+      { code: 'producing', is_start: false, is_terminal: false },
+      { code: 'published', is_start: false, is_terminal: true },
+      { code: 'feedback', is_start: false, is_terminal: true },
+    ],
+    transitions: [
+      { from: 'scanning', to: 'producing', role: 'worker' },
+      { from: 'producing', to: 'published', role: 'engineer' },
+      { from: 'producing', to: 'feedback', role: 'engineer' },
+    ],
+    roles: {
+      scanning: { role: 'worker', responsibilities: 'Scan' },
+      producing: { role: 'engineer', responsibilities: 'Produce' },
+      published: { role: null, responsibilities: 'Done' },
+      feedback: { role: null, responsibilities: 'Done' },
+    },
+  }, 'proj-1');
+
+  await ok('9d47da27: list rows carry is_terminal from the pinned definition; __terminal__ filter is Done', async () => {
+    const db = new FakeDb();
+    const wf = terminalFlow(db);
+    db.seedTicket({ id: 't-pub', status: 'published', workflow_id: wf.id, project_id: 'proj-1' });
+    db.seedTicket({ id: 't-feed', status: 'feedback', workflow_id: wf.id, project_id: 'proj-1' });
+    db.seedTicket({ id: 't-scan', status: 'scanning', workflow_id: wf.id, project_id: 'proj-1' });
+    // Cancelled is terminal even though the workflow never lists it.
+    db.seedTicket({ id: 't-cancel', status: 'cancelled', workflow_id: wf.id, project_id: 'proj-1' });
+    // Legacy built-in tickets keep their behaviour.
+    db.seedTicket({ id: 't-delivered', status: 'delivered' });
+    db.seedTicket({ id: 't-dev', status: 'in_dev' });
+    const all = await tickets.listTickets(db, null, null, null, null);
+    const flag = Object.fromEntries(all.map((r) => [r.id, r.is_terminal]));
+    assert.deepEqual(flag, {
+      't-pub': true, 't-feed': true, 't-scan': false,
+      't-cancel': true, 't-delivered': true, 't-dev': false,
+    });
+    const done = await tickets.listTickets(db, ['__terminal__'], null, null, null);
+    assert.deepEqual(done.map((r) => r.id).sort(), ['t-cancel', 't-delivered', 't-feed', 't-pub']);
+    // Combined with a plain status it unions.
+    const union = await tickets.listTickets(db, ['scanning', '__terminal__'], null, null, null);
+    assert.deepEqual(union.map((r) => r.id).sort(), ['t-cancel', 't-delivered', 't-feed', 't-pub', 't-scan']);
+    // A plain status filter is unchanged.
+    const plain = await tickets.listTickets(db, ['published'], null, null, null);
+    assert.deepEqual(plain.map((r) => r.id), ['t-pub']);
+  });
+
+  await ok('9d47da27: a published dependency satisfies depends_on; published is never claimable', async () => {
+    const db = new FakeDb();
+    const wf = terminalFlow(db);
+    db.seedTicket({ id: 't-pub', status: 'published', workflow_id: wf.id, project_id: 'proj-1' });
+    db.seedTicket({ id: 't-feed', status: 'feedback', workflow_id: wf.id, project_id: 'proj-1' });
+    db.seedTicket({
+      id: 't-next', status: 'scanning', workflow_id: wf.id, project_id: 'proj-1',
+      depends_on: ['t-pub', 't-feed'],
+    });
+    const queue = await tickets.listClaimable(db, ['worker', 'engineer', 'pm'], null, null, null);
+    assert.deepEqual(queue.map((q) => q.id), ['t-next'], 'terminal tickets never enter the queue');
+    const claimed = await tickets.claimTicket(db, 't-next', { actorId: 'worker-1', actorRoles: ['worker'] });
+    assert.equal(claimed.ok, true, JSON.stringify(claimed));
+    const claimTerminal = await tickets.claimTicket(db, 't-pub', { actorId: 'eng-1', actorRoles: ['engineer'] });
+    assert.deepEqual([claimTerminal.ok, claimTerminal.status, claimTerminal.error], [false, 403, 'terminal']);
+  });
+
+  await ok('9d47da27: plan PATCH on a published ticket is refused naming the actual state', async () => {
+    const db = new FakeDb();
+    const wf = terminalFlow(db);
+    db.seedTicket({ id: 't-pub', status: 'published', workflow_id: wf.id, project_id: 'proj-1' });
+    const refused = await tickets.updateTicketPlan(db, 't-pub', {
+      actorId: 'leader-1', actorRoles: ['leader'], dependsOn: [], files: [],
+    });
+    assert.deepEqual([refused.ok, refused.status, refused.error], [false, 403, 'terminal']);
+    assert.match(refused.message, /Ticket is published; a terminal ticket's plan cannot change\./);
+  });
+
   console.log(`\n${passed} ticket service tests passed.`);
 }
 

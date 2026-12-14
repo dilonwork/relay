@@ -20,11 +20,18 @@ export const STATUS_LABELS: Record<string, string> = {
 export const ALL_STATUSES = Object.keys(STATUS_LABELS);
 
 // The four fixed groups cover only the 14 built-in states. The
-// 'Other' catch-all (ticket 9a0c1efe) holds every ticket whose status
-// is in none of the fixed groups — the Prototype flow states and
-// every custom workflow state — so no ticket is invisible on the
-// ALL tab with group-by on. The catchAll flag is the marker; do not
-// special-case on the key string.
+// 'Other' catch-all (ticket 9a0c1efe) holds every non-terminal
+// ticket whose status is in none of the fixed groups — the
+// Prototype flow states and every custom workflow state — so no
+// ticket is invisible on the ALL tab with group-by on. Done is a
+// bucket, not a status list (ticket 9d47da27): any ticket in a
+// terminal state of its own pinned workflow definition (published,
+// feedback, done, delivered, cancelled, ...) groups as Done, judged
+// by the server-attached is_terminal flag (isTerminalTicket below);
+// the statuses listed on the done group are only the built-in
+// flow's own terminals, the fallback for unannotated rows. Badges
+// keep the actual state label. The catchAll flag is the marker; do
+// not special-case on the key string.
 export const STATUS_GROUPS: { key: string; label: string; statuses: string[]; catchAll?: boolean }[] = [
   { key: 'working', label: 'Working', statuses: ['decomposing', 'in_dev', 'in_review', 'in_test', 'deploying'] },
   { key: 'waiting', label: 'Waiting', statuses: ['requirement', 'pending_dev', 'pending_review', 'pending_test', 'pending_deploy'] },
@@ -54,32 +61,33 @@ export function shortStatusLabel(code: string): string {
   return SHORT_STATUS_LABELS[code] || STATUS_LABELS[code] || code;
 }
 
-export function filterTicketsByStatusGroup<T extends { status: string }>(tickets: T[], groupKey: string): T[] {
+// The one grouping rule every list surface shares (ticket
+// 9d47da27): terminal (per the ticket's pinned definition, carried
+// as is_terminal) is Done whatever the status is called; otherwise
+// the fixed group listing the status; otherwise the Other catch-all.
+// A status named like a built-in terminal but non-terminal in its
+// own workflow is not Done.
+export function statusGroupKeyFor<T extends { status: string; is_terminal?: boolean }>(ticket: T): string {
+  if (isTerminalTicket(ticket)) return 'done';
+  const group = STATUS_GROUPS.find(
+    (g) => !g.catchAll && g.key !== 'done' && g.statuses.includes(ticket.status)
+  );
+  return group ? group.key : 'other';
+}
+
+export function filterTicketsByStatusGroup<T extends { status: string; is_terminal?: boolean }>(tickets: T[], groupKey: string): T[] {
   if (!groupKey || groupKey === 'all') return tickets;
   const group = STATUS_GROUPS.find((g) => g.key === groupKey);
   if (!group) return tickets;
-  if (group.catchAll) {
-    // Catch-all ('Other'): every ticket whose status is in none of
-    // the fixed groups.
-    const listed = new Set(STATUS_GROUPS.filter((g) => !g.catchAll).flatMap((g) => g.statuses));
-    return tickets.filter((t) => !listed.has(t.status));
-  }
-  const set = new Set(group.statuses);
-  return tickets.filter((t) => set.has(t.status));
+  return tickets.filter((t) => statusGroupKeyFor(t) === group.key);
 }
 
-export function countTicketsByStatusGroup<T extends { status: string }>(tickets: T[]): Record<string, number> {
+export function countTicketsByStatusGroup<T extends { status: string; is_terminal?: boolean }>(tickets: T[]): Record<string, number> {
   const counts: Record<string, number> = { all: tickets.length };
   for (const g of STATUS_GROUPS) counts[g.key] = 0;
-  // The catch-all group ('Other') counts every ticket whose status is
-  // in none of the fixed groups, so the group counts sum to all.
-  const fixed = STATUS_GROUPS.filter((g) => !g.catchAll);
-  const catchAll = STATUS_GROUPS.filter((g) => g.catchAll);
-  for (const t of tickets) {
-    const group = fixed.find((g) => g.statuses.includes(t.status));
-    if (group) counts[group.key]++;
-    else for (const g of catchAll) counts[g.key]++;
-  }
+  // Same classification as the filter and the grouping, so a chip's
+  // count is exactly the rows it shows and the counts sum to all.
+  for (const t of tickets) counts[statusGroupKeyFor(t)]++;
   return counts;
 }
 
@@ -112,22 +120,31 @@ export function overviewAttention(
 // for the proportional bars — Active is every non-terminal status in
 // workflow order (clarification states included), Done is the terminal
 // statuses. Zero-count rows are included here; the component hides
-// them behind the "Show empty states" toggle.
+// them behind the "Show empty states" toggle. Custom workflow
+// statuses present in byStatus are included too (ticket 9d47da27 —
+// a published ticket must not vanish from the bars); which of them
+// are terminal is the caller's to say via terminalStatuses, because
+// a bare status count carries no workflow. Without it only the
+// built-in terminals (plus the universal cancelled) count as Done.
 export function overviewStatusGroups(
-  byStatus: Record<string, number>
+  byStatus: Record<string, number>,
+  terminalStatuses?: Iterable<string>
 ): {
   key: string;
   label: string;
   rows: { status: string; count: number; clarification: boolean }[];
 }[] {
-  const rows = ALL_STATUSES.map((status) => ({
+  const terminals = new Set(terminalStatuses || TERMINAL_STATUSES);
+  terminals.add('cancelled');
+  const extra = Object.keys(byStatus).filter((status) => !ALL_STATUSES.includes(status));
+  const rows = [...ALL_STATUSES, ...extra].map((status) => ({
     status,
     count: byStatus[status] || 0,
     clarification: CLARIFICATION_STATUSES.includes(status),
   }));
   return [
-    { key: 'active', label: 'Active', rows: rows.filter((row) => !TERMINAL_STATUSES.has(row.status)) },
-    { key: 'done', label: 'Done', rows: rows.filter((row) => TERMINAL_STATUSES.has(row.status)) },
+    { key: 'active', label: 'Active', rows: rows.filter((row) => !terminals.has(row.status)) },
+    { key: 'done', label: 'Done', rows: rows.filter((row) => terminals.has(row.status)) },
   ];
 }
 
@@ -176,22 +193,16 @@ export function filterAdminUsers<
   });
 }
 
-export function groupTicketsByStatus<T extends { status: string }>(
+export function groupTicketsByStatus<T extends { status: string; is_terminal?: boolean }>(
   tickets: T[]
 ): { group: { key: string; label: string; statuses: string[] }; rows: T[] }[] {
-  // The catch-all group ('Other') holds every ticket whose status is
-  // in none of the fixed groups, so no ticket is dropped.
-  const listed = new Set(STATUS_GROUPS.filter((g) => !g.catchAll).flatMap((g) => g.statuses));
-  return STATUS_GROUPS.map((g) => {
-    if (g.catchAll) {
-      return { group: g, rows: tickets.filter((t) => !listed.has(t.status)) };
-    }
-    const set = new Set(g.statuses);
-    return {
-      group: g,
-      rows: tickets.filter((t) => set.has(t.status)),
-    };
-  });
+  // Same classification as the filter and the counts
+  // (statusGroupKeyFor): terminal tickets group as Done under their
+  // own state label, the catch-all holds the rest, no ticket drops.
+  return STATUS_GROUPS.map((g) => ({
+    group: g,
+    rows: tickets.filter((t) => statusGroupKeyFor(t) === g.key),
+  }));
 }
 
 // Group-by-project (ticket 76c05e65): one group per project, headed
@@ -265,8 +276,14 @@ export function chatRoomFor(projectName: string | null | undefined, role: string
   return projectName ? `${projectName} ${label}` : `${label} (unassigned)`;
 }
 
-// Queue tabs: every "waiting" state is its own queue; done groups the two
-// terminal states. `status` is the ?status= filter value (or null for all).
+// Queue tabs: every "waiting" state is its own queue; Done is every
+// ticket in a terminal state of its own pinned workflow (ticket
+// 9d47da27), never a hard-coded delivered,cancelled list. `status`
+// is the ?status= filter value (or null for all); Done's value is
+// the server's reserved __terminal__ token, resolved per ticket
+// against its pinned definition (server/tickets.js), and the
+// client-side tab filter reads the same is_terminal flag the list
+// rows carry, so tab counts and rows agree.
 // The claimable tab is different: it calls /api/queue, which returns only
 // the tickets the current user's roles can pick up — waiting-for-pickup
 // states plus any unowned ticket in a state the caller owns (ticket
@@ -293,7 +310,7 @@ export const QUEUE_TABS: { key: string; label: string; status: string | null }[]
   { key: 'pending_test', label: 'Pending test', status: 'pending_test' },
   { key: 'needs_acceptance_clarification', label: 'Needs acceptance clarification', status: 'needs_acceptance_clarification' },
   { key: 'pending_deploy', label: 'Pending deploy', status: 'pending_deploy' },
-  { key: 'done', label: 'Done', status: 'delivered,cancelled' },
+  { key: 'done', label: 'Done', status: '__terminal__' },
 ];
 
 export function statusLabel(code: string): string {
@@ -309,12 +326,36 @@ export function stateLabelFor(workflow: Workflow | null | undefined, code: strin
   return statusLabel(code);
 }
 
-// Workflow-aware terminal check: the workflow's own is_terminal flag
-// wins; otherwise the built-in terminal set.
+// Workflow-aware terminal check: 'cancelled' is terminal in every
+// workflow, even when unlisted; otherwise the workflow's own
+// is_terminal flag wins; a state the workflow does not list falls
+// back to the built-in terminal set (legacy tickets).
 export function isTerminalFor(workflow: Workflow | null | undefined, code: string): boolean {
+  if (code === 'cancelled') return true;
   const state = workflow?.states?.find((s) => s.code === code);
   if (state) return !!state.is_terminal;
   return TERMINAL_STATUSES.has(code);
+}
+
+// Terminal check for one ticket row (ticket 9d47da27): the server
+// attaches is_terminal judged against the ticket's pinned workflow
+// version definition, and that flag wins over everything — the live
+// template may have moved since the ticket was created. Rows
+// without the flag (older payloads, hand-built fixtures) fall back
+// to the workflow definition when given, else the built-in set.
+export function isTerminalTicket(
+  ticket: { status: string; is_terminal?: boolean },
+  workflow?: Workflow | null
+): boolean {
+  if (typeof ticket.is_terminal === 'boolean') return ticket.is_terminal;
+  return isTerminalFor(workflow, ticket.status);
+}
+
+// The is_terminal flag off a Ticket row. The Ticket type does not
+// declare it yet, so read it through a cast; undefined when absent.
+function terminalFlagOf(ticket: Ticket): boolean | undefined {
+  const flag = (ticket as { is_terminal?: unknown }).is_terminal;
+  return typeof flag === 'boolean' ? flag : undefined;
 }
 
 export function formatTime(iso: string): string {
@@ -326,6 +367,9 @@ export function formatTime(iso: string): string {
 // from created_at to updated_at (or now while the ticket is not
 // terminal). Task relations are the ticket's own status journey, read
 // from its transition history.
+// The built-in flow's own terminal states — the fallback for rows
+// and tickets with no workflow definition, never the definition of
+// Done for a custom workflow (ticket 9d47da27).
 export const TERMINAL_STATUSES = new Set(['delivered', 'cancelled']);
 
 // The two states where a ticket is waiting on clarification from the
@@ -389,7 +433,7 @@ export function ganttRange(
   for (const t of tickets) {
     const start = new Date(t.created_at).getTime();
     const workflow = workflowById && t.workflow_id ? workflowById.get(t.workflow_id) : undefined;
-    const end = isTerminalFor(workflow, t.status) ? new Date(t.updated_at).getTime() : now;
+    const end = isTerminalTicket(t, workflow) ? new Date(t.updated_at).getTime() : now;
     if (start < min) min = start;
     if (end > max) max = end;
   }
@@ -509,7 +553,7 @@ export function isStalledTicket(
   workflow: Workflow | null | undefined,
   now: number = Date.now()
 ): boolean {
-  if (isTerminalFor(workflow, ticket.status)) return false;
+  if (isTerminalTicket(ticket, workflow)) return false;
   if (workflow) {
     const hasPickup = (workflow.transitions || []).some(
       (t) => t.from === ticket.status && t.kind === 'pickup'
@@ -588,7 +632,7 @@ export function segmentsFromTransitions(
   now: number = Date.now()
 ): GanttSegment[] {
   const start = new Date(ticket.created_at).getTime();
-  const end = isTerminalFor(workflow, ticket.status)
+  const end = isTerminalTicket(ticket, workflow)
     ? new Date(ticket.updated_at).getTime()
     : now;
   const fallback = (): GanttSegment[] => [
@@ -741,8 +785,17 @@ export function formatStalledAge(ageMs: number): string {
 // states named in_* (the working convention), the rest waiting.
 export type TicketBucket = 'active' | 'pending' | 'done';
 
-export function statusBucketFor(workflow: Workflow | null | undefined, status: string): TicketBucket {
-  if (isTerminalFor(workflow, status)) return 'done';
+export function statusBucketFor(
+  workflow: Workflow | null | undefined,
+  status: string,
+  isTerminal?: boolean
+): TicketBucket {
+  // The server-attached pinned-definition flag wins when present
+  // (ticket 9d47da27); the workflow argument is the fallback.
+  const terminal = typeof isTerminal === 'boolean'
+    ? isTerminal
+    : isTerminalFor(workflow, status);
+  if (terminal) return 'done';
   if (status.startsWith('in_') || status === 'decomposing' || status === 'deploying') {
     return 'active';
   }
@@ -774,7 +827,7 @@ export function countTicketsByProject(
     const key = t.project_id || 'none';
     const counts = out[key] || (out[key] = { ...EMPTY_COUNTS });
     const workflow = workflowById && t.workflow_id ? workflowById.get(t.workflow_id) : undefined;
-    counts[statusBucketFor(workflow, t.status)] += 1;
+    counts[statusBucketFor(workflow, t.status, terminalFlagOf(t))] += 1;
     counts.total += 1;
   }
   return out;
@@ -789,7 +842,10 @@ export function countTicketsByProject(
 // Rows for one tab. The Claimable tab is the role-filtered queue
 // (/api/queue), not a status filter — it comes from the queue rows.
 // Every other tab filters the loaded tickets by its QUEUE_TABS status
-// (null = all; a comma list, such as Done, matches any of its states).
+// (null = all; a comma list matches any of its states). Done's
+// __terminal__ token matches the server-attached is_terminal flag
+// (ticket 9d47da27) — the same rule the API applies to
+// ?status=__terminal__, so the tab, its count and the API agree.
 export function ticketsForTab(
   tickets: Ticket[],
   tabKey: string,
@@ -800,7 +856,10 @@ export function ticketsForTab(
   if (!found) return [...tickets];
   if (!found.status) return [...tickets];
   const statuses = found.status.split(',');
-  return tickets.filter((t) => statuses.includes(t.status));
+  return tickets.filter(
+    (t) => statuses.includes(t.status)
+      || (statuses.includes('__terminal__') && isTerminalTicket(t))
+  );
 }
 
 // Client-side title search: substring, case-insensitive; an empty
@@ -1287,7 +1346,7 @@ export function countProjectAttention(
     if (!t.project_id) continue;
     const entry = out[t.project_id] || (out[t.project_id] = { waiting: 0, stalled: 0 });
     const workflow = workflowById && t.workflow_id ? workflowById.get(t.workflow_id) : undefined;
-    if (statusBucketFor(workflow, t.status) === 'pending') entry.waiting += 1;
+    if (statusBucketFor(workflow, t.status, terminalFlagOf(t)) === 'pending') entry.waiting += 1;
     if (isStalledTicket(t, workflow, now)) entry.stalled += 1;
   }
   return out;

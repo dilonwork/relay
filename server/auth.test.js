@@ -181,11 +181,27 @@ class FakeDb {
       this.sessions = this.sessions.filter((x) => new Date(x.expires_at).getTime() >= now);
       return { rows: [] };
     }
-    // deleteUser: unassign the user's non-terminal tickets (they
-    // return to the claimable queue, ticket c1ff08e3). Terminal
-    // tickets keep their owner, so who delivered them stays visible.
-    if (sql.startsWith('UPDATE tickets SET assignee_id = NULL WHERE assignee_id = $1')) {
-      const changed = this.tickets.filter((t) => t.assignee_id === params[0] && t.status !== 'delivered' && t.status !== 'cancelled');
+    // deleteUser: read the user's assigned tickets, judge each
+    // against its pinned workflow definition, unassign only the
+    // non-terminal ones (tickets c1ff08e3, 9d47da27). Terminal
+    // tickets keep their owner, so who finished them stays visible.
+    if (sql === 'SELECT id, status, workflow_id, workflow_version_id FROM tickets WHERE assignee_id = $1') {
+      return {
+        rows: this.tickets
+          .filter((t) => t.assignee_id === params[0])
+          .map((t) => ({
+            id: t.id, status: t.status,
+            workflow_id: t.workflow_id || null,
+            workflow_version_id: t.workflow_version_id || null,
+          })),
+      };
+    }
+    if (sql === 'SELECT * FROM workflows WHERE id = $1') {
+      const w = this.workflows.find((x) => x.id === params[0]);
+      return { rows: w ? [{ ...w }] : [] };
+    }
+    if (sql === 'UPDATE tickets SET assignee_id = NULL WHERE id = ANY($1)') {
+      const changed = this.tickets.filter((t) => params[0].includes(t.id));
       for (const t of changed) t.assignee_id = null;
       return { rows: changed.map((t) => ({ ...t })) };
     }
@@ -1265,6 +1281,42 @@ async function main() {
       db.workspaceRoleAssignments.map((a) => [a.workflow_id, a.role]),
       [['wf-topic', 'pm']],
     );
+  });
+
+
+  await ok('9d47da27: deleteUser keeps the owner on published/feedback tickets, unassigns non-terminal', async () => {
+    const db = new FakeDb();
+    const admin = await auth.createFirstAdmin(db, { username: 'dylan', password: 'correct horse battery staple', displayName: 'Dylan' });
+    const dev = await auth.createUser(db, {
+      username: 'dev', password: 'correct horse battery staple', displayName: 'Dev', roles: ['engineer'],
+    });
+    db.workflows.push({
+      id: 'wf-pub', project_id: 'proj-1', name: 'Publish flow',
+      states: [
+        { code: 'producing', is_start: true, is_terminal: false },
+        { code: 'published', is_start: false, is_terminal: true },
+        { code: 'feedback', is_start: false, is_terminal: true },
+      ],
+      transitions: [
+        { from: 'producing', to: 'published', role: 'engineer' },
+        { from: 'producing', to: 'feedback', role: 'engineer' },
+      ],
+      roles: {
+        producing: { role: 'engineer', responsibilities: 'Produce' },
+        published: { role: null, responsibilities: 'Done' },
+        feedback: { role: null, responsibilities: 'Done' },
+      },
+    });
+    db.tickets.push({ id: 'ticket-1', assignee_id: dev.user.id, status: 'producing', workflow_id: 'wf-pub' });
+    db.tickets.push({ id: 'ticket-2', assignee_id: dev.user.id, status: 'published', workflow_id: 'wf-pub' });
+    db.tickets.push({ id: 'ticket-3', assignee_id: dev.user.id, status: 'feedback', workflow_id: 'wf-pub' });
+    db.tickets.push({ id: 'ticket-4', assignee_id: dev.user.id, status: 'cancelled', workflow_id: 'wf-pub' });
+    const removed = await auth.deleteUser(db, dev.user.id, admin.user.id);
+    assert.equal(removed.ok, true);
+    assert.equal(db.tickets[0].assignee_id, null, 'non-terminal returns to the queue');
+    assert.equal(db.tickets[1].assignee_id, dev.user.id, 'published keeps its owner');
+    assert.equal(db.tickets[2].assignee_id, dev.user.id, 'feedback keeps its owner');
+    assert.equal(db.tickets[3].assignee_id, dev.user.id, 'cancelled keeps its owner');
   });
 
   console.log(`\n${passed} auth service tests passed.`);

@@ -107,8 +107,8 @@ class FakeDb {
       const p = this.projects.find((x) => x.id === params[0]);
       return { rows: p ? [{ ...p }] : [] };
     }
-    if (sql === 'SELECT id, status, workspace_id FROM tickets WHERE id = ANY($1)') {
-      return { rows: this.tickets.filter((t) => params[0].includes(t.id)).map((t) => ({ id: t.id, status: t.status, workspace_id: t.workspace_id || null })) };
+    if (sql === 'SELECT id, status, workspace_id, workflow_id, workflow_version_id FROM tickets WHERE id = ANY($1)') {
+      return { rows: this.tickets.filter((t) => params[0].includes(t.id)).map((t) => ({ id: t.id, status: t.status, workspace_id: t.workspace_id || null, workflow_id: t.workflow_id || null, workflow_version_id: t.workflow_version_id || null })) };
     }
     if (sql === 'SELECT status, workflow_id, workflow_version_id, assignee_id, workspace_id FROM tickets WHERE project_id = $1') {
       return {
@@ -1235,6 +1235,36 @@ async function main() {
     const refusedSnap = await upload(dbRev, 'rev-1', ['reviewer']);
     assert.equal(refusedSnap.status, 403);
     assert.equal(refusedSnap.error, 'no_in_progress_ticket');
+  });
+
+
+  await ok('9d47da27: any non-cancelled terminal state is implemented; cancelled stays null', async () => {
+    const definition = {
+      states: [
+        { code: 'producing', is_start: true, is_terminal: false },
+        { code: 'published', is_start: false, is_terminal: true },
+        { code: 'feedback', is_start: false, is_terminal: true },
+      ],
+      transitions: [],
+      roles: {},
+    };
+    assert.equal(documents.implementationStatusFor('published', definition), 'implemented');
+    assert.equal(documents.implementationStatusFor('feedback', definition), 'implemented');
+    assert.equal(documents.implementationStatusFor('cancelled', definition), null);
+    assert.equal(documents.implementationStatusFor('producing', definition), 'in_progress');
+    // Through the list attach, judged by the linked ticket's workflow.
+    const db = new FakeDb();
+    const wf = db.seedWorkflow({
+      name: 'Publish flow', states: definition.states, transitions: [], roles: {},
+    });
+    const pub = db.seedTicket({ status: 'published', workflow_id: wf.id });
+    const doing = db.seedTicket({ status: 'producing', workflow_id: wf.id });
+    db.seedDocument({ title: 'A', implementation_ticket_id: pub.id });
+    db.seedDocument({ title: 'B', implementation_ticket_id: doing.id });
+    const listed = await documents.listDocuments(db, {});
+    const byTitle = new Map(listed.map((x) => [x.title, x]));
+    assert.equal(byTitle.get('A').implementation_status, 'implemented');
+    assert.equal(byTitle.get('B').implementation_status, 'in_progress');
   });
 
   console.log(`\n${passed} document service tests passed.`);

@@ -344,14 +344,69 @@ async function attachTaskCounts(db, rows) {
   }));
 }
 
+// Reserved ?status= token (ticket 9d47da27): Done is every ticket in
+// a terminal state of its own pinned workflow definition, which no
+// fixed status list can name (published, feedback, done, delivered,
+// cancelled, ...). status=__terminal__ resolves terminal-ness
+// server-side, per ticket, against its pinned definition; combined
+// with plain statuses it unions (status=pending_dev,__terminal__).
+// The Done tab and API callers use this token, never a hard-coded
+// delivered,cancelled list.
+const TERMINAL_FILTER = '__terminal__';
+
+// Attach is_terminal to every row, judged against the ticket's
+// pinned workflow version definition (else its workflow's live
+// definition, else the built-in flow for legacy tickets;
+// 'cancelled' is terminal in every workflow). One definition lookup
+// per distinct version/workflow, shared across rows. A ticket whose
+// workflow row is gone is terminal only when cancelled — the
+// universal rule needs no definition. The client grouping, Done
+// filter, counts, Dashboard buckets and Gantt all read this flag,
+// so they agree with each other and with the pinned definition
+// rather than the live template.
+async function attachTerminalFlags(db, rows) {
+  if (!rows || rows.length === 0) return rows;
+  const definitions = new Map();
+  async function definitionFor(ticket) {
+    const key = ticket.workflow_version_id || ticket.workflow_id || '__builtin__';
+    if (!definitions.has(key)) {
+      const resolved = await workflows.definitionForTicket(db, ticket);
+      definitions.set(key, resolved.missing ? null : resolved.definition);
+    }
+    return definitions.get(key);
+  }
+  const out = [];
+  for (const t of rows) {
+    const definition = await definitionFor(t);
+    out.push({
+      ...t,
+      is_terminal: definition
+        ? sm.isTerminalFor(definition, t.status)
+        : t.status === 'cancelled',
+    });
+  }
+  return out;
+}
+
 async function listTickets(db, statuses, projectFilter, assignedProjectId, actor) {
-  const rows = await listTicketRows(db, statuses, projectFilter, assignedProjectId);
+  const wanted = Array.isArray(statuses) ? statuses : [];
+  const terminalOnly = wanted.includes(TERMINAL_FILTER);
+  const plain = wanted.filter((s) => s !== TERMINAL_FILTER);
+  // The terminal token cannot pre-filter in SQL (terminal-ness is
+  // per-ticket), so fetch the project scope and filter here.
+  const rows = await listTicketRows(
+    db, terminalOnly ? null : statuses, projectFilter, assignedProjectId
+  );
   // Workspace visibility (ticket fdc8d948, S2): tickets in
   // Workspaces the actor cannot see are excluded entirely — no
   // existence or count leakage through the list, the Gantt or the
   // Dashboard, which all read this endpoint. Legacy-unscoped
   // tickets stay visible (locked decision 1).
-  return attachTaskCounts(db, workspaces.filterVisible(actor, rows));
+  const visible = await attachTerminalFlags(db, workspaces.filterVisible(actor, rows));
+  const filtered = terminalOnly
+    ? visible.filter((t) => t.is_terminal || plain.includes(t.status))
+    : visible;
+  return attachTaskCounts(db, filtered);
 }
 
 async function listTicketRows(db, statuses, projectFilter, assignedProjectId) {
@@ -1360,7 +1415,7 @@ async function claimTicket(db, ticketId, { actorId, actorRoles, assignedProjectI
 // Update a ticket's plan (ticket d9f355b4): the Leader sets
 // depends_on and files when decomposing, or adjusts them afterwards.
 // Leader-only; the ticket must exist and not be terminal (a
-// delivered ticket's plan is history). A field left undefined keeps
+// terminal ticket's plan is history). A field left undefined keeps
 // its current value; null clears it. No transition row: this is not
 // a state change, the same way creating a Task writes no transition
 // row (ticket 0ae37c3b).
@@ -1388,7 +1443,7 @@ async function updateTicketPlan(db, ticketId, { actorId, actorRoles, dependsOn, 
   if (!scoped.ok) return scoped;
   const resolved = await workflows.definitionForTicket(db, ticket);
   if (!resolved.missing && sm.isTerminalFor(resolved.definition, ticket.status)) {
-    return { ok: false, status: 403, error: 'terminal', message: `Ticket is ${ticket.status}; a delivered ticket's plan cannot change.` };
+    return { ok: false, status: 403, error: 'terminal', message: `Ticket is ${ticket.status}; a terminal ticket's plan cannot change.` };
   }
   let newDeps = Array.isArray(ticket.depends_on) ? ticket.depends_on : [];
   if (dependsOn !== undefined) {
@@ -1428,4 +1483,6 @@ module.exports = {
   claimTicket,
   updateTicketPlan,
   findClaimBlock,
+  attachTerminalFlags,
+  TERMINAL_FILTER,
 };

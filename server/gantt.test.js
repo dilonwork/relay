@@ -532,5 +532,32 @@ function transition(overrides) {
     assert.ok(!cssSrc.includes('.gantt-journey'));
   });
 
+
+  await ok('9d47da27: a published ticket ends at updated_at and is never stalled', () => {
+    const workflow = {
+      states: [
+        { code: 'producing', label: 'Producing', sort_order: 0, is_start: true, is_terminal: false },
+        { code: 'published', label: 'Published', sort_order: 1, is_start: false, is_terminal: true },
+      ],
+      transitions: [{ from: 'producing', to: 'published', role: 'engineer', kind: 'forward' }],
+      roles: {},
+    };
+    const pub = ticket({
+      status: 'published', workflow_id: 'wf-pub', is_terminal: true,
+      created_at: '2026-11-01T00:00:00.000Z', updated_at: '2026-11-05T00:00:00.000Z',
+    });
+    const segments = segmentsFromTransitions([], pub, workflow, NOW);
+    assert.equal(segments[segments.length - 1].endMs, new Date(pub.updated_at).getTime());
+    const range = ganttRange([pub], new Map([['wf-pub', workflow]]), 'all', NOW);
+    assert.equal(range.max, new Date(pub.updated_at).getTime(), 'bar ends at updated_at, not now');
+    assert.equal(isStalledTicket(pub, workflow, NOW), false);
+    // The pinned flag alone (no workflow map) gives the same answer.
+    assert.equal(isStalledTicket(pub, undefined, NOW), false);
+    assert.equal(
+      segmentsFromTransitions([], pub, undefined, NOW)[0].endMs,
+      new Date(pub.updated_at).getTime()
+    );
+  });
+
   console.log(`\n${passed} gantt tests passed.`);
 })();

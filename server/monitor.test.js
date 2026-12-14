@@ -556,6 +556,36 @@ async function main() {
     assert.equal(own.ok, true, JSON.stringify(own));
   });
 
+
+  await ok('9d47da27: a published/feedback ticket is never stalled', async () => {
+    const db = new FakeDb();
+    const wf = db.seedCustomWorkflow({
+      name: 'Publish flow',
+      states: [
+        { code: 'scanning', is_start: true, is_terminal: false },
+        { code: 'producing', is_start: false, is_terminal: false },
+        { code: 'published', is_start: false, is_terminal: true },
+        { code: 'feedback', is_start: false, is_terminal: true },
+      ],
+      transitions: [
+        { from: 'scanning', to: 'producing', role: 'worker', kind: 'forward' },
+        { from: 'producing', to: 'published', role: 'engineer', kind: 'forward' },
+        { from: 'producing', to: 'feedback', role: 'engineer', kind: 'forward' },
+      ],
+      roles: {
+        scanning: { role: 'worker', responsibilities: 'Scan' },
+        producing: { role: 'engineer', responsibilities: 'Produce' },
+        published: { role: null, responsibilities: 'Done' },
+        feedback: { role: null, responsibilities: 'Done' },
+      },
+    }, 'proj-1');
+    seedTicket(db, { title: 'published long ago', status: 'published', project_id: 'proj-1', workflow_id: wf.id, transitionMinutesAgo: 600 });
+    seedTicket(db, { title: 'feedback long ago', status: 'feedback', project_id: 'proj-1', workflow_id: wf.id, transitionMinutesAgo: 600 });
+    seedTicket(db, { title: 'producing stuck', status: 'producing', project_id: 'proj-1', workflow_id: wf.id, transitionMinutesAgo: 600 });
+    const rows = await monitor.listStalled(db, { now: NOW });
+    assert.deepEqual(rows.map((r) => r.title), ['producing stuck']);
+  });
+
   console.log(`\n${passed} PM stall monitor tests passed.`);
 }
 
