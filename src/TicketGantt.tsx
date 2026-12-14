@@ -14,7 +14,7 @@ import {
   groupGanttTickets,
   groupGanttTicketsByStatus,
   isStalledTicket,
-  isTerminalFor,
+  isTerminalTicket,
   segmentsFromTransitions,
   stateLabelFor,
   statusColor,
@@ -380,7 +380,7 @@ function GanttChart(props: {
                 const workflow = t.workflow_id ? workflowById.get(t.workflow_id) : undefined;
                 const label = (code: string) => stateLabelFor(workflow, code);
                 const start = new Date(t.created_at).getTime();
-                const end = isTerminalFor(workflow, t.status)
+                const end = isTerminalTicket(t, workflow)
                   ? new Date(t.updated_at).getTime()
                   : Date.now();
                 const pos = barPositionInWindow(start, end, window);

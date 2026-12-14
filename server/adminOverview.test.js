@@ -151,7 +151,8 @@ function readRule(cssText, selector) {
     for (const label of ['Database', 'Users', 'Tickets', 'Transitions']) {
       assert.ok(component.includes(`>${label}<`), `stat label ${label} missing`);
     }
-    assert.ok(component.includes('overviewStatusGroups(overview.tickets.byStatus)'), 'grouped bars missing');
+    assert.ok(component.includes('overviewStatusGroups(overview.tickets.byStatus, overview.tickets.terminalStatuses)'), 'grouped bars must pass the server terminal statuses (ticket 9d47da27)');
+    assert.ok(component.includes('Math.max(0, ...Object.values(overview.tickets.byStatus))'), 'maxCount must include custom statuses so no bar exceeds 100% (ticket 9d47da27)');
     assert.ok(component.includes('className="grouphead"'), 'group head missing');
     assert.ok(component.includes('className={`statusrow'), 'status row button missing');
     assert.ok(component.includes('onClick={() => onOpenStatus(row.status)}'), 'status row click missing');
