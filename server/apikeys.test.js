@@ -728,6 +728,24 @@ async function main() {
     }
   });
 
+  await ok('the client addresses package and rotate by explicit workflow_id (ticket 876916d0)', () => {
+    const apiSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'api.ts'), 'utf8');
+    // Both onboarding calls carry workflow_id when a workflow is
+    // chosen, so a shared role's key handling names the exact slot;
+    // the session gate above is unchanged by the addressing.
+    const packageAt = apiSrc.indexOf('getOnboardingPackage:');
+    const rotateAt = apiSrc.indexOf('rotateOnboardingKey:');
+    assert.ok(packageAt !== -1 && rotateAt !== -1, 'both client calls exist');
+    assert.ok(
+      apiSrc.slice(packageAt, packageAt + 400).includes('?workflow_id=${encodeURIComponent(workflowId)}'),
+      'package load passes workflow_id'
+    );
+    assert.ok(
+      apiSrc.slice(rotateAt, rotateAt + 400).includes('rotate-key${workflowId ? `?workflow_id=${encodeURIComponent(workflowId)}`'),
+      'rotate passes the same workflow_id'
+    );
+  });
+
   console.log(`\n${passed} API key tests passed.`);
 }
 

@@ -7,10 +7,16 @@
 // Hash format: '#/dashboard', '#/tickets/list', '#/tickets/gantt',
 // '#/new', '#/projects', '#/documents',
 // '#/admin/overview|users|onboarding|workflows|keys',
-// '#/admin/onboarding/keys/<projectId>/<role>' for one role agent's
-// dedicated API key page (ticket db778d3b — the project id and the
-// role ride in the hash, packed into selectedId as
-// '<projectId>/<role>'),
+// '#/admin/onboarding/keys/<projectId>/<workflowId>/<role>' for one
+// role agent's dedicated API key page (ticket db778d3b; the workflow
+// segment is ticket 876916d0 — a role shared by several included
+// workflows has a different slot agent per workflow, so the hash
+// names the exact workflow; packed into selectedId as
+// '<projectId>/<workflowId>/<role>'). The legacy two-segment form
+// '#/admin/onboarding/keys/<projectId>/<role>' (selectedId
+// '<projectId>/<role>') still parses: the key page resolves a unique
+// carrier as before and asks the admin to choose when the role is
+// shared, never silently defaulting.
 // '#/ticket/<id>' for the ticket detail. Anything else (empty hash,
 // unknown segments) parses to null and the caller falls back to
 // Dashboard.
@@ -55,10 +61,14 @@ export function viewToHash(view: MainView, selectedId?: string | null): string {
       return '#/documents';
     case 'admin-onboarding-keys': {
       // One role agent's dedicated API key page (ticket db778d3b):
-      // the project id and the role ride in selectedId, packed as
-      // '<projectId>/<role>'. Without both, the hash is not a key
-      // page — fall back to the onboarding tab.
-      if (!selectedId || !selectedId.includes('/')) return '#/admin/onboarding';
+      // selectedId packs '<projectId>/<workflowId>/<role>' (ticket
+      // 876916d0, exact slot) or the legacy '<projectId>/<role>'.
+      // Anything else is not a key page — fall back to the
+      // onboarding tab.
+      const parts = selectedId ? selectedId.split('/') : [];
+      if ((parts.length !== 2 && parts.length !== 3) || parts.some((part) => !part)) {
+        return '#/admin/onboarding';
+      }
       return `#/admin/onboarding/keys/${selectedId}`;
     }
     case 'detail':
@@ -106,13 +116,16 @@ export function hashToView(hash: string): { view: MainView; selectedId: string |
   if (
     first === 'admin' &&
     second === 'onboarding' &&
-    segments.length === 5 &&
     segments[2] === 'keys' &&
-    segments[3].length > 0 &&
-    segments[4].length > 0
+    (segments.length === 5 || segments.length === 6) &&
+    segments.slice(3).every((segment) => segment.length > 0)
   ) {
-    // One role agent's dedicated API key page (ticket db778d3b).
-    return { view: 'admin-onboarding-keys', selectedId: `${segments[3]}/${segments[4]}` };
+    // One role agent's dedicated API key page (ticket db778d3b):
+    // five segments is the legacy '<projectId>/<role>', six names
+    // the exact workflow too (ticket 876916d0). The workflow id is
+    // carried verbatim — an invalid or foreign one is the key
+    // page's clean 404, never a fallback to another slot.
+    return { view: 'admin-onboarding-keys', selectedId: segments.slice(3).join('/') };
   }
   if (first === 'ticket' && segments.length === 2 && second.length > 0) {
     return { view: 'detail', selectedId: second };

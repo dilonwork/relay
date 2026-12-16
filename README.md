@@ -364,8 +364,8 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-902 tests in total: state machine 22, tickets 117, tasks 13, projects 52, workspaces 40, onboarding 58, agent-readable operating rules 13, public base URL 5, auth 43,
-admin 10, API keys 13, monitor 20, workflows 42, quick-create builder 12, documents 42, document tickets 16, document render 18, gantt helpers 37, admin nav 5, view hash 8, migrations 61, role lists 6, title bar 11, dashboard redesign 22, ticket detail redesign 20, projects redesign 27, tickets list redesign 27, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 11, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 10, admin users redesign 11.
+906 tests in total: state machine 22, tickets 117, tasks 13, projects 52, workspaces 40, onboarding 60, agent-readable operating rules 13, public base URL 5, auth 43,
+admin 10, API keys 14, monitor 20, workflows 42, quick-create builder 12, documents 42, document tickets 16, document render 18, gantt helpers 37, admin nav 5, view hash 9, migrations 61, role lists 6, title bar 11, dashboard redesign 22, ticket detail redesign 20, projects redesign 27, tickets list redesign 27, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 11, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 10, admin users redesign 11.
 
 ## Accounts & authentication
 
@@ -711,7 +711,7 @@ each sub-page owns its own form state and handlers.
 - **Onboarding:** onboarding packages for external projects, per role
   agent — live onboarding document with Regenerate, project prompt bundle,
   and the chat-room recommendation, plus a link to the agent's dedicated
-  API key page (see [Users split](#users-split-humans-and-agents)). The panel lists the roles of the project's active workflow, and the API serves a package only for a role in that workflow — a role outside it gets 404 `agent_not_found`, even when an agent account holds that role. API key handling lives only on the dedicated key page (`#/admin/onboarding/keys/<projectId>/<role>`): current key status, rotate with two-step confirmation (the fresh key is shown once with a copy button; the old key stops working immediately), and the issuance history of every key the agent ever had. The onboarding view itself shows no key material.
+  API key page (see [Users split](#users-split-humans-and-agents)). The panel lists the roles of the project's active workflow, and the API serves a package only for a role in that workflow — a role outside it gets 404 `agent_not_found`, even when an agent account holds that role. API key handling lives only on the dedicated key page (`#/admin/onboarding/keys/<projectId>/<workflowId>/<role>`; the legacy `#/admin/onboarding/keys/<projectId>/<role>` still works): current key status, rotate with two-step confirmation (the fresh key is shown once with a copy button; the old key stops working immediately), and the issuance history of every key the agent ever had. A role shared by several included workflows (e.g. PM in Topic Selection and Video Production) has a different slot agent per workflow, so the page addresses the exact workflow — the onboarding link carries the selected workflow, a legacy link for a shared role asks the admin to choose before showing or rotating anything, and the page names the workflow and agent before any rotate. The onboarding view itself shows no key material.
 - **Workflows:** the workflow list shows each workflow as a flow strip
   (state chips joined by →, terminal states green, "+N more" past
   five), the projects it is active for and how many tickets use it,

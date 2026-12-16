@@ -783,7 +783,7 @@ localStorage can only survive a refresh in the same browser; it cannot do "open 
 | New ticket | `#/new` |
 | Projects | `#/projects` |
 | Admin overview / users / Workflows / API keys | `#/admin/overview` / `users` / `workflows` / `keys` |
-| Admin onboarding key page | `#/admin/onboarding/keys/<projectId>/<role>` |
+| Admin onboarding key page | `#/admin/onboarding/keys/<projectId>/<workflowId>/<role>` (legacy `#/admin/onboarding/keys/<projectId>/<role>` still parses) |
 | Ticket detail | `#/ticket/<id>` |
 
 An empty hash or an unknown path always returns to the Dashboard. The mapping logic is the shared pure function `src/viewHash.ts` (`viewToHash` / `hashToView` / `gateView`), with no React and no DOM; the `MainView` type also moved into that file, next to the mapping table. That file has no runtime import (node type-stripping cannot resolve an extensionless import, confirmed by testing): the Admin tab list is duplicated as a constant inside the file, and the tests cross-check it against `ADMIN_TABS` — miss a tab and the test fails.
@@ -994,7 +994,9 @@ The endpoint answers 400 `not_external` for an internal project, 400 `unknown_pr
 
 ### Dedicated API key page (ticket db778d3b)
 
-Each role agent of an external project has a dedicated API key page, reached from the onboarding view (`#/admin/onboarding/keys/<projectId>/<role>` — a hash-routed Admin view, `admin-onboarding-keys`, not a sidebar tab). The onboarding document view shows no key material at all; key handling lives only here.
+Each role agent of an external project has a dedicated API key page, reached from the onboarding view (`#/admin/onboarding/keys/<projectId>/<workflowId>/<role>` — a hash-routed Admin view, `admin-onboarding-keys`, not a sidebar tab; the legacy two-segment `#/admin/onboarding/keys/<projectId>/<role>` still parses). The onboarding document view shows no key material at all; key handling lives only here.
+
+Exact workflow addressing (ticket 876916d0): a role shared by several included workflows (e.g. `pm` in YouTube Topic Selection and Video Production) has a different slot agent per workflow, so the page must never silently default to one of them. The onboarding panel's Manage API keys link carries the currently selected workflow in the hash; the package load and the rotate both pass it as explicit `workflow_id`, and the page names the workflow and the agent username prominently before any rotate. A legacy hash naming no workflow resolves a unique carrier exactly as ticket 1640fa7e left it; a shared role with no workflow named shows a workflow selector (the included workflows carrying the role, labelled by name) and shows no key status and enables no rotate until the admin chooses. Switching workflow is a fresh target — package and keys reload, rotated-key/confirm/copy state clears, and the unsaved shown-once key warning protects the key across the switch exactly as it does on leaving. An invalid or foreign workflow id is the server's clean 404, never a fallback to a different slot. The session-only gate, shown-once copy-then-confirm, two-step rotate, and Workspace scoping of ticket 1640fa7e are unchanged, and no key material rides in the hash.
 
 The page loads the admin onboarding package to resolve the project + role to the agent — which also enforces the 8594dd73 workflow-role gate: a role outside the project's active workflow is 404 `agent_not_found`, so it gets no key page — then reads the per-user key list (`GET /api/admin/users/:id/api-keys`) for status and history. No new backend route: the page composes those two existing endpoints, plus the 3c34953d rotate endpoint. It shows the current key (masked prefix, created date, last used), a rotate action with two-step confirmation, and the issuance history: every key the agent ever had, newest first, each marked Active or Revoked with its revoked date. The fresh full key is shown once, in the break-all keypanel, with its own copy button — and it follows the AdminApiKeys one-time pattern (D2 governs over the looser D3 "same one-time display" wording): the panel only closes when the admin confirms "I have saved this key" (enabled by copying first), navigating back with an unsaved key warns instead of discarding it ("Stay and copy it" or "Leave without saving"), and rotating is disabled until the key is saved. Reloading the page still loses the key — it lives only in page state. The history comes from the `api_keys` rows themselves (new row `created_at`, old row `revoked_at`); WHO issued or rotated each key is recorded too (ticket 46af7899): `created_by` on the row, resolved to the admin's display name and shown in an "Issued by" column — NULL (rows issued before that ticket, or an issuer since deleted) reads "unknown".
 
@@ -3803,9 +3805,15 @@ keys.
   agent) when no `workflow_id` is addressed — previously it
   answered 404 `agent_not_found` whenever the role lived outside
   the chosen workflow. A role carried by several workflows keeps
-  the chosen-workflow default; explicit `workflow_id` still wins;
-  no carrier, no agent, a deactivated-only agent, and an agent with
-  no key yet all answer cleanly (404 / `key: null`), never a 500.
+  the chosen-workflow default at the API; explicit `workflow_id`
+  still wins; no carrier, no agent, a deactivated-only agent, and
+  an agent with no key yet all answer cleanly (404 / `key: null`),
+  never a 500. Ticket 876916d0 then made the page itself exact:
+  the hash carries the workflow, package and rotate pass explicit
+  `workflow_id`, and a legacy link for a shared role requires the
+  admin to choose a workflow before any key status or rotate — the
+  API default is no longer reachable from the page for a shared
+  role.
 
 ### Tests
 

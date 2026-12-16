@@ -729,6 +729,11 @@ export const api = {
     request<ApiKey>(`/api/admin/api-keys/${encodeURIComponent(keyId)}/revoke`, {
       method: 'POST',
     }),
+  // workflowId addresses one included workflow's slot agent exactly
+  // (ticket 876916d0): a role shared by several workflows has a
+  // different agent per workflow, so key handling always passes it
+  // when a workflow is chosen. Omitted keeps the legacy resolution
+  // (unique carrier, else the server's default/404 posture).
   getOnboardingPackage: (projectId: string, role: string, workflowId?: string) =>
     request<OnboardingPackage>(
       `/api/admin/projects/${encodeURIComponent(projectId)}/onboarding/${encodeURIComponent(role)}${workflowId ? `?workflow_id=${encodeURIComponent(workflowId)}` : ''}`
@@ -811,7 +816,9 @@ export const api = {
       `/api/projects/${encodeURIComponent(projectId)}/workspaces/${encodeURIComponent(workspaceId)}/provision-slots`,
       { method: 'POST' }
     ),
-  // Rotate a role agent's API key (ticket 3c34953d): revokes the
+  // Rotate a role agent's API key (ticket 3c34953d; workflowId is
+  // the exact-slot addressing of ticket 876916d0, same value the
+  // package load used): revokes the
   // agent's active key(s) and returns the fresh full key exactly
   // once — the panel shows it once with its own copy button, then
   // it is gone; rotating again is the only way to see a key.
