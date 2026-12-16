@@ -74,6 +74,7 @@ Tickets carry project development work through a pipeline: the PM creates a requ
 52. Every Workflow Terminal State Counts as Done
 53. One Done Colour for Every Terminal Status Badge
 54. Non-Standard Ports Behind Nginx Paths; 443 the Single Entry
+55. Manage Key Is a Platform Operation: Session-Only Key Management
 - Appendix A State Code Reference
 - Appendix B Ticket Lifecycle Example
 
@@ -3704,3 +3705,70 @@ Rollback per service: re-open the firewalld port
 backup `relay.conf.bak-20261216-ff355427` restores the pre-move
 config. References to the old ports in other repos'/chats' helpers
 and docs are PM follow-ups, not edited here.
+
+## 55. Manage Key Is a Platform Operation: Session-Only Key Management (ticket 1640fa7e)
+
+### Problem
+
+The `/api/admin` router gated on `requireAdmin`, which checks the
+account's roles only — never the credential type. An API key whose
+owner holds the `admin` role therefore passed, and could call the
+manage-key endpoints (`POST/GET /api/admin/users/:id/api-keys`,
+`GET /api/admin/api-keys`, `POST /api/admin/api-keys/:id/revoke`,
+onboarding `rotate-key`) and mint further keys: a leaked admin-role
+key was self-replicating. Workspace key issue/revoke already had
+the S4 session-manager gate (ch. 48); the admin paths did not.
+
+### Rule
+
+Managing keys — creating, listing, rotating or revoking them, or
+viewing their metadata — is a platform operation: an authenticated
+platform session plus the correct role/scope. Refusal order:
+visibility/scope 404 where S2/S4 do that, then 401 unauthenticated,
+403 `session_required` for API-key callers whatever roles the owner
+holds, 403 `wrong_role` for a signed-in non-admin/non-manager. A
+refused call creates, rotates and revokes nothing, leaks no key
+prefix, and logs no secret.
+
+### Mechanism
+
+- `auth.requireAdminSession` (`server/auth.js`) is the centralized
+  gate: no caller 401, non-session credential 403
+  `session_required` (the S4 error shape), signed-in non-admin 403
+  `wrong_role`, admin session passes.
+- `server/index.js` mounts it on every admin manage-key path prefix
+  (`/api/admin/users/agents` — minting the new agent's first key,
+  `/api/admin/users/:id/api-keys`, `/api/admin/api-keys`,
+  `/api/admin/projects/:id/onboarding/:role` — the package read with
+  masked key metadata and `rotate-key` under it) plus the exact
+  `GET /api/admin/users` (per-agent key status), before the
+  role-only `requireAdmin`. A future admin key endpoint joins the
+  mount list and inherits the gate.
+- Workspace key issue/revoke and one-click provisioning keep the
+  S4 session-manager gate unchanged (`requireWorkspaceManager` in
+  `server/projects.js`); internal provisioning (`createAgentTx`,
+  slot-provisioning internals) is not an endpoint and is untouched.
+- Workspace detail (`getWorkspaceDetail`) serves scoped key
+  metadata to sessions only: an API-key member receives an empty
+  `keys` list, never prefixes.
+- Onboard Manage key data path: the admin key page
+  (`admin-onboarding-keys`) loads the package by project + role
+  only. In a multi-workflow Project, a role carried by exactly one
+  included workflow now resolves to that workflow (and its slot
+  agent) when no `workflow_id` is addressed — previously it
+  answered 404 `agent_not_found` whenever the role lived outside
+  the chosen workflow. A role carried by several workflows keeps
+  the chosen-workflow default; explicit `workflow_id` still wins;
+  no carrier, no agent, a deactivated-only agent, and an agent with
+  no key yet all answer cleanly (404 / `key: null`), never a 500.
+
+### Tests
+
+`auth.test.js` pins the gate matrix; `apikeys.test.js` proves an
+admin-role key is refused with nothing created/rotated/revoked and
+no prefix leak, and that every manage-key route mounts the gate
+before `requireAdmin`; `projects.test.js` covers session-only key
+metadata in Workspace detail and foreign/nonexistent 404 parity;
+`onboarding.test.js` runs the Manage key matrix (multi-workflow
+unique role, shared role, absent role, no-key agent,
+deactivated-only agent) through package, key list and rotation.

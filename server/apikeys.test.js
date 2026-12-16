@@ -6,6 +6,8 @@
 // The service is tested against an in-memory FakeDb implementing the same
 // { query, withTransaction } interface as server/database.js.
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const auth = require('./auth.js');
 
 let passed = 0;
@@ -586,6 +588,88 @@ async function main() {
     await middleware(fakeReq({ apiKey: fullKey }), res, () => { nextCalled = true; });
     assert.equal(res.statusCode, 401);
     assert.equal(nextCalled, false);
+  });
+
+  await ok('an admin-role API key cannot manage keys: 403 session_required, nothing created/rotated/revoked (ticket 1640fa7e)', async () => {
+    const db = new FakeDb();
+    const admin = await auth.createUser(db, {
+      username: 'admin-agent', displayName: 'Admin Agent', roles: ['admin', 'pm'], kind: 'agent',
+    });
+    const dev = await auth.createUser(db, {
+      username: 'agent-1', displayName: 'Agent One', roles: ['engineer'], kind: 'agent',
+    });
+    const adminKey = await auth.createApiKey(db, { userId: admin.user.id, name: '' });
+    const devKey = await auth.createApiKey(db, { userId: dev.user.id, name: '' });
+    // Authenticate exactly as the routes do: requireAuth resolves the
+    // key to its owner (admin role included), then the manage-key
+    // gate decides on credential type, not role.
+    const req = fakeReq({ apiKey: adminKey.key.key });
+    const authRes = fakeRes();
+    let authed = false;
+    await auth.requireAuth(db)(req, authRes, () => { authed = true; });
+    assert.equal(authed, true);
+    assert.equal(req.authType, 'api_key');
+    assert.ok(req.user.roles.includes('admin'), 'the key owner really holds admin');
+    const keysBefore = db.apiKeys.map((k) => ({ id: k.id, revoked_at: k.revoked_at }));
+    const res = fakeRes();
+    let handlerRan = false;
+    auth.requireAdminSession(req, res, () => { handlerRan = true; });
+    assert.equal(res.statusCode, 403);
+    assert.equal(res.body.error, 'session_required');
+    assert.equal(handlerRan, false, 'the manage-key handler never runs');
+    assert.ok(!JSON.stringify(res.body).includes(devKey.key.key_prefix), 'no key prefix leaks');
+    assert.deepEqual(
+      db.apiKeys.map((k) => ({ id: k.id, revoked_at: k.revoked_at })),
+      keysBefore,
+      'no key created, rotated or revoked by the refused call'
+    );
+    // The same account over a signed-in session passes the gate:
+    // platform operation = session + admin role.
+    const sessionRes = fakeRes();
+    let sessionPassed = false;
+    auth.requireAdminSession(
+      { user: req.user, authType: 'session' },
+      sessionRes,
+      () => { sessionPassed = true; }
+    );
+    assert.equal(sessionPassed, true);
+  });
+
+  await ok('every admin manage-key route mounts the session gate before requireAdmin (ticket 1640fa7e)', async () => {
+    const indexSrc = fs.readFileSync(path.join(__dirname, 'index.js'), 'utf8');
+    const gateAt = indexSrc.indexOf('auth.requireAdminSession');
+    const adminAt = indexSrc.indexOf("app.use('/api/admin', auth.requireAdmin)");
+    assert.ok(gateAt > -1, 'the manage-key gate is registered');
+    assert.ok(adminAt > gateAt, 'the gate mounts before the role-only requireAdmin');
+    for (const routePath of [
+      '/api/admin/users/agents',
+      '/api/admin/users/:id/api-keys',
+      '/api/admin/api-keys',
+      '/api/admin/projects/:id/onboarding/:role',
+    ]) {
+      assert.ok(
+        indexSrc.includes(`'${routePath}'`),
+        `manage-key path is gated: ${routePath}`
+      );
+    }
+    assert.ok(
+      indexSrc.includes("app.get('/api/admin/users', auth.requireAdminSession)"),
+      'the key-status user list is gated as a key-metadata view'
+    );
+    // The gated prefixes cover the concrete endpoints: create/list
+    // per user, the all-keys list, revoke, the onboarding package
+    // read and rotate-key all live under them.
+    for (const route of [
+      "app.post('/api/admin/users/:id/api-keys'",
+      "app.get('/api/admin/users/:id/api-keys'",
+      "app.get('/api/admin/api-keys'",
+      "app.post('/api/admin/api-keys/:id/revoke'",
+      "app.get('/api/admin/projects/:id/onboarding/:role'",
+      "app.post('/api/admin/projects/:id/onboarding/:role/rotate-key'",
+      "app.post('/api/admin/users/agents'",
+    ]) {
+      assert.ok(indexSrc.includes(route), `endpoint exists under a gated prefix: ${route}`);
+    }
   });
 
   console.log(`\n${passed} API key tests passed.`);

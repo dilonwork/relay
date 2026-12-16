@@ -1167,7 +1167,11 @@ async function workspaceWorkflowSlots(db, workspaceId, workflow) {
 // included workflows with their pinned slot roles, pins, and the
 // keys scoped to it (prefixes only — a full key is shown once, at
 // issuance, and never re-served). Visible members may read;
-// can_manage tells the UI whether to render the controls.
+// can_manage tells the UI whether to render the controls. Key
+// metadata is a platform operation (ticket 1640fa7e): an API-key
+// caller — even a member scoped to this Workspace — receives an
+// empty keys list, never prefixes; only a signed-in session sees
+// the scoped keys.
 async function getWorkspaceDetail(db, { projectId, workspaceId, actor, actorRoles }) {
   const workspace = await resolveManagedWorkspace(db, { projectId, workspaceId, actor });
   if (!workspace) return workspaceNotFound();
@@ -1210,7 +1214,9 @@ async function getWorkspaceDetail(db, { projectId, workspaceId, actor, actorRole
     })),
     workflows: workflowSlots,
     pins: pins.ok ? pins.pins : [],
-    keys: keyRows.map((k) => auth.publicApiKey(k)),
+    keys: actor && actor.auth_type === 'api_key'
+      ? []
+      : keyRows.map((k) => auth.publicApiKey(k)),
   };
 }
 

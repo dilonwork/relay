@@ -38,6 +38,7 @@ class FakeDb {
     this.workspaceRoleAssignments = [];
     this.workflowVersions = [];
     this.workspacePins = [];
+    this.sessions = [];
   }
 
   _norm(sql) {
@@ -159,8 +160,17 @@ class FakeDb {
       k.last_used_at = new Date().toISOString();
       return { rows: [{ ...k }] };
     }
-    if (sql.startsWith('SELECT * FROM sessions WHERE token = $1')) {
+    if (sql.startsWith('INSERT INTO sessions')) {
+      const row = { token: params[0], user_id: params[1], expires_at: params[2] };
+      this.sessions.push(row);
+      return { rows: [{ ...row }] };
+    }
+    if (sql.startsWith('DELETE FROM sessions WHERE expires_at < NOW()')) {
       return { rows: [] };
+    }
+    if (sql.startsWith('SELECT * FROM sessions WHERE token = $1')) {
+      const row = this.sessions.find((x) => x.token === params[0]);
+      return { rows: row ? [{ ...row }] : [] };
     }
     if (sql.startsWith('SELECT id, name FROM projects WHERE workflow_id = $1')) {
       const p = this.projects.find((x) => x.workflow_id === params[0]);
@@ -413,6 +423,16 @@ async function main() {
     method: 'POST',
     headers: key ? { 'X-API-Key': key } : {},
   });
+  // Signed-in session calls (ticket 1640fa7e: manage-key paths are
+  // platform operations, so the admin rotate/package tests run over
+  // a human admin session, not an admin-role API key).
+  const getSession = (path, token) => fetch(`${base}${path}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  const postSession = (path, token) => fetch(`${base}${path}`, {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
 
   try {
     // Two external projects, one engineer + one PM in Acme, one
@@ -464,6 +484,20 @@ async function main() {
     db.workspaceMembers.push({ workspace_id: acmeWorkspace.id, user_id: admin.user.id });
     const adminKeyRow = db.apiKeys.find((k) => k.user_id === admin.user.id);
     adminKeyRow.workspace_id = acmeWorkspace.id;
+    // The human admin session the manage-key routes now require
+    // (ticket 1640fa7e): a signed-in admin, member of Acme's default
+    // Workspace like Dylan's session is of every default Workspace.
+    const humanAdmin = await auth.createUser(db, {
+      username: 'dylan', password: 'correct horse battery staple',
+      displayName: 'Dylan', roles: ['admin', 'pm'],
+    });
+    assert.equal(humanAdmin.ok, true, JSON.stringify(humanAdmin));
+    db.workspaceMembers.push({ workspace_id: acmeWorkspace.id, user_id: humanAdmin.user.id });
+    const adminLogin = await auth.login(db, {
+      username: 'dylan', password: 'correct horse battery staple',
+    });
+    assert.equal(adminLogin.ok, true, JSON.stringify(adminLogin));
+    const adminSessionToken = adminLogin.token;
 
     const engineerFullKey = engineerKey.key.key;
     const engineerPrefix = engineerKey.key.key_prefix;
@@ -557,15 +591,19 @@ async function main() {
       assert.equal(body.error, 'out_of_scope');
     });
 
-    await ok('the admin onboarding endpoint still refuses a role key (admin contract unchanged)', async () => {
+    await ok('the admin onboarding endpoint refuses any API key, admin-role included (ticket 1640fa7e)', async () => {
       const res = await get(`/api/admin/projects/${acme.id}/onboarding/engineer`, engineerFullKey);
       assert.equal(res.status, 403);
-      const body = await res.json();
-      assert.equal(body.error, 'forbidden');
+      assert.equal((await res.json()).error, 'session_required');
+      // Even the admin-role key: key management is a platform
+      // operation, so credential type decides, not owner role.
+      const byAdminKey = await get(`/api/admin/projects/${acme.id}/onboarding/engineer`, adminFullKey);
+      assert.equal(byAdminKey.status, 403);
+      assert.equal((await byAdminKey.json()).error, 'session_required');
     });
 
-    await ok('an admin rotates a role key over HTTP: 201 with the full key once; the old keys die and the new key works', async () => {
-      const res = await post(`/api/admin/projects/${acme.id}/onboarding/engineer/rotate-key`, adminFullKey);
+    await ok('a signed-in admin rotates a role key over HTTP: 201 with the full key once; the old keys die and the new key works', async () => {
+      const res = await postSession(`/api/admin/projects/${acme.id}/onboarding/engineer/rotate-key`, adminSessionToken);
       assert.equal(res.status, 201);
       const body = await res.json();
       assert.ok(body.key.startsWith('rl_'), 'the full key is returned');
@@ -580,17 +618,17 @@ async function main() {
       const live = await get('/api/operating-rules', body.key);
       assert.equal(live.status, 200);
       // The admin package now masks the fresh key.
-      const pkgRes = await get(`/api/admin/projects/${acme.id}/onboarding/engineer`, adminFullKey);
+      const pkgRes = await getSession(`/api/admin/projects/${acme.id}/onboarding/engineer`, adminSessionToken);
       assert.equal(pkgRes.status, 200);
       const pkg = await pkgRes.json();
       assert.equal(pkg.key.key_prefix, body.key_prefix);
       assert.equal('key' in pkg.key, false, 'the package still carries only the masked key');
     });
 
-    await ok('a role key may not rotate: the rotate endpoint is admin-only (403), and without credentials it is 401', async () => {
+    await ok('a role key may not rotate: the rotate endpoint is session-only (403 session_required), and without credentials it is 401', async () => {
       const forbidden = await post(`/api/admin/projects/${acme.id}/onboarding/pm/rotate-key`, pmKey.key.key);
       assert.equal(forbidden.status, 403);
-      assert.equal((await forbidden.json()).error, 'forbidden');
+      assert.equal((await forbidden.json()).error, 'session_required');
       const noKey = await post(`/api/admin/projects/${acme.id}/onboarding/pm/rotate-key`);
       assert.equal(noKey.status, 401);
       assert.equal((await noKey.json()).error, 'unauthorized');
@@ -598,7 +636,7 @@ async function main() {
 
     await ok('rotation over HTTP rejects a non-external project (400) and a workflow-outside role (404)', async () => {
       const internal = db.seedProject('Relay', 'internal');
-      const notExternal = await post(`/api/admin/projects/${internal.id}/onboarding/engineer/rotate-key`, adminFullKey);
+      const notExternal = await postSession(`/api/admin/projects/${internal.id}/onboarding/engineer/rotate-key`, adminSessionToken);
       assert.equal(notExternal.status, 400);
       assert.equal((await notExternal.json()).error, 'not_external');
       // A narrow Product Design workflow: the engineer agent exists
@@ -628,7 +666,7 @@ async function main() {
         username: 'acme-design-engineer', displayName: 'Acme Design Engineer', role: 'engineer', projectId: design.id,
       });
       assert.equal(designEngineer.ok, true, JSON.stringify(designEngineer));
-      const blocked = await post(`/api/admin/projects/${design.id}/onboarding/engineer/rotate-key`, adminFullKey);
+      const blocked = await postSession(`/api/admin/projects/${design.id}/onboarding/engineer/rotate-key`, adminSessionToken);
       assert.equal(blocked.status, 404);
       const blockedBody = await blocked.json();
       assert.equal(blockedBody.error, 'agent_not_found');

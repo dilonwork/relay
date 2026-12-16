@@ -883,6 +883,40 @@ function requireAdmin(req, res, next) {
   return next();
 }
 
+// Express middleware (after requireAuth): the platform-operation gate
+// for API key management (ticket 1640fa7e). Managing keys — creating,
+// listing, rotating or revoking them, or viewing their metadata — is
+// a platform operation: it requires an authenticated platform session
+// holding the admin role. An API key never qualifies, whatever roles
+// its owner holds: requireAdmin alone checks the role only, so an
+// admin-role API key could call the manage-key endpoints and mint
+// further keys. Refusal order: no authenticated caller is 401 (the
+// requireAuth middleware normally answers first; this keeps the gate
+// correct standalone), an API-key caller is 403 session_required
+// regardless of owner role (the S4 error shape), and a signed-in
+// non-admin is 403 wrong_role. The refusal carries no key material —
+// no prefix, no existence hint — and nothing is created, rotated or
+// revoked on the way out. Every admin manage-key route mounts this
+// gate (server/index.js), so a future admin key endpoint inherits it
+// by joining that mount list; internal provisioning (createAgentTx,
+// one-click slot provisioning internals) is not an endpoint and does
+// not pass through here.
+function requireAdminSession(req, res, next) {
+  if (!req.user) {
+    return res.status(401).json({ error: 'unauthorized', message: 'Authentication required.' });
+  }
+  if (req.authType !== 'session') {
+    return res.status(403).json({
+      error: 'session_required',
+      message: 'API key management requires a signed-in admin session; an API key cannot create, list, rotate or revoke keys.',
+    });
+  }
+  if (!req.user.roles.includes('admin')) {
+    return res.status(403).json({ error: 'wrong_role', message: 'Only an Admin may manage API keys.' });
+  }
+  return next();
+}
+
 module.exports = {
   WORKFLOW_ROLES,
   ALL_ROLES,
@@ -919,6 +953,7 @@ module.exports = {
   parseApiKey,
   requireAuth,
   requireAdmin,
+  requireAdminSession,
   newApiKey,
   apiKeyPrefix,
   publicApiKey,

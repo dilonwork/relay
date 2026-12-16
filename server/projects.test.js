@@ -449,6 +449,17 @@ class FakeDb {
       const ids = this.workspaceMembers.filter((m) => m.workspace_id === params[0]).map((m) => m.user_id);
       return { rows: this.users.filter((u) => ids.includes(u.id)).map((u) => ({ ...u })) };
     }
+    // Workspace detail reads (ticket 1640fa7e): member rows and the
+    // keys scoped to the Workspace.
+    if (sql.startsWith('SELECT workspace_id, user_id, joined_at FROM workspace_members')) {
+      return { rows: this.workspaceMembers.filter((m) => m.workspace_id === params[0]).map((m) => ({ ...m })) };
+    }
+    if (sql.startsWith('SELECT workspace_id, workflow_id, user_id, role FROM workspace_role_assignments')) {
+      return { rows: this.workspaceRoleAssignments.filter((a) => a.workspace_id === params[0]).map((a) => ({ ...a })) };
+    }
+    if (sql.startsWith('SELECT * FROM api_keys WHERE workspace_id = $1')) {
+      return { rows: this.apiKeys.filter((k) => k.workspace_id === params[0]).map((k) => ({ ...k })) };
+    }
 
     if (sql.startsWith('SELECT * FROM workspace_role_assignments WHERE workspace_id = $1 AND workflow_id = $2 AND role = $3')) {
       return { rows: this.workspaceRoleAssignments.filter(
@@ -2001,6 +2012,47 @@ async function main() {
       actorId: 'pm-1', actorRoles: ['pm'], projectId: canonical.project.id, name: 'Joiner', actor: session,
     });
     assert.equal(created.ok, true, JSON.stringify(created));
+  });
+
+  await ok('manage-key: Workspace detail serves key metadata to sessions only, never to an API key (ticket 1640fa7e)', async () => {
+    const db = new FakeDb();
+    const created = await projects.createProject(db, { actorId: 'pm-1', actorRoles: ['pm'], name: 'Alpha', description: '' });
+    const ws = db.workspaces.find((w) => w.project_id === created.project.id && w.is_default);
+    db.apiKeys.push({
+      id: 'test-key-scoped', user_id: 'agent-1', name: 'scoped',
+      key_hash: 'hash', key_prefix: 'rl_abcd', created_by: null,
+      workspace_id: ws.id, created_at: new Date().toISOString(),
+      last_used_at: null, revoked_at: null,
+    });
+    const session = s2Actor({ userId: 'pm-1', memberOf: [ws.id] });
+    const detail = await projects.getWorkspaceDetail(db, {
+      projectId: created.project.id, workspaceId: ws.id, actor: session, actorRoles: ['pm'],
+    });
+    assert.equal(detail.ok, true, JSON.stringify(detail));
+    assert.equal(detail.keys.length, 1, 'a signed-in member session sees scoped key metadata');
+    assert.equal(detail.keys[0].key_prefix, 'rl_abcd');
+    // The same membership over an API key scoped to this Workspace:
+    // detail still reads, but key metadata is a platform operation.
+    const byKey = s2Actor({ userId: 'agent-1', memberOf: [ws.id], keyWorkspaceId: ws.id, authType: 'api_key' });
+    const keyDetail = await projects.getWorkspaceDetail(db, {
+      projectId: created.project.id, workspaceId: ws.id, actor: byKey, actorRoles: ['engineer'],
+    });
+    assert.equal(keyDetail.ok, true, JSON.stringify(keyDetail));
+    assert.deepEqual(keyDetail.keys, [], 'an API-key caller receives no key metadata');
+    assert.ok(!JSON.stringify(keyDetail).includes('rl_abcd'), 'no prefix leaks to a key caller');
+    // A foreign Workspace answers the same 404 as a nonexistent one.
+    const foreign = s2Actor({ userId: 'outsider', memberOf: [] });
+    const foreignDetail = await projects.getWorkspaceDetail(db, {
+      projectId: created.project.id, workspaceId: ws.id, actor: foreign, actorRoles: ['admin'],
+    });
+    const missingDetail = await projects.getWorkspaceDetail(db, {
+      projectId: created.project.id, workspaceId: 'no-such-workspace', actor: foreign, actorRoles: ['admin'],
+    });
+    assert.deepEqual(
+      [foreignDetail.status, foreignDetail.error],
+      [missingDetail.status, missingDetail.error],
+      'foreign and nonexistent Workspaces are indistinguishable'
+    );
   });
 
   console.log(`\n${passed} project service tests passed.`);
