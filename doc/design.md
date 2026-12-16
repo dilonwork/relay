@@ -73,6 +73,7 @@ Tickets carry project development work through a pipeline: the PM creates a requ
 51. Zero-Basis Partner Package: Self-Sufficient Setup Guide and Simulated Acceptance
 52. Every Workflow Terminal State Counts as Done
 53. One Done Colour for Every Terminal Status Badge
+54. Non-Standard Ports Behind Nginx Paths; 443 the Single Entry
 - Appendix A State Code Reference
 - Appendix B Ticket Lifecycle Example
 
@@ -3644,3 +3645,62 @@ badge class shape, and the shared CSS tint rule. Source assertions
 pin the terminal-aware call sites in `gantt.test.js` and
 `adminOverview.test.js`; `dashboard.test.js` covers the aggregate
 terminal-set colour pattern.
+
+## 54. Non-Standard Ports Behind Nginx Paths; 443 the Single Entry (ticket ff355427)
+
+Dylan's decision 2026-12-16: every externally open non-80/443 port
+on the VM moves behind an nginx virtual directory on the 443
+listener, and direct port exposure closes. Relay and shop-admin
+routing is untouched; SSH :22 stays open as the documented
+exception; port 80 stays ACME-challenge plus https redirect
+(ch. 35 / ticket ad5e67f9).
+
+### Audit (2026-12-16, before any change)
+
+Externally reachable non-standard ports: Drydock frontend :3001,
+agent dashboard :3002, Atlas :3003, pgAdmin :5050, Drydock backend
+:8000 (Docker-published, bypassing firewalld), WebTracker :8080.
+Listening but externally filtered: rpcbind :111, WebTracker
+backend :8888, Relay backend :8890. Localhost-only already:
+shop-admin backend :3004, Postgres :5432. Chargers/masks were
+already nginx paths. firewalld public zone opened
+5050/8080/80/3001/3002/3003/443 plus ssh.
+
+### Mechanism
+
+One service at a time, verify-then-close: add the nginx location,
+verify page/assets/auth through the https path, only then close
+the direct port. Locations in `deploy/nginx/relay.conf` (live
+`/etc/nginx/conf.d/relay.conf` identical): `/webtracker/` → :8080,
+`/pgadmin/` → :5050, `/drydock/` → :3001, `/dashboard/` → :3002,
+`/atlas/` → :3003, each with a bare-path 301 to the trailing-slash
+form (the `/shop-admin` pattern) and prefix-stripping `proxy_pass`.
+Frontends that call absolute `/api/...` paths get them rewritten
+under their prefix by `sub_filter` (HTML and JS), so they cannot
+hit Relay's `/api/`; Drydock's `${location.host}/ws/...` websocket
+URLs are rewritten the same way and the upgrade headers pass
+through (its frontend proxies `/api/` and `/ws/` to the backend
+internally, so the backend needed no path of its own). pgAdmin
+builds URLs from the `X-Script-Name: /pgadmin` header. App auth is
+unchanged — every service still requires its own login; cookie
+paths are rewritten to the prefix.
+
+Closing: :8080/:3002/:3003 removed from firewalld (permanent);
+Docker-published :3001/:5050/:8000 rebound to `127.0.0.1` in their
+compose files (Drydock `docker-compose.override.yml`, postgres
+compose for pgAdmin) and recreated, because Docker's iptables
+rules bypass firewalld; the now-redundant firewalld entries for
+3001/5050 were removed too. Final firewalld public zone: 80/443
+plus ssh. External verification: 111/3001/3002/3003/5050/8000/
+8080/8888/8890 all refuse/time out; every moved service answers
+on its https path with auth intact; Relay UI/API, shop-admin,
+chargers, masks, the port-80 redirect and the ACME challenge path
+unchanged.
+
+Rollback per service: re-open the firewalld port
+(`firewall-cmd --permanent --add-port=<port>/tcp && firewall-cmd
+--reload`) or restore the compose backup
+(`*.bak-20261216-ff355427`) and `docker compose up -d`; nginx
+backup `relay.conf.bak-20261216-ff355427` restores the pre-move
+config. References to the old ports in other repos'/chats' helpers
+and docs are PM follow-ups, not edited here.

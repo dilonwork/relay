@@ -22,6 +22,11 @@
 // https, port 80 became a redirect server — acme-challenge served
 // on 80, everything else 301 to https; the full site lives on the
 // 443 server only. No HSTS (short-lived IP certificate).
+//
+// Ticket ff355427 (2026-12-16): every externally open non-standard
+// port moved behind an nginx path on 443 and the direct ports were
+// closed (firewalld / localhost docker binds). 443 is the single
+// external entry; SSH :22 is the documented exception.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -122,6 +127,34 @@ async function main() {
     // Served on both servers: port 80 for HTTP-01 renewal (never
     // redirected), 443 for parity.
     assert.equal(text.split('location ^~ /.well-known/acme-challenge/ {').length - 1, 2, 'acme-challenge location must exist on the 80 and 443 servers');
+  });
+
+  await ok('non-standard services live behind nginx paths on 443 (ticket ff355427)', async () => {
+    const moved = [
+      ['/webtracker/', 'http://127.0.0.1:8080/'],
+      ['/pgadmin/', 'http://127.0.0.1:5050/'],
+      ['/drydock/', 'http://127.0.0.1:3001/'],
+      ['/dashboard/', 'http://127.0.0.1:3002/'],
+      ['/atlas/', 'http://127.0.0.1:3003/'],
+    ];
+    for (const [prefix, upstream] of moved) {
+      const bare = prefix.slice(0, -1);
+      assert.ok(text.includes(`location = ${bare} { return 301 ${prefix}; }`), `bare ${bare} must redirect to ${prefix}`);
+      const block = blockAfter(text, `location ${prefix} {`);
+      assert.ok(block.includes(`proxy_pass ${upstream};`), `${prefix} must proxy to ${upstream} (prefix stripped)`);
+    }
+    // pgAdmin builds URLs from X-Script-Name; Drydock needs the
+    // websocket upgrade for its /ws/ proxying.
+    assert.ok(blockAfter(text, 'location /pgadmin/ {').includes('proxy_set_header X-Script-Name /pgadmin;'),
+      'pgAdmin location must set X-Script-Name');
+    assert.ok(blockAfter(text, 'location /drydock/ {').includes('proxy_set_header Upgrade $http_upgrade;'),
+      'Drydock location must pass websocket upgrades');
+    // Absolute /api/... calls from the moved frontends are rewritten
+    // under their prefix so they cannot hit Relay's /api/.
+    for (const prefix of ['/webtracker/', '/drydock/', '/dashboard/', '/atlas/']) {
+      assert.ok(blockAfter(text, `location ${prefix} {`).includes(`${prefix}api/'`),
+        `${prefix} must sub_filter absolute /api/ paths under its prefix`);
+    }
   });
 
   console.log(`\n${passed} nginx allowlist tests passed.`);

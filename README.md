@@ -242,15 +242,26 @@ account or password anywhere in the code.
   2026-12-13; every agent helper moved to https the same day
   (ticket ad5e67f9), so port 80 now only serves the ACME challenge
   path and 301-redirects everything else to https. No HSTS
-  (short-lived IP certificate).
+  (short-lived IP certificate). Since 2026-12-16 (ticket ff355427)
+  443 is the single external entry: the VM's other services live
+  behind nginx paths on the same listener — `/webtracker/`,
+  `/pgadmin/`, `/drydock/`, `/dashboard/`, `/atlas/` (plus the
+  earlier `/shop-admin/`, `/chargers/`, `/masks/`) — and their
+  direct ports (`3001`, `3002`, `3003`, `5050`, `8000`, `8080`)
+  are closed externally (firewalld / localhost docker binds).
+  SSH `:22` is the documented exception; see the design doc,
+  ch. 54.
 - **VM-level settings (dylannet-2, not in the repo):** `/home/opc` is
   `711` and `/home/opc/relay` is `2711` (setgid + 711 — traverse only,
   no listing); `.env` stays `600`; `dist/` is `2755` with the SELinux
   context `httpd_sys_content_t` (persisted with `semanage fcontext`,
   so a rebuild's new files inherit the context — verified by the
   2026-12-08 rebuild and a file-creation check, ticket b5149295). The
-  firewall has `:3000` closed (permanent); `:80`, SSH, `3001`, `3002`,
-  `3003`, `5050` and `8080` are unchanged.
+  firewall (firewalld public zone) opens only `80`/`443` plus SSH;
+  `3000` stays closed and `3001`/`3002`/`3003`/`5050`/`8080` were
+  removed 2026-12-16 when those services moved behind nginx paths
+  (ticket ff355427; Docker-published ports `3001`/`5050`/`8000`
+  are bound to `127.0.0.1` in their compose files).
 
 ## Layout
 
@@ -353,8 +364,8 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-892 tests in total: state machine 22, tickets 117, tasks 13, projects 50, workspaces 40, onboarding 56, agent-readable operating rules 13, public base URL 5, auth 41,
-admin 10, API keys 10, monitor 20, workflows 42, quick-create builder 12, documents 42, document tickets 16, document render 18, gantt helpers 37, admin nav 5, view hash 8, migrations 61, role lists 6, title bar 11, dashboard redesign 22, ticket detail redesign 20, projects redesign 27, tickets list redesign 27, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 10, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 10, admin users redesign 11.
+893 tests in total: state machine 22, tickets 117, tasks 13, projects 50, workspaces 40, onboarding 56, agent-readable operating rules 13, public base URL 5, auth 41,
+admin 10, API keys 10, monitor 20, workflows 42, quick-create builder 12, documents 42, document tickets 16, document render 18, gantt helpers 37, admin nav 5, view hash 8, migrations 61, role lists 6, title bar 11, dashboard redesign 22, ticket detail redesign 20, projects redesign 27, tickets list redesign 27, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 11, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 10, admin users redesign 11.
 
 ## Accounts & authentication
 
