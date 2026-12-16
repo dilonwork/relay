@@ -573,6 +573,12 @@ const queue = [
     assert.equal(statusColor('pending_dev'), '#2b6cb0');
     assert.equal(statusColor('needs_clarification'), '#b7791f');
     assert.equal(statusColor('delivered'), '#1d6b3c');
+    // Reverse (review return): a state named delivered that is
+    // active in its pinned definition must not wear the Done green
+    // or the cancelled grey — it takes a hash colour.
+    const activeDelivered = statusColor('delivered', { isTerminal: false });
+    assert.notEqual(activeDelivered, '#1d6b3c');
+    assert.notEqual(activeDelivered, '#9aa7b1');
   });
 
   await ok('badge class: done-terminal shares delivered styling, label untouched (ticket e54fb591)', () => {
@@ -581,6 +587,10 @@ const queue = [
     assert.equal(statusBadgeClass('done', true), 'badge done done-terminal');
     assert.equal(statusBadgeClass('cancelled', true), 'badge cancelled');
     assert.equal(statusBadgeClass('in_dev', false), 'badge in_dev');
+    // Reverse (review return): active delivered drops the code class
+    // so the badge does not take the .badge.delivered Done tint.
+    assert.equal(statusBadgeClass('delivered', false), 'badge');
+    assert.equal(statusBadgeClass('delivered', true), 'badge delivered done-terminal');
     assert.equal(statusBadgeClass('scanning'), 'badge scanning');
     // The CSS rule is shared with .badge.delivered, so the tint (and
     // its dark-theme variables) is identical by construction.
