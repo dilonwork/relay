@@ -20,6 +20,7 @@ const {
   overviewStatusGroups,
   sortDashboardEntries,
   statusBucketFor,
+  statusColor,
   sumProjectCounts,
   ticketsForTab,
 } = require('../src/helpers.ts');
@@ -330,6 +331,17 @@ async function main() {
     const done = groups.find((g) => g.key === 'done').rows.filter((r) => r.count > 0);
     assert.deepEqual(active.map((r) => r.status).sort(), ['in_dev', 'scanning']);
     assert.deepEqual(done.map((r) => r.status).sort(), ['delivered', 'feedback', 'published']);
+  });
+
+  await ok('e54fb591: aggregate terminal set drives the Done colour, cancelled grey', () => {
+    const terminalStatuses = ['published', 'feedback', 'delivered', 'cancelled'];
+    const barColor = (code) =>
+      terminalStatuses.includes(code) ? statusColor(code, { isTerminal: true }) : null;
+    assert.equal(barColor('published'), '#1d6b3c');
+    assert.equal(barColor('feedback'), '#1d6b3c');
+    assert.equal(barColor('delivered'), '#1d6b3c');
+    assert.equal(barColor('cancelled'), '#9aa7b1');
+    assert.equal(barColor('scanning'), null, 'active rows keep the default bar colour');
   });
 
   console.log(`\n${passed} dashboard redesign tests passed.`);

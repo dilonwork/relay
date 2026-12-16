@@ -15,10 +15,12 @@ import {
   groupTicketsByProject,
   groupTicketsByStatus,
   isStalledTicket,
+  isTerminalTicket,
   resolveUserName,
   shortId,
   shortStatusLabel,
   stateLabelFor,
+  statusBadgeClass,
   statusColor,
   statusLabel,
   ticketsForTab,
@@ -231,7 +233,7 @@ export default function TicketList(props: TicketListProps) {
         </td>
         <td>{projectName(t.project_id)}</td>
         <td>
-          <span className={`badge ${t.status}`}>{labelFor(t, t.status)}</span>
+          <span className={statusBadgeClass(t.status, isTerminalTicket(t, workflowFor(t)))}>{labelFor(t, t.status)}</span>
         </td>
         <td title={t.assignee_id || ''}>{userName(t.assignee_id)}</td>
         <td>{nextStep(t)}</td>
@@ -289,7 +291,7 @@ export default function TicketList(props: TicketListProps) {
           <span className="ticket-row-line1">
             <span
               className="tickets-status-dot"
-              style={{ background: statusColor(t.status) }}
+              style={{ background: statusColor(t.status, { isTerminal: isTerminalTicket(t, workflowFor(t)) }) }}
               aria-hidden="true"
             />
             <span className="ticket-row-status" title={labelFor(t, t.status)}>
@@ -313,7 +315,7 @@ export default function TicketList(props: TicketListProps) {
               {taskProgress(t)}
             </div>
             <div className="ticket-card-meta">
-              <span className={`badge ${t.status}`}>{labelFor(t, t.status)}</span>
+              <span className={statusBadgeClass(t.status, isTerminalTicket(t, workflowFor(t)))}>{labelFor(t, t.status)}</span>
               <span>{projectName(t.project_id)}</span>
               <span className="muted">
                 {formatTime(t.updated_at)}
@@ -436,7 +438,7 @@ export default function TicketList(props: TicketListProps) {
                       <span
                         key={s}
                         className="tickets-status-dot"
-                        style={{ background: statusColor(s) }}
+                        style={{ background: statusColor(s, { isTerminal: g.key === 'done' }) }}
                       />
                     ))}
                   </span>

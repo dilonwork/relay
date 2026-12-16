@@ -757,7 +757,11 @@ tbody tr.selected { background: var(--card-selected); }
 
 .badge.applied { background: var(--tint-green-bg); color: var(--tint-green-text); }
 .badge.rejected { background: var(--tint-red-bg); color: var(--tint-red-text); }
-.badge.delivered { background: var(--tint-green-bg); color: var(--tint-green-text); }
+/* One Done colour (ticket e54fb591): every non-cancelled terminal
+   state (delivered, published, feedback, done, …) shares the same
+   badge tint via done-terminal; the label keeps the status name.
+   Tint variables are theme-aware, so dark mode gets no light block. */
+.badge.delivered, .badge.done-terminal { background: var(--tint-green-bg); color: var(--tint-green-text); }
 /* .badge.cancelled text uses --text-muted-strong (ticket b73fac07,
    review return on bc7cd7aa): the text sits on the badge pill's own
    background (var(--bg)), so the contrast pair is text vs --bg —

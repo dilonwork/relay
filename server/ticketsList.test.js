@@ -20,6 +20,8 @@ const {
   isClarificationState,
   roleForState,
   shortStatusLabel,
+  statusBadgeClass,
+  statusColor,
   ticketsForTab,
 } = require('../src/helpers.ts');
 
@@ -438,7 +440,8 @@ const queue = [
     assert.ok(src.includes('ticket-row-line2'));
     assert.ok(src.includes('ticket-row-status'));
     assert.ok(src.includes('shortStatusLabel(t.status)'));
-    assert.ok(src.includes('statusColor(t.status)'));
+    assert.ok(src.includes('statusColor(t.status, { isTerminal: isTerminalTicket(t, workflowFor(t)) })'),
+      'the mobile status dot is terminal-aware (ticket e54fb591)');
     assert.ok(src.includes('ticket-card-detail'));
     assert.ok(src.includes('stopPropagation()'), 'the expand toggle must not open the detail');
     assert.ok(src.includes('onClick={expanded ? () => onSelectTicket(t.id) : undefined}'));
@@ -545,6 +548,51 @@ const queue = [
     assert.deepEqual(filterTicketsByWorkspace(rows, 'legacy').map((t) => t.id), ['c', 'd'],
       'legacy keeps NULL-workspace rows, including older payloads without the field');
     assert.deepEqual(filterTicketsByWorkspace(rows, 'ws-unknown'), []);
+  });
+
+  await ok('one Done colour: terminal states green, cancelled grey, active unchanged (ticket e54fb591)', () => {
+    // Every non-cancelled terminal state takes the delivered green,
+    // whatever its code.
+    for (const code of ['published', 'feedback', 'done', 'delivered', 'reported']) {
+      assert.equal(statusColor(code, { isTerminal: true }), '#1d6b3c', `${code} terminal is Done green`);
+    }
+    // Cancelled stays grey even though it is terminal.
+    assert.equal(statusColor('cancelled', { isTerminal: true }), '#9aa7b1');
+    assert.equal(statusColor('cancelled'), '#9aa7b1');
+    // The terminal flag beats the table colour for a reused code:
+    // in_dev is teal while active, green when a workflow ends there.
+    assert.equal(statusColor('in_dev'), '#0e7c7b');
+    assert.equal(statusColor('in_dev', { isTerminal: true }), '#1d6b3c');
+    // Active custom states keep their deterministic hash colour, and
+    // the same code without the terminal flag is not Done green by
+    // name alone.
+    const activeCustom = statusColor('scanning');
+    assert.equal(statusColor('scanning', { isTerminal: false }), activeCustom);
+    assert.equal(statusColor('published'), statusColor('published', { isTerminal: false }));
+    // Built-in active colours unchanged.
+    assert.equal(statusColor('pending_dev'), '#2b6cb0');
+    assert.equal(statusColor('needs_clarification'), '#b7791f');
+    assert.equal(statusColor('delivered'), '#1d6b3c');
+  });
+
+  await ok('badge class: done-terminal shares delivered styling, label untouched (ticket e54fb591)', () => {
+    assert.equal(statusBadgeClass('published', true), 'badge published done-terminal');
+    assert.equal(statusBadgeClass('feedback', true), 'badge feedback done-terminal');
+    assert.equal(statusBadgeClass('done', true), 'badge done done-terminal');
+    assert.equal(statusBadgeClass('cancelled', true), 'badge cancelled');
+    assert.equal(statusBadgeClass('in_dev', false), 'badge in_dev');
+    assert.equal(statusBadgeClass('scanning'), 'badge scanning');
+    // The CSS rule is shared with .badge.delivered, so the tint (and
+    // its dark-theme variables) is identical by construction.
+    const css = fs.readFileSync(path.join(__dirname, '../src/index.css'), 'utf8');
+    assert.ok(css.includes('.badge.delivered, .badge.done-terminal { background: var(--tint-green-bg); color: var(--tint-green-text); }'),
+      'done-terminal badge shares the delivered tint rule');
+    // List badges (desktop + expanded mobile) use the helper with the
+    // ticket terminal flag; the label still comes from labelFor.
+    const src = fs.readFileSync(path.join(__dirname, '../src/TicketList.tsx'), 'utf8');
+    assert.equal(src.split('statusBadgeClass(t.status, isTerminalTicket(t, workflowFor(t)))').length - 1, 2,
+      'both list badge sites are terminal-aware');
+    assert.ok(src.includes('{labelFor(t, t.status)}'), 'badge label keeps the status name');
   });
 
   console.log(`\n${passed} tickets list redesign tests passed.`);

@@ -353,8 +353,8 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-887 tests in total: state machine 22, tickets 117, tasks 13, projects 50, workspaces 40, onboarding 56, agent-readable operating rules 13, public base URL 5, auth 41,
-admin 10, API keys 10, monitor 20, workflows 42, quick-create builder 12, documents 42, document tickets 16, document render 18, gantt helpers 36, admin nav 5, view hash 8, migrations 61, role lists 6, title bar 11, dashboard redesign 21, ticket detail redesign 20, projects redesign 27, tickets list redesign 25, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 10, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 9, admin users redesign 11.
+892 tests in total: state machine 22, tickets 117, tasks 13, projects 50, workspaces 40, onboarding 56, agent-readable operating rules 13, public base URL 5, auth 41,
+admin 10, API keys 10, monitor 20, workflows 42, quick-create builder 12, documents 42, document tickets 16, document render 18, gantt helpers 37, admin nav 5, view hash 8, migrations 61, role lists 6, title bar 11, dashboard redesign 22, ticket detail redesign 20, projects redesign 27, tickets list redesign 27, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 10, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 10, admin users redesign 11.
 
 ## Accounts & authentication
 
@@ -464,7 +464,14 @@ admin 10, API keys 10, monitor 20, workflows 42, quick-create builder 12, docume
   status-group chips and grouping, tab and group counts, Dashboard
   buckets, the Admin Overview bars, and the Gantt (bar ends at
   `updated_at`, never stalled),
-  while its badge keeps the actual state label. `cancelled` is
+  while its badge keeps the actual state label. Done also has one
+  colour (ticket e54fb591): every non-cancelled terminal state
+  renders in the delivered green `#1d6b3c` on status dots, Gantt
+  bars, and Admin Overview bars, and its badge shares the delivered
+  badge tint, so Published and Feedback look Done next to Delivered
+  while keeping their labels; `cancelled` keeps its grey `#9aa7b1`,
+  distinct from Done, and active states keep their own colours.
+  `cancelled` is
   terminal in every workflow even when unlisted; legacy tickets
   without a workflow follow the built-in flow. List rows carry a
   server-computed `is_terminal` flag judged against the pinned

@@ -559,5 +559,16 @@ function transition(overrides) {
     );
   });
 
+  await ok('gantt bars and row badge are terminal-aware (ticket e54fb591)', () => {
+    const src = fs.readFileSync(path.join(__dirname, '../src/TicketGantt.tsx'), 'utf8');
+    assert.ok(src.includes('statusColor(s.status, { isTerminal: isTerminalFor(workflow, s.status) })'),
+      'segment colours resolve terminal-ness from the workflow definition');
+    assert.ok(src.includes('statusColor(t.status, { isTerminal: isTerminalTicket(t, workflow) })'),
+      'the fallback bar uses the ticket terminal flag');
+    assert.ok(src.includes('statusBadgeClass(t.status, isTerminalTicket(t, workflow))'),
+      'the row badge uses the Done badge class');
+    assert.ok(src.includes('{label(t.status)}'), 'badge label keeps the status name');
+  });
+
   console.log(`\n${passed} gantt tests passed.`);
 })();

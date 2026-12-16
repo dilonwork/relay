@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, api, getToken, onUnauthorized, setToken } from './api';
 import type { LegalTransition, Project, PublicUser, QueueEntry, RoleAgent, Ticket, TicketWithHistory, Transition, User, Workflow, WorkspaceSummary } from './api';
-import { ROLE_LABELS, composeTicketDescription, countProjectAttention, countTicketsByProject, isClarificationState, isTerminalFor, roleForState, stateLabelFor, statusLabel, targetsForUser, validateNewTicket } from './helpers';
+import { ROLE_LABELS, composeTicketDescription, countProjectAttention, countTicketsByProject, isClarificationState, isTerminalFor, isTerminalTicket, roleForState, stateLabelFor, statusBadgeClass, statusLabel, targetsForUser, validateNewTicket } from './helpers';
 import NewTicketForm, { type CreatedTicketSummary } from './NewTicketForm';
 import { ADMIN_TABS, adminTabForView, adminViewForTab, isAdminView } from './adminNav';
 import type { AdminTab } from './adminNav';
@@ -1115,7 +1115,7 @@ export default function App() {
   // without scrolling; it no longer sits in the detail card.
   const detailBadge =
     mainView === 'detail' && detail ? (
-      <span className={`badge ${detail.status}`}>{stateLabelFor(detailWorkflow, detail.status)}</span>
+      <span className={statusBadgeClass(detail.status, isTerminalTicket(detail, detailWorkflow ?? undefined))}>{stateLabelFor(detailWorkflow, detail.status)}</span>
     ) : undefined;
   const canManageProjects = isPm || isAdmin;
   // The project currently in view: a specific project (single-project

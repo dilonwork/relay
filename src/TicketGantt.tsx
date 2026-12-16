@@ -14,9 +14,11 @@ import {
   groupGanttTickets,
   groupGanttTicketsByStatus,
   isStalledTicket,
+  isTerminalFor,
   isTerminalTicket,
   segmentsFromTransitions,
   stateLabelFor,
+  statusBadgeClass,
   statusColor,
   timeTicks,
   zoomWindow,
@@ -414,7 +416,7 @@ function GanttChart(props: {
                         className="gantt-segment"
                         style={{
                           width: `${((ce - cs) / visibleSpan) * 100}%`,
-                          background: statusColor(s.status),
+                          background: statusColor(s.status, { isTerminal: isTerminalFor(workflow, s.status) }),
                         }}
                       />
                     );
@@ -425,7 +427,7 @@ function GanttChart(props: {
                     <div
                       key="fallback"
                       className="gantt-segment"
-                      style={{ width: '100%', background: statusColor(t.status) }}
+                      style={{ width: '100%', background: statusColor(t.status, { isTerminal: isTerminalTicket(t, workflow) }) }}
                     />
                   );
                 }
@@ -433,7 +435,7 @@ function GanttChart(props: {
                   <Fragment key={t.id}>
                     <div className="gantt-label" title={t.title}>
                       <span className="gantt-title">{t.title}</span>
-                      <span className={`badge ${t.status}`}>{label(t.status)}</span>
+                      <span className={statusBadgeClass(t.status, isTerminalTicket(t, workflow))}>{label(t.status)}</span>
                       {stalled && <span className="badge stalled">Stalled</span>}
                     </div>
                     <div className="gantt-track">

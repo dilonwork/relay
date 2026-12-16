@@ -15,6 +15,7 @@ import {
   overviewStatusGroups,
   resolveUserName,
   ROLE_LABELS,
+  statusColor,
   statusLabel,
   WORKFLOW_ROLES,
 } from './helpers';
@@ -117,7 +118,18 @@ export default function AdminOverview({
                         {warn && ' ⚠'}
                       </span>
                       <span className="bar">
-                        <i style={{ width: `${width}%` }} />
+                        {/* One Done colour (ticket e54fb591): terminal
+                            rows (per tickets.terminalStatuses) take the
+                            delivered green, cancelled its grey; active
+                            rows keep the default bar colour. */}
+                        <i
+                          style={{
+                            width: `${width}%`,
+                            ...(overview.tickets.terminalStatuses.includes(row.status)
+                              ? { background: statusColor(row.status, { isTerminal: true }) }
+                              : {}),
+                          }}
+                        />
                       </span>
                       <span className="count">{row.count}</span>
                     </button>
