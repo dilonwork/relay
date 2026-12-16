@@ -3584,3 +3584,58 @@ scale (`maxCount`) covers every counted status, custom ones
 included, so no bar exceeds 100% width. The Gantt bar end reads
 the same pinned flag (`isTerminalTicket(t, workflow)` in
 `src/TicketGantt.tsx`), never the live template.
+
+## 53. One Done Colour for Every Terminal Status Badge (ticket e54fb591)
+
+Done is one colour as well as one bucket (ch. 52). Every
+non-cancelled terminal state renders in the delivered green
+`#1d6b3c` on colour-valued surfaces — ticket list status dots,
+Gantt bar segments and fallback bars, Admin Overview status bars —
+and its badge shares the delivered badge tint, so Published and
+Feedback look Done next to Delivered. The badge label always keeps
+the actual status name; Done is a colour, not a rename.
+`cancelled` is the one exception: it keeps its grey `#9aa7b1` and
+grey badge, distinct from Done, even though it is terminal.
+Active states keep their colours: built-in states from the
+`STATUS_COLORS` table, custom states their deterministic hash
+colour. A state that is terminal in the ticket's pinned definition
+wins over any table or hash colour for that code.
+
+### Mechanism
+
+- Centralized in `src/helpers.ts`: `statusColor(code, { isTerminal })`
+  returns the cancelled grey for `cancelled`, the Done green
+  (`DONE_COLOR`) for a non-cancelled terminal state, else the table
+  or hash colour as before. `statusBadgeClass(code, isTerminal)`
+  adds `done-terminal` for a non-cancelled terminal state; in
+  `src/index.css` `.badge.done-terminal` shares the
+  `.badge.delivered` rule (theme-aware tint variables, so dark mode
+  gets the same tint with no light block).
+- Terminal-ness is never guessed from the code name. Ticket
+  surfaces pass the ticket's flag (`isTerminalTicket`): list badges
+  and dots (`src/TicketList.tsx`), the detail title badge
+  (`src/App.tsx`), Gantt row badges and fallback bars
+  (`src/TicketGantt.tsx`). Gantt segments resolve each segment
+  status against the ticket's workflow definition
+  (`isTerminalFor`). Aggregate surfaces use their terminal set:
+  Admin Overview bars read `tickets.terminalStatuses`
+  (`src/AdminOverview.tsx`); the list's status-group chip dots use
+  the Done group definition. Active Admin Overview rows keep the
+  default bar colour; only terminal rows are recoloured.
+- Keeps (audited, not status colours): transition result badges
+  (applied/rejected), the Stalled badge, Dashboard
+  External/Internal/no-project badges, and the documents
+  implementation badge (already the delivered tint when
+  implemented). Dashboard renders no per-status colour surface.
+
+### Tests
+
+`statusColor`/`statusBadgeClass` regression tests
+(`ticketsList.test.js`): published/feedback/done (and any other
+terminal code) green, cancelled grey with and without the flag,
+terminal flag beating the table colour for a reused code, active
+custom hash colour unchanged, built-in active colours unchanged,
+badge class shape, and the shared CSS tint rule. Source assertions
+pin the terminal-aware call sites in `gantt.test.js` and
+`adminOverview.test.js`; `dashboard.test.js` covers the aggregate
+terminal-set colour pattern.

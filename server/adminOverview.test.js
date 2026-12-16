@@ -303,5 +303,12 @@ function readRule(cssText, selector) {
     assert.ok(api.includes('never_recorded: number'), 'the type carries the never-recorded count');
   });
 
+  await ok('overview bars: terminal rows take the Done colour via terminalStatuses (ticket e54fb591)', () => {
+    assert.ok(component.includes('overview.tickets.terminalStatuses.includes(row.status)'),
+      'bar colour resolves terminal-ness from the server terminalStatuses set');
+    assert.ok(component.includes('statusColor(row.status, { isTerminal: true })'),
+      'terminal bars use the central Done colour rule (cancelled grey included)');
+  });
+
   console.log(`\n${passed} admin overview redesign tests passed.`);
 })();

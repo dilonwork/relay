@@ -382,6 +382,16 @@ export const CLARIFICATION_STATUSES = [
   'needs_acceptance_clarification',
 ];
 
+// One Done colour (ticket e54fb591): every non-cancelled terminal
+// state renders in the delivered green on colour-valued surfaces
+// (status dots, Gantt bars, Admin Overview bars), and cancelled
+// keeps its grey even though it is terminal. Badge surfaces use the
+// .badge.done-terminal class, which shares .badge.delivered's tint
+// styling in src/index.css. The badge label always keeps the actual
+// status name — Done is a colour, not a rename.
+export const DONE_COLOR = '#1d6b3c';
+export const CANCELLED_COLOR = '#9aa7b1';
+
 export const STATUS_COLORS: Record<string, string> = {
   requirement: '#5a6b7c',
   decomposing: '#7c5cd6',
@@ -395,11 +405,21 @@ export const STATUS_COLORS: Record<string, string> = {
   needs_acceptance_clarification: '#975a16',
   pending_deploy: '#3182ce',
   deploying: '#2b6cb0',
-  delivered: '#1d6b3c',
-  cancelled: '#9aa7b1',
+  delivered: DONE_COLOR,
+  cancelled: CANCELLED_COLOR,
 };
 
-export function statusColor(code: string): string {
+// Terminal-aware status colour (ticket e54fb591). Callers pass
+// terminal-ness from the ticket's is_terminal flag / pinned workflow
+// definition (isTerminalTicket / isTerminalFor) or an aggregate
+// terminal set (Admin Overview terminalStatuses) — never guessed
+// from the code name. Cancelled is always grey; a non-cancelled
+// terminal state is always the Done green, beating any table or
+// hash colour for a reused code; active states keep their table or
+// deterministic hash colour unchanged.
+export function statusColor(code: string, opts?: { isTerminal?: boolean }): string {
+  if (code === 'cancelled') return CANCELLED_COLOR;
+  if (opts?.isTerminal) return DONE_COLOR;
   if (STATUS_COLORS[code]) return STATUS_COLORS[code];
   // Custom states get a deterministic colour from the same palette, so
   // two custom states do not all collapse to one grey.
@@ -407,6 +427,16 @@ export function statusColor(code: string): string {
   let hash = 0;
   for (let i = 0; i < code.length; i++) hash = (hash * 31 + code.charCodeAt(i)) >>> 0;
   return palette[hash % palette.length];
+}
+
+// Badge class for a status (ticket e54fb591): a non-cancelled
+// terminal state adds done-terminal, whose CSS is identical to
+// .badge.delivered; cancelled keeps only its grey class. The code
+// class stays for any per-state selectors; the label is the caller's
+// actual status name.
+export function statusBadgeClass(code: string, isTerminal?: boolean): string {
+  if (code !== 'cancelled' && isTerminal) return `badge ${code} done-terminal`;
+  return `badge ${code}`;
 }
 
 // Time window covering every bar. The window mode (ticket 8f481f82)
