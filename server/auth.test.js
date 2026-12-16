@@ -815,6 +815,48 @@ async function main() {
     assert.equal(nextCalled, true, 'a signed-in admin passes');
   });
 
+  await ok('requireAdminSession refusals log one secret-free line: error, path, actor (ticket 1640fa7e)', async () => {
+    const lines = [];
+    const originalWarn = console.warn;
+    console.warn = (...args) => lines.push(args.join(' '));
+    try {
+      const res = fakeRes();
+      auth.requireAdminSession(
+        {
+          user: { id: 'admin-agent-1', roles: ['admin'] },
+          authType: 'api_key',
+          path: '/api/admin/users',
+        },
+        res,
+        () => { throw new Error('handler must not run'); }
+      );
+      assert.equal(res.statusCode, 403);
+      const anonRes = fakeRes();
+      auth.requireAdminSession({ path: '/api/admin/users' }, anonRes, () => {});
+      assert.equal(anonRes.statusCode, 401);
+      // A passing caller logs nothing.
+      auth.requireAdminSession(
+        { user: { id: 'admin-1', roles: ['admin'] }, authType: 'session', path: '/api/admin/users' },
+        fakeRes(),
+        () => {}
+      );
+    } finally {
+      console.warn = originalWarn;
+    }
+    assert.equal(lines.length, 2, 'one log line per refusal, none on pass');
+    assert.equal(
+      lines[0],
+      'requireAdminSession refused: error=session_required path=/api/admin/users actor=admin-agent-1'
+    );
+    assert.equal(
+      lines[1],
+      'requireAdminSession refused: error=unauthorized path=/api/admin/users actor=none'
+    );
+    for (const line of lines) {
+      assert.ok(!line.includes('rl_'), 'log line carries no key material or prefix');
+    }
+  });
+
   await ok('humans are created with kind human by default; agents are created without a password', async () => {
     const db = new FakeDb();
     const human = await auth.createUser(db, {

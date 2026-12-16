@@ -954,6 +954,41 @@ async function main() {
     assert.equal(list[0].agent_count, 6);
   });
 
+  await ok('an admin-role API key cannot flip a project to external: 403 session_required, zero agents/keys (ticket 1640fa7e)', async () => {
+    const db = new FakeDb();
+    db.seedActor('admin-1', ['admin']);
+    const created = await projects.createProject(db, {
+      actorId: 'admin-1', actorRoles: ['admin'], name: 'Acme Support', description: '', type: 'internal',
+    });
+    assert.equal(created.ok, true);
+    const usersBefore = db.users.length;
+    const keysBefore = db.apiKeys.length;
+    // The flip to external mints shown-once keys, so credential
+    // type decides, not the admin role the key owner holds.
+    const refused = await projects.updateProjectType(db, {
+      actorId: 'admin-1', actorRoles: ['admin'],
+      actor: { user_id: 'admin-1', auth_type: 'api_key' },
+      projectId: created.project.id, type: 'external',
+      origin: 'http://129.146.97.44:3000',
+    });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.status, 403);
+    assert.equal(refused.error, 'session_required');
+    assert.equal(db.users.length, usersBefore, 'zero agents created');
+    assert.equal(db.apiKeys.length, keysBefore, 'zero keys created');
+    const list = await projects.listProjects(db);
+    assert.equal(list[0].type, 'internal', 'the project was not flipped');
+    // The same admin over a signed-in session flips successfully.
+    const flipped = await projects.updateProjectType(db, {
+      actorId: 'admin-1', actorRoles: ['admin'],
+      actor: { user_id: 'admin-1', auth_type: 'session' },
+      projectId: created.project.id, type: 'external',
+      origin: 'http://129.146.97.44:3000',
+    });
+    assert.equal(flipped.ok, true, JSON.stringify(flipped));
+    assert.equal(flipped.agents.length, 6);
+  });
+
   await ok('admin flips an external project to internal: agents and keys stay, onboarding stops, tickets undisturbed', async () => {
     const db = new FakeDb();
     db.seedActor('admin-1', ['admin']);

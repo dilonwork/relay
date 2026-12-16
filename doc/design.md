@@ -3748,6 +3748,51 @@ prefix, and logs no secret.
   S4 session-manager gate unchanged (`requireWorkspaceManager` in
   `server/projects.js`); internal provisioning (`createAgentTx`,
   slot-provisioning internals) is not an endpoint and is untouched.
+- Credential issuance beyond keys is gated the same way (review
+  return): `POST /api/admin/users` can create a human admin with a
+  caller-chosen password and
+  `POST /api/admin/users/:id/reset-password` can take over an
+  existing admin account — either would let an admin-role key sign
+  in as a session and walk through the gate — so both exact-POST
+  routes mount `requireAdminSession` before `requireAdmin`.
+  `PATCH /api/projects/:id` carrying `type` passes the gate too:
+  flipping to external provisions the missing role agents and
+  returns their shown-once keys. A mode-only PATCH body issues
+  nothing and keeps the service's admin-role check;
+  `updateProjectType` re-checks the credential type on the
+  external branch as a service-level backstop, mirroring
+  `createProject`.
+- Every gate refusal logs one line — error code, request path and
+  actor id, never a secret or key prefix — so a leaked key
+  probing the gate leaves a trace.
+
+### Audit
+
+Session-gated credential paths (all refuse API-key callers with
+403 `session_required`, whatever roles the owner holds):
+
+| Path | What it issues or exposes |
+| --- | --- |
+| `POST/GET /api/admin/users/:id/api-keys` | Create/list keys for an account |
+| `GET /api/admin/api-keys`, `POST /api/admin/api-keys/:id/revoke` | List/revoke keys |
+| `POST /api/admin/users/agents` | New agent plus its first key |
+| `GET /api/admin/users` | Per-agent key status |
+| `GET /api/admin/projects/:id/onboarding/:role`, `POST …/rotate-key` | Package with masked key metadata; key rotation |
+| `POST /api/admin/users` | New account, possibly a human admin with a chosen password |
+| `POST /api/admin/users/:id/reset-password` | Password reset for any account |
+| `PATCH /api/projects/:id` with `type` | Type flip; external provisions role agents with shown-once keys |
+| Workspace key issue/revoke, one-click provisioning | Scoped keys (S4 session-manager gate) |
+
+Boundary, stated honestly: this seals credential issuance, not
+every admin action. The remaining admin routes — overview,
+`PATCH /api/admin/users/:id` (roles/kind/active),
+`DELETE /api/admin/users/:id`, `PATCH /api/admin/users/:id/project`
+and pre-provisioning with `skipKey` — issue no credentials and
+leak no keys, so they stay behind the role-only `requireAdmin`
+and are outside this ticket's scope. An admin-role key can still
+reach them; what it can no longer do is mint keys, create or take
+over an account, or flip a project to external to harvest fresh
+keys.
 - Workspace detail (`getWorkspaceDetail`) serves scoped key
   metadata to sessions only: an API-key member receives an empty
   `keys` list, never prefixes.
@@ -3764,11 +3809,15 @@ prefix, and logs no secret.
 
 ### Tests
 
-`auth.test.js` pins the gate matrix; `apikeys.test.js` proves an
-admin-role key is refused with nothing created/rotated/revoked and
-no prefix leak, and that every manage-key route mounts the gate
-before `requireAdmin`; `projects.test.js` covers session-only key
-metadata in Workspace detail and foreign/nonexistent 404 parity;
-`onboarding.test.js` runs the Manage key matrix (multi-workflow
-unique role, shared role, absent role, no-key agent,
-deactivated-only agent) through package, key list and rotation.
+`auth.test.js` pins the gate matrix and the secret-free refusal
+log line; `apikeys.test.js` proves an admin-role key is refused
+with nothing created/rotated/revoked and no prefix leak, that
+user creation and password reset refuse it with nothing created
+or reset, and that every gated route mounts the gate before
+`requireAdmin`; `projects.test.js` covers session-only key
+metadata in Workspace detail, foreign/nonexistent 404 parity, and
+the admin-role key refused on the external type flip with zero
+agents/keys created; `onboarding.test.js` runs the Manage key
+matrix (multi-workflow unique role, shared role, absent role,
+no-key agent, deactivated-only agent) through package, key list
+and rotation.

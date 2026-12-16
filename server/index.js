@@ -96,6 +96,16 @@ app.use([
   '/api/admin/projects/:id/onboarding/:role',
 ], auth.requireAdminSession);
 app.get('/api/admin/users', auth.requireAdminSession);
+// Credential issuance beyond keys is gated the same way (ticket
+// 1640fa7e review return): creating a user can create a human admin
+// with a caller-chosen password, and reset-password can take over
+// an existing admin account — either lets an admin-role key sign in
+// as a session and walk through the gate above. Exact-POST mounts,
+// so the other user routes (PATCH roles/kind/active, DELETE, PATCH
+// project) keep the role-only requireAdmin: they issue no
+// credential and leak no key.
+app.post('/api/admin/users', auth.requireAdminSession);
+app.post('/api/admin/users/:id/reset-password', auth.requireAdminSession);
 app.use('/api/admin', auth.requireAdmin);
 
 app.post('/api/auth/logout', async (req, res) => {
@@ -512,7 +522,20 @@ app.get('/api/projects/:id', async (req, res) => {
 // narrative the document builders generate — no agents are created
 // or removed, no key is issued. A body with neither field is 400;
 // a body with both applies the type flip first, then the mode.
-app.patch('/api/projects/:id', async (req, res) => {
+// A type flip is a credential-issuing platform operation (ticket
+// 1640fa7e review return): flipping to external provisions the
+// missing role agents and returns their shown-once keys, so any
+// body carrying `type` passes the session gate first — an
+// admin-role API key answers 403 session_required and nothing is
+// provisioned. A mode-only body issues nothing and keeps the
+// service's admin-role check. updateProjectType re-checks the
+// credential type on the external branch as a backstop.
+app.patch('/api/projects/:id', (req, res, next) => {
+  if (req.body && req.body.type !== undefined) {
+    return auth.requireAdminSession(req, res, next);
+  }
+  return next();
+}, async (req, res) => {
   try {
     const body = req.body || {};
     const hasType = body.type !== undefined;
@@ -526,6 +549,7 @@ app.patch('/api/projects/:id', async (req, res) => {
       const typed = await projects.updateProjectType(db, {
         actorId: req.user.id,
         actorRoles: req.user.roles,
+        actor: req.actor,
         projectId: req.params.id,
         type: body.type,
         // The origin the request came in on: the project prompt bundle

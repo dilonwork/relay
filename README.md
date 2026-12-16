@@ -364,8 +364,8 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-899 tests in total: state machine 22, tickets 117, tasks 13, projects 51, workspaces 40, onboarding 58, agent-readable operating rules 13, public base URL 5, auth 42,
-admin 10, API keys 12, monitor 20, workflows 42, quick-create builder 12, documents 42, document tickets 16, document render 18, gantt helpers 37, admin nav 5, view hash 8, migrations 61, role lists 6, title bar 11, dashboard redesign 22, ticket detail redesign 20, projects redesign 27, tickets list redesign 27, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 11, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 10, admin users redesign 11.
+902 tests in total: state machine 22, tickets 117, tasks 13, projects 52, workspaces 40, onboarding 58, agent-readable operating rules 13, public base URL 5, auth 43,
+admin 10, API keys 13, monitor 20, workflows 42, quick-create builder 12, documents 42, document tickets 16, document render 18, gantt helpers 37, admin nav 5, view hash 8, migrations 61, role lists 6, title bar 11, dashboard redesign 22, ticket detail redesign 20, projects redesign 27, tickets list redesign 27, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 11, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 10, admin users redesign 11.
 
 ## Accounts & authentication
 
@@ -433,9 +433,18 @@ admin 10, API keys 12, monitor 20, workflows 42, quick-create builder 12, docume
   viewing key metadata — is a platform operation that requires a
   signed-in admin session (ticket 1640fa7e). An API key answers 403
   `session_required` on every manage-key path whatever roles its owner
-  holds, so an admin-role key cannot mint further keys; a signed-in
-  non-admin answers 403 `wrong_role`, and Workspace key issue/revoke
-  stays with the session manager gate (ch. 48). Revoking a key (or deactivating its account) makes it
+  holds, so an admin-role key cannot mint further keys. The same gate
+  covers the other credential-issuing paths — creating a user,
+  resetting a password, and flipping a project to external (which
+  provisions role agents with shown-once keys) — so a key cannot
+  obtain a session or harvest fresh keys that way either; refusals
+  are logged with error code, path and actor id, never a secret. A
+  signed-in non-admin answers 403 `wrong_role`, and Workspace key
+  issue/revoke stays with the session manager gate (ch. 48). Admin
+  routes that issue no credentials (overview, role/kind/active
+  edits, account removal, project assignment, keyless
+  pre-provisioning) remain role-gated only; the seal covers
+  credential issuance, not every admin action (ch. 55). Revoking a key (or deactivating its account) makes it
   stop working immediately. Last use is recorded per key. Who issued or
   rotated each key is recorded too (`created_by`, ticket 46af7899,
   migration 032) and shown as an 'Issued by' column on both the Admin
