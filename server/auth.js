@@ -900,19 +900,29 @@ function requireAdmin(req, res, next) {
 // gate (server/index.js), so a future admin key endpoint inherits it
 // by joining that mount list; internal provisioning (createAgentTx,
 // one-click slot provisioning internals) is not an endpoint and does
-// not pass through here.
+// not pass through here. Every refusal logs one line — error code,
+// request path and actor id only, never a secret or key prefix — so
+// a leaked key probing the gate leaves a trace (ticket 1640fa7e
+// review return).
 function requireAdminSession(req, res, next) {
+  const refuse = (status, error, message) => {
+    console.warn(
+      `requireAdminSession refused: error=${error} path=${req.path || req.url || ''} actor=${req.user ? req.user.id : 'none'}`
+    );
+    return res.status(status).json({ error, message });
+  };
   if (!req.user) {
-    return res.status(401).json({ error: 'unauthorized', message: 'Authentication required.' });
+    return refuse(401, 'unauthorized', 'Authentication required.');
   }
   if (req.authType !== 'session') {
-    return res.status(403).json({
-      error: 'session_required',
-      message: 'API key management requires a signed-in admin session; an API key cannot create, list, rotate or revoke keys.',
-    });
+    return refuse(
+      403,
+      'session_required',
+      'API key management requires a signed-in admin session; an API key cannot create, list, rotate or revoke keys.'
+    );
   }
   if (!req.user.roles.includes('admin')) {
-    return res.status(403).json({ error: 'wrong_role', message: 'Only an Admin may manage API keys.' });
+    return refuse(403, 'wrong_role', 'Only an Admin may manage API keys.');
   }
   return next();
 }

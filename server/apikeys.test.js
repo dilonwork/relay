@@ -635,6 +635,42 @@ async function main() {
     assert.equal(sessionPassed, true);
   });
 
+  await ok('an admin-role API key cannot create users or reset passwords: 403 session_required, nothing created or reset (ticket 1640fa7e)', async () => {
+    const db = new FakeDb();
+    const admin = await auth.createUser(db, {
+      username: 'admin-agent', displayName: 'Admin Agent', roles: ['admin'], kind: 'agent',
+    });
+    const humanAdmin = await auth.createUser(db, {
+      username: 'root-admin', password: PASSWORD, displayName: 'Root Admin', roles: ['admin'],
+    });
+    const adminKey = await auth.createApiKey(db, { userId: admin.user.id, name: '' });
+    const usersBefore = db.users.map((u) => ({ id: u.id, password_hash: u.password_hash }));
+    // Both credential-issuing routes sit behind the exact-POST gate
+    // mounts (asserted structurally below): authenticate as the
+    // admin-role key, run the gate, and the handler — createUser /
+    // resetPassword — must never run.
+    for (const routePath of ['/api/admin/users', `/api/admin/users/${humanAdmin.user.id}/reset-password`]) {
+      const req = fakeReq({ apiKey: adminKey.key.key });
+      req.path = routePath;
+      let authed = false;
+      await auth.requireAuth(db)(req, fakeRes(), () => { authed = true; });
+      assert.equal(authed, true);
+      assert.equal(req.authType, 'api_key');
+      assert.ok(req.user.roles.includes('admin'), 'the key owner really holds admin');
+      const res = fakeRes();
+      let handlerRan = false;
+      auth.requireAdminSession(req, res, () => { handlerRan = true; });
+      assert.equal(res.statusCode, 403, routePath);
+      assert.equal(res.body.error, 'session_required', routePath);
+      assert.equal(handlerRan, false, `handler never runs: ${routePath}`);
+    }
+    assert.deepEqual(
+      db.users.map((u) => ({ id: u.id, password_hash: u.password_hash })),
+      usersBefore,
+      'no user created and no password reset by the refused calls'
+    );
+  });
+
   await ok('every admin manage-key route mounts the session gate before requireAdmin (ticket 1640fa7e)', async () => {
     const indexSrc = fs.readFileSync(path.join(__dirname, 'index.js'), 'utf8');
     const gateAt = indexSrc.indexOf('auth.requireAdminSession');
@@ -655,6 +691,26 @@ async function main() {
     assert.ok(
       indexSrc.includes("app.get('/api/admin/users', auth.requireAdminSession)"),
       'the key-status user list is gated as a key-metadata view'
+    );
+    // Credential issuance beyond keys (review return): creating a
+    // user or resetting a password would let an admin-role key
+    // obtain a session, so both exact-POST routes mount the gate
+    // before requireAdmin too.
+    for (const mount of [
+      "app.post('/api/admin/users', auth.requireAdminSession)",
+      "app.post('/api/admin/users/:id/reset-password', auth.requireAdminSession)",
+    ]) {
+      const at = indexSrc.indexOf(mount);
+      assert.ok(at > -1, `credential-issuing route is gated: ${mount}`);
+      assert.ok(at < adminAt, `gate mount precedes requireAdmin: ${mount}`);
+    }
+    // The project type flip mints shown-once keys on the external
+    // branch, so a PATCH body carrying `type` passes the gate.
+    assert.ok(
+      indexSrc.includes("app.patch('/api/projects/:id', (req, res, next) => {")
+        && indexSrc.includes('req.body.type !== undefined')
+        && indexSrc.includes('return auth.requireAdminSession(req, res, next);'),
+      'the project type flip is session-gated'
     );
     // The gated prefixes cover the concrete endpoints: create/list
     // per user, the all-keys list, revoke, the onboarding package

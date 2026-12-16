@@ -303,7 +303,21 @@ async function createProject(db, { actorId, actorRoles, name, description, type,
 // The prompt bundle is built only
 // when at least one agent is actually created; when every role
 // already has an active agent the flip is just the type UPDATE.
-async function updateProjectType(db, { actorId, actorRoles, projectId, type, origin }) {
+async function updateProjectType(db, { actorId, actorRoles, projectId, type, origin, actor }) {
+  // Credential issuance gate (ticket 1640fa7e review return),
+  // mirroring createProject: flipping to external provisions the
+  // missing role agents and returns their shown-once keys, so an
+  // API-key actor — admin role included — is refused before
+  // anything is created. The route mounts requireAdminSession on
+  // any type flip; this is the service-level backstop for the
+  // minting branch. No actor (internal callers, older tests) is
+  // unchanged.
+  if (type === 'external' && actor && actor.auth_type === 'api_key') {
+    return {
+      ok: false, status: 403, error: 'session_required',
+      message: 'Flipping a project to external provisions role agents and issues their keys; it requires a signed-in admin session, not an API key.',
+    };
+  }
   if (!actorRoles || !actorRoles.includes('admin')) {
     return { ok: false, status: 403, error: 'wrong_role', message: 'Only an Admin may change a project type.' };
   }
