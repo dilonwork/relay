@@ -1302,6 +1302,27 @@ async function main() {
     assert.match(page, /onSelectWorkflow\(target\)/, 'discarding completes the parked switch');
   });
 
+  await ok('the key page remounts per target so stale load/rotate responses cannot land (ticket 876916d0)', () => {
+    const app = readSrc('App.tsx');
+    const page = readSrc('AgentKeyPage.tsx');
+    // The selector is disabled during a load/rotate, but Back/Forward
+    // or a manual hash edit can still switch target mid-flight. App
+    // keys the page by the packed target, so a switch remounts it and
+    // the older load/rotate resolving last is discarded with the old
+    // instance instead of overwriting the new target's package, keys,
+    // addressed workflow, or shown-once key.
+    assert.match(
+      app,
+      /<AgentKeyPage\s+key=\{selectedId\}/,
+      'App remounts the key page per packed target'
+    );
+    // Shown-once protection does not regress: the selector switch and
+    // Back still warn on an unsaved key before the target changes, so
+    // the remount only happens after the admin discards or saves it.
+    assert.match(page, /if \(hasUnsavedKey\) \{\s+setPendingWorkflowId\(nextWorkflowId\);/, 'a selector switch with an unsaved key warns first');
+    assert.match(page, /function handleBack\(\) \{\s+if \(hasUnsavedKey\) \{/, 'Back with an unsaved key warns first');
+  });
+
   await ok('computePackageVersion is stable for identical inputs and changes when any input changes', async () => {
     const definition = {
       states: sm.BUILTIN_STATES,

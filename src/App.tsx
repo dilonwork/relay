@@ -1392,7 +1392,17 @@ export default function App() {
           onSelectProject={openProjectFromDashboard}
         />
       ) : mainView === 'admin-onboarding-keys' && isAdmin && keyTarget ? (
+        // Keyed by the packed target so a target switch remounts the
+        // page (ticket 876916d0): the selector is disabled during a
+        // load/rotate, but Back/Forward or a manual hash edit can
+        // still switch target mid-flight, and an unkeyed page would
+        // let the older load/rotate resolving last overwrite the new
+        // target's package, keys, or shown-once key. Remounting
+        // discards those stale responses with the old instance. The
+        // unsaved-key warning is unaffected: the selector switch and
+        // Back both warn before the target ever changes.
         <AgentKeyPage
+          key={selectedId}
           projectId={keyTarget.projectId}
           workflowId={keyTarget.workflowId}
           role={keyTarget.role}
