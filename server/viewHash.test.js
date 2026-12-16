@@ -73,10 +73,39 @@ function ok(name, fn) {
     }
   });
 
+  await ok('key page hash carries the exact workflow; the legacy form still parses (ticket 876916d0)', () => {
+    // New form: project + workflow + role, round-tripping exactly.
+    assert.equal(
+      viewToHash('admin-onboarding-keys', 'pid-1/wf-topic/pm'),
+      '#/admin/onboarding/keys/pid-1/wf-topic/pm'
+    );
+    assert.deepEqual(hashToView('#/admin/onboarding/keys/pid-1/wf-topic/pm'), {
+      view: 'admin-onboarding-keys',
+      selectedId: 'pid-1/wf-topic/pm',
+    });
+    // Legacy form: project + role only, still a key page.
+    assert.equal(viewToHash('admin-onboarding-keys', 'pid-1/pm'), '#/admin/onboarding/keys/pid-1/pm');
+    assert.deepEqual(hashToView('#/admin/onboarding/keys/pid-1/pm'), {
+      view: 'admin-onboarding-keys',
+      selectedId: 'pid-1/pm',
+    });
+    // Malformed targets are not key pages.
+    assert.equal(viewToHash('admin-onboarding-keys'), '#/admin/onboarding');
+    assert.equal(viewToHash('admin-onboarding-keys', 'pid-1'), '#/admin/onboarding');
+    assert.equal(viewToHash('admin-onboarding-keys', 'pid-1//pm'), '#/admin/onboarding');
+    assert.equal(viewToHash('admin-onboarding-keys', 'pid-1/wf-topic/pm/extra'), '#/admin/onboarding');
+    assert.equal(hashToView('#/admin/onboarding/keys/pid-1'), null);
+    assert.equal(hashToView('#/admin/onboarding/keys/pid-1/wf-topic/pm/extra'), null);
+  });
+
   await ok('gateView: an admin hash does not grant Admin', () => {
     assert.deepEqual(gateView('admin-users', null, false, false), { view: 'dashboard', selectedId: null });
     assert.deepEqual(gateView('admin-workflows', null, false, true), { view: 'dashboard', selectedId: null });
     assert.deepEqual(gateView('admin-overview', null, true, true), { view: 'admin-overview', selectedId: null });
+    // The key page (both hash forms) is an Admin view for the gate.
+    assert.deepEqual(gateView('admin-onboarding-keys', 'pid-1/wf-topic/pm', false, true), { view: 'dashboard', selectedId: null });
+    assert.deepEqual(gateView('admin-onboarding-keys', 'pid-1/pm', false, false), { view: 'dashboard', selectedId: null });
+    assert.deepEqual(gateView('admin-onboarding-keys', 'pid-1/wf-topic/pm', true, false), { view: 'admin-onboarding-keys', selectedId: 'pid-1/wf-topic/pm' });
   });
 
   await ok('gateView: Projects needs PM or Admin', () => {

@@ -34,8 +34,9 @@ import type { TitleBarSegment } from './TitleBar';
 // One role agent's dedicated API key page (ticket db778d3b) is a
 // further Admin view, 'admin-onboarding-keys', reached from the
 // Onboarding sub-page — it is not a sidebar tab, so it is not in
-// ADMIN_TABS; the project id and the role ride in selectedId, packed
-// as '<projectId>/<role>' (see src/viewHash.ts).
+// ADMIN_TABS; the project id, workflow id and role ride in
+// selectedId, packed as '<projectId>/<workflowId>/<role>' — or the
+// legacy '<projectId>/<role>' (see src/viewHash.ts).
 //
 // Every view has a URL hash (see src/viewHash.ts): navigating writes
 // the hash, so refresh and a pasted link land on the same sub-page,
@@ -44,15 +45,23 @@ import type { TitleBarSegment } from './TitleBar';
 // (The MainView union lives in viewHash.ts with the mapping.)
 
 // One role agent's dedicated API key page (ticket db778d3b): the
-// project id and the role ride in selectedId, packed as
-// '<projectId>/<role>' (see src/viewHash.ts). Null unless the view
-// is the key page and the hash carries both — the render falls back
-// to the Admin panel (onboarding tab) otherwise.
-function keyPageTarget(view: MainView, selectedId: string | null): { projectId: string; role: string } | null {
+// project id, workflow id and role ride in selectedId, packed as
+// '<projectId>/<workflowId>/<role>' (ticket 876916d0 — the exact
+// slot, since a shared role has one slot agent per workflow), or
+// the legacy '<projectId>/<role>' with no workflow named (the key
+// page then resolves a unique carrier, or asks). Null unless the
+// view is the key page and the hash carries a well-formed target —
+// the render falls back to the Admin panel (onboarding tab)
+// otherwise.
+function keyPageTarget(
+  view: MainView,
+  selectedId: string | null
+): { projectId: string; workflowId: string | null; role: string } | null {
   if (view !== 'admin-onboarding-keys' || !selectedId) return null;
-  const sep = selectedId.indexOf('/');
-  if (sep <= 0 || sep === selectedId.length - 1) return null;
-  return { projectId: selectedId.slice(0, sep), role: selectedId.slice(sep + 1) };
+  const parts = selectedId.split('/');
+  if ((parts.length !== 2 && parts.length !== 3) || parts.some((part) => !part)) return null;
+  if (parts.length === 2) return { projectId: parts[0], workflowId: null, role: parts[1] };
+  return { projectId: parts[0], workflowId: parts[1], role: parts[2] };
 }
 
 export default function App() {
@@ -1385,7 +1394,11 @@ export default function App() {
       ) : mainView === 'admin-onboarding-keys' && isAdmin && keyTarget ? (
         <AgentKeyPage
           projectId={keyTarget.projectId}
+          workflowId={keyTarget.workflowId}
           role={keyTarget.role}
+          onSelectWorkflow={(workflowId) =>
+            setSelectedId(`${keyTarget.projectId}/${workflowId}/${keyTarget.role}`)
+          }
           onBack={() => setMainView('admin-onboarding')}
         />
       ) : adminActive && isAdmin ? (

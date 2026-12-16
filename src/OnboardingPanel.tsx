@@ -248,10 +248,18 @@ export default function OnboardingPanel({ users, projects }: OnboardingPanelProp
   // Open this role agent's dedicated API key page (ticket db778d3b):
   // key handling lives only there, not in this view. The hash is the
   // navigation — App's hashchange listener picks it up and renders
-  // the key page, so refresh and a pasted link land on it too.
+  // the key page, so refresh and a pasted link land on it too. The
+  // currently selected workflow rides in the hash (ticket 876916d0)
+  // so the page addresses that workflow's exact slot agent — a role
+  // shared by several included workflows has a different agent per
+  // workflow. With no workflow selected (the built-in flow) the
+  // legacy two-segment hash is used and the key page decides.
   function handleOpenKeyPage() {
     if (!projectId || !role) return;
-    window.location.hash = viewToHash('admin-onboarding-keys', `${projectId}/${role}`);
+    window.location.hash = viewToHash(
+      'admin-onboarding-keys',
+      workflowId ? `${projectId}/${workflowId}/${role}` : `${projectId}/${role}`
+    );
   }
 
   return (

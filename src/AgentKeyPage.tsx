@@ -1,7 +1,19 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from './api';
-import type { ApiKey, OnboardingPackage } from './api';
-import { formatTime } from './helpers';
+import type { ApiKey, OnboardingPackage, Workflow } from './api';
+import { formatTime, includedWorkflows } from './helpers';
+
+// The roles one workflow assigns — the same derivation as
+// OnboardingPanel's flowRoles and the server's
+// flowRolesFromDefinition.
+function flowRoles(workflow: Workflow): string[] {
+  const seen: string[] = [];
+  for (const state of workflow.states || []) {
+    const role = workflow.roles[state.code]?.role;
+    if (role && !seen.includes(role)) seen.push(role);
+  }
+  return seen;
+}
 
 // Admin sub-page: one role agent's dedicated API key page (ticket
 // db778d3b). The onboarding document view shows no key material at
@@ -24,13 +36,30 @@ import { formatTime } from './helpers';
 // it gets no key page), and the admin per-user keys list carries
 // the status and the history (active and revoked rows alike).
 // Rotating calls the 3c34953d rotate endpoint.
+//
+// Exact workflow addressing (ticket 876916d0): a role shared by
+// several included workflows (e.g. pm in YouTube Topic Selection
+// and Video Production) has a different slot agent per workflow, so
+// this page must never silently default to one of them. When the
+// hash names a workflow, the package load and the rotate both pass
+// it as explicit workflow_id and the page names that workflow and
+// agent before any rotate. A legacy hash with no workflow resolves
+// a unique carrier exactly as before (ticket 1640fa7e); a shared
+// role with no workflow named shows a workflow selector first — no
+// key status, no rotate — until the admin chooses. An invalid or
+// foreign workflow id is the server's clean 404, never a fallback
+// to a different slot.
 export default function AgentKeyPage({
   projectId,
+  workflowId,
   role,
+  onSelectWorkflow,
   onBack,
 }: {
   projectId: string;
+  workflowId: string | null;
   role: string;
+  onSelectWorkflow: (workflowId: string) => void;
   onBack: () => void;
 }) {
   const [pkg, setPkg] = useState<OnboardingPackage | null>(null);
@@ -54,6 +83,22 @@ export default function AgentKeyPage({
   // then may the page be left without a warning.
   const hasUnsavedKey = rotatedKey !== null;
   const [leaving, setLeaving] = useState(false);
+  // The included workflows carrying this role (ticket 876916d0):
+  // null until the project/workflow lists load. More than one means
+  // the role is shared and the exact workflow must be named — by
+  // the hash, or by the selector below before anything key-related
+  // is shown or enabled.
+  const [carriers, setCarriers] = useState<Workflow[] | null>(null);
+  // The workflow this page load addressed (explicit workflow_id on
+  // the package load); the rotate reuses exactly this, so the two
+  // calls can never name different slots. Null only for the
+  // built-in flow / no-carrier legacy addressing.
+  const [addressedWorkflowId, setAddressedWorkflowId] = useState<string | null>(null);
+  // A workflow switch waiting on the unsaved-key warning: switching
+  // is a fresh target, so it discards the shown-once key exactly
+  // like leaving does, and warns first.
+  const [pendingWorkflowId, setPendingWorkflowId] = useState<string | null>(null);
+  const needsWorkflowChoice = !workflowId && carriers !== null && carriers.length > 1;
 
   const loadPage = useCallback(async () => {
     setLoading(true);
@@ -62,10 +107,44 @@ export default function AgentKeyPage({
     setRotatedKey(null);
     setConfirmRotate(false);
     setKeyCopied(false);
+    setLeaving(false);
+    setPendingWorkflowId(null);
+    setPkg(null);
+    setKeys([]);
+    setCarriers(null);
+    setAddressedWorkflowId(null);
     try {
+      // Which included workflows carry this role? The selector and
+      // the shared-role gate need it before any package load, so a
+      // shared role is never resolved by silent default.
+      let carrying: Workflow[] = [];
+      try {
+        const [projects, workflows] = await Promise.all([api.listProjects(), api.listWorkflows()]);
+        carrying = includedWorkflows(projectId, projects, workflows).filter(
+          (w) => w.id && flowRoles(w).includes(role)
+        );
+      } catch (err) {
+        // With an explicit workflow the package call itself is
+        // exact and the server validates it, so a failed carrier
+        // lookup only costs the selector. Without one, sharedness
+        // is unknown — fail clean rather than risk the wrong slot.
+        if (!workflowId) throw err;
+      }
+      setCarriers(carrying);
+      if (!workflowId && carrying.length > 1) {
+        // Shared role, no workflow named: selector first, no key
+        // status and no rotate until the admin chooses.
+        return;
+      }
+      // Exact addressing: the hash's workflow, else the unique
+      // carrier (ticket 1640fa7e resolution, now explicit), else
+      // the legacy unaddressed call (built-in flow / no carrier —
+      // the server answers its clean 404 there, as before).
+      const addressed = workflowId || (carrying.length === 1 ? carrying[0].id : null);
+      setAddressedWorkflowId(addressed);
       // The package resolves the agent and enforces the workflow
       // gate; its document and bundle are not rendered here.
-      const loaded = await api.getOnboardingPackage(projectId, role);
+      const loaded = await api.getOnboardingPackage(projectId, role, addressed || undefined);
       setPkg(loaded);
       setKeys(await api.adminListApiKeys(loaded.agent.id));
     } catch (err) {
@@ -75,7 +154,7 @@ export default function AgentKeyPage({
     } finally {
       setLoading(false);
     }
-  }, [projectId, role]);
+  }, [projectId, workflowId, role]);
 
   useEffect(() => {
     void loadPage();
@@ -138,17 +217,40 @@ export default function AgentKeyPage({
     onBack();
   }
 
-  // "Stay and copy it": drop the warning, keep the key panel.
+  // "Stay and copy it": drop the warning, keep the key panel (and
+  // drop any pending workflow switch with it).
   function handleStay() {
     setLeaving(false);
+    setPendingWorkflowId(null);
   }
 
-  // "Leave without saving": discard the key, then go back.
+  // "Leave without saving": discard the key, then go back — or, when
+  // the warning came from a workflow switch, complete that switch.
   function handleLeaveAnyway() {
     setRotatedKey(null);
     setKeyCopied(false);
     setLeaving(false);
+    if (pendingWorkflowId) {
+      const target = pendingWorkflowId;
+      setPendingWorkflowId(null);
+      onSelectWorkflow(target);
+      return;
+    }
     onBack();
+  }
+
+  // Switch the addressed workflow (ticket 876916d0): a fresh target
+  // — App rewrites the hash, this page reloads package and keys and
+  // clears the rotated-key / confirm / copy state. With an unsaved
+  // shown-once key the switch warns first, exactly like leaving.
+  function handleSelectWorkflow(nextWorkflowId: string) {
+    if (!nextWorkflowId || nextWorkflowId === workflowId) return;
+    if (hasUnsavedKey) {
+      setPendingWorkflowId(nextWorkflowId);
+      setLeaving(true);
+      return;
+    }
+    onSelectWorkflow(nextWorkflowId);
   }
 
   // Rotate this role agent's API key (ticket 3c34953d): the old key
@@ -170,7 +272,9 @@ export default function AgentKeyPage({
     setError('');
     setNotice('');
     try {
-      const rotated = await api.rotateOnboardingKey(projectId, role);
+      // The same explicit workflow_id the package load used, so a
+      // rotate can never land on another workflow's slot agent.
+      const rotated = await api.rotateOnboardingKey(projectId, role, addressedWorkflowId || undefined);
       setRotatedKey(rotated.key ?? null);
       setKeyCopied(false);
       setNotice('Key rotated — the old key no longer works. Copy the new key now; it is shown only once.');
@@ -198,10 +302,41 @@ export default function AgentKeyPage({
       {error && <div className="banner error">{error}</div>}
       {notice && <div className="banner notice">{notice}</div>}
       {loading && <p className="muted">Loading…</p>}
+      {carriers !== null && carriers.length > 1 && (
+        <div className="form-row">
+          <div>
+            <label className="field" htmlFor="key-workflow">Workflow</label>
+            <select
+              id="key-workflow"
+              value={workflowId || ''}
+              onChange={(e) => handleSelectWorkflow(e.target.value)}
+              disabled={loading || rotating}
+            >
+              {!workflowId && <option value="">Select a workflow…</option>}
+              {workflowId && !carriers.some((w) => w.id === workflowId) && (
+                <option value={workflowId}>Unknown workflow</option>
+              )}
+              {carriers.map((w) => (
+                <option key={w.id || w.name} value={w.id || ''}>
+                  {w.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+      )}
+      {needsWorkflowChoice && (
+        <p className="muted">
+          This role is shared by more than one workflow in this project, and each
+          workflow has its own agent for it. Select the workflow above to see that
+          agent&apos;s key status — nothing is shown or rotated until you choose.
+        </p>
+      )}
       {pkg && (
         <>
-          <p className="muted">
-            {pkg.project.name} · {pkg.role_label} ({pkg.agent.username})
+          <p>
+            <strong>{pkg.project.name}</strong> · Workflow: <strong>{pkg.workflow_name}</strong> ·{' '}
+            {pkg.role_label} agent: <strong>{pkg.agent.username}</strong>
           </p>
           <h3 className="section">Current key</h3>
           {activeKey ? (

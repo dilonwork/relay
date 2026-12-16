@@ -1158,9 +1158,12 @@ async function main() {
     // The page resolves the agent through the package (which
     // enforces the workflow-role gate) and reads the history
     // through the per-user key list — no new backend route.
-    assert.match(page, /api\.getOnboardingPackage\(projectId, role\)/, 'the page resolves the agent through the package');
+    // Ticket 876916d0: both calls carry the addressed workflow
+    // explicitly, so a shared role can never resolve to the wrong
+    // workflow's slot agent.
+    assert.match(page, /api\.getOnboardingPackage\(projectId, role, addressed \|\| undefined\)/, 'the page resolves the agent through the package, workflow addressed');
     assert.match(page, /api\.adminListApiKeys\(/, 'the page reads the key list for history');
-    assert.match(page, /api\.rotateOnboardingKey\(projectId, role\)/, 'the page calls the rotate endpoint');
+    assert.match(page, /api\.rotateOnboardingKey\(projectId, role, addressedWorkflowId \|\| undefined\)/, 'the page calls the rotate endpoint with the same workflow');
     // Two-step confirmation: the first click only arms it, and the
     // warning names the consequence (the old key stops working).
     assert.match(page, /Confirm rotate/, 'rotation asks for confirmation');
@@ -1229,7 +1232,10 @@ async function main() {
     assert.doesNotMatch(panel, /masked/, 'no masked key display in the onboarding view');
     // Instead it links to the dedicated key page.
     assert.match(panel, /Manage API keys/, 'the onboarding view links to the key page');
-    assert.match(panel, /viewToHash\('admin-onboarding-keys'/, 'the link goes to the key page route');
+    assert.match(panel, /viewToHash\(\s*'admin-onboarding-keys'/, 'the link goes to the key page route');
+    // Ticket 876916d0: the currently selected workflow rides in the
+    // hash, so the key page addresses that workflow's exact slot.
+    assert.match(panel, /workflowId \? `\$\{projectId\}\/\$\{workflowId\}\/\$\{role\}`/, 'the link carries the selected workflow');
   });
 
   await ok('the key page route round-trips through the hash', () => {
@@ -1237,11 +1243,22 @@ async function main() {
     assert.equal(viewToHash('admin-onboarding-keys', 'pid-1/engineer'), '#/admin/onboarding/keys/pid-1/engineer');
     assert.deepEqual(hashToView('#/admin/onboarding/keys/pid-1/engineer'), { view: 'admin-onboarding-keys', selectedId: 'pid-1/engineer' });
     assert.equal(viewToHash('admin-onboarding-keys', 'pid-1/engineer'), '#/admin/onboarding/keys/pid-1/engineer');
-    // Without both parts it is not a key page.
+    // Ticket 876916d0: the workflow-carrying form round-trips too,
+    // landing on the exact slot.
+    assert.equal(
+      viewToHash('admin-onboarding-keys', 'pid-1/wf-topic/pm'),
+      '#/admin/onboarding/keys/pid-1/wf-topic/pm'
+    );
+    assert.deepEqual(hashToView('#/admin/onboarding/keys/pid-1/wf-topic/pm'), {
+      view: 'admin-onboarding-keys',
+      selectedId: 'pid-1/wf-topic/pm',
+    });
+    // Without the required parts it is not a key page.
     assert.equal(viewToHash('admin-onboarding-keys'), '#/admin/onboarding');
     assert.equal(hashToView('#/admin/onboarding/keys/pid-1'), null);
     assert.equal(hashToView('#/admin/onboarding/keys'), null);
-    assert.equal(hashToView('#/admin/onboarding/keys/pid-1/engineer/extra'), null);
+    // Six segments is the workflow form; seven is not a key page.
+    assert.equal(hashToView('#/admin/onboarding/keys/pid-1/wf-topic/pm/extra'), null);
   });
 
   await ok('App renders the key page for the key-page view', () => {
@@ -1249,7 +1266,40 @@ async function main() {
     assert.match(app, /import AgentKeyPage from '\.\/AgentKeyPage'/, 'App imports the key page');
     assert.match(app, /mainView === 'admin-onboarding-keys'/, 'App renders the key page for its view');
     assert.match(app, /keyPageTarget\(mainView, selectedId\)/, 'App parses the project and role from the hash');
+    // Ticket 876916d0: App hands the hash workflow to the page and
+    // rewrites the hash when the page switches workflow.
+    assert.match(app, /workflowId=\{keyTarget\.workflowId\}/, 'App passes the hash workflow to the key page');
+    assert.match(app, /onSelectWorkflow=/, 'App rewrites the target on workflow switch');
     assert.match(app, /onBack=\{\(\) => setMainView\('admin-onboarding'\)\}/, 'the key page links back to onboarding');
+  });
+
+  await ok('the key page requires an explicit workflow for a shared role (ticket 876916d0)', () => {
+    const page = readSrc('AgentKeyPage.tsx');
+    // Carriers are derived from the included workflows carrying the
+    // role; more than one with no workflow named means the selector
+    // decides — the load returns before any package call, so no key
+    // status is shown and nothing can rotate until chosen.
+    assert.match(page, /includedWorkflows\(projectId, projects, workflows\)/, 'carriers come from the included workflows');
+    assert.match(page, /needsWorkflowChoice/, 'the shared-without-selection state exists');
+    const gateAt = page.indexOf('if (!workflowId && carrying.length > 1)');
+    const packageAt = page.indexOf('api.getOnboardingPackage(');
+    assert.ok(gateAt !== -1 && packageAt !== -1 && gateAt < packageAt, 'the choice gate runs before the package load');
+    assert.match(page, /Select a workflow…/, 'the selector asks for a choice');
+    assert.match(page, /nothing is shown or rotated until you choose/, 'the page says why it waits');
+    // The selector only appears for a shared role — unique-carrier
+    // and single-workflow pages render as before, no selector noise.
+    assert.match(page, /carriers\.length > 1 && \(/, 'selector renders only when the role is shared');
+    // The addressed workflow and agent are named prominently before
+    // any rotate.
+    assert.match(page, /Workflow: <strong>\{pkg\.workflow_name\}<\/strong>/, 'the workflow is named');
+    assert.match(page, /agent: <strong>\{pkg\.agent\.username\}<\/strong>/, 'the agent username is named');
+    // Switching workflow is a fresh target: the load depends on the
+    // workflow and clears package, keys, confirm and copy state; an
+    // unsaved shown-once key warns before the switch completes.
+    assert.match(page, /\[projectId, workflowId, role\]/, 'the load re-runs per workflow');
+    assert.match(page, /function handleSelectWorkflow/, 'switching goes through the guard');
+    assert.match(page, /setPendingWorkflowId\(nextWorkflowId\)/, 'an unsaved key parks the switch behind the warning');
+    assert.match(page, /onSelectWorkflow\(target\)/, 'discarding completes the parked switch');
   });
 
   await ok('computePackageVersion is stable for identical inputs and changes when any input changes', async () => {
@@ -2309,6 +2359,53 @@ async function main() {
     assert.deepEqual([deadPkg.ok, deadPkg.status, deadPkg.error], [false, 404, 'agent_not_found']);
     const deadRotate = await onboarding.rotateOnboardingKey(db, { projectId: project.id, role: 'engineer' });
     assert.deepEqual([deadRotate.ok, deadRotate.status, deadRotate.error], [false, 404, 'agent_not_found']);
+  });
+
+  await ok('exact workflow addressing: shared pm package and rotate hit distinct slots; invalid workflow 404s (ticket 876916d0)', async () => {
+    const { db, project, topic, prod } = await s3YouTube();
+    const prodPm = await auth.createAgent(db, {
+      username: 'youtube-pm', displayName: 'YouTube PM', role: 'pm', projectId: project.id,
+    });
+    const topicPm = await auth.createAgent(db, {
+      username: 'youtube-pm-2', displayName: 'YouTube PM 2', role: 'pm', projectId: project.id,
+    });
+    db.workspaceRoleAssignments.push(
+      { workspace_id: 'ws-yt', workflow_id: prod.id, user_id: prodPm.user.id, role: 'pm' },
+      { workspace_id: 'ws-yt', workflow_id: topic.id, user_id: topicPm.user.id, role: 'pm' },
+    );
+    // Package: each explicit workflow names its own slot agent.
+    const topicPkg = await onboarding.getOnboardingPackage(db, {
+      projectId: project.id, role: 'pm', workflowId: topic.id,
+    });
+    assert.equal(topicPkg.agent.username, 'youtube-pm-2');
+    assert.equal(topicPkg.workflow_name, 'Topic Selection');
+    const prodPkg = await onboarding.getOnboardingPackage(db, {
+      projectId: project.id, role: 'pm', workflowId: prod.id,
+    });
+    assert.equal(prodPkg.agent.username, 'youtube-pm');
+    assert.equal(prodPkg.workflow_name, 'Video Production');
+    // Rotate: explicit Topic Selection rotates only the topic PM;
+    // the production PM key keeps working.
+    const rotated = await onboarding.rotateOnboardingKey(db, {
+      projectId: project.id, role: 'pm', workflowId: topic.id,
+    });
+    assert.equal(rotated.ok, true, JSON.stringify(rotated));
+    assert.equal(await auth.authenticateApiKey(db, topicPm.key), null, 'old topic key dead');
+    const who = await auth.authenticateApiKey(db, rotated.key.key);
+    assert.equal(who.username, 'youtube-pm-2', 'fresh key belongs to the topic slot');
+    assert.ok(await auth.authenticateApiKey(db, prodPm.key), 'production PM key untouched');
+    // Invalid / foreign workflow id: clean 404 on both calls, never
+    // a fallback to another slot, and nothing rotates.
+    const badPkg = await onboarding.getOnboardingPackage(db, {
+      projectId: project.id, role: 'pm', workflowId: 'no-such-workflow',
+    });
+    assert.deepEqual([badPkg.ok, badPkg.status], [false, 404]);
+    const badRotate = await onboarding.rotateOnboardingKey(db, {
+      projectId: project.id, role: 'pm', workflowId: 'no-such-workflow',
+    });
+    assert.deepEqual([badRotate.ok, badRotate.status], [false, 404]);
+    assert.ok(await auth.authenticateApiKey(db, prodPm.key), 'still untouched after invalid rotate');
+    assert.ok(await auth.authenticateApiKey(db, rotated.key.key), 'topic key still live after invalid rotate');
   });
 
   console.log(`\n${passed} onboarding package tests passed.`);
