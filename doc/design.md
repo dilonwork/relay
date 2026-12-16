@@ -72,6 +72,7 @@ Tickets carry project development work through a pipeline: the PM creates a requ
 50. Workspace Onboarding: One-Click Slot Provisioning with Keys and Onboarding Documents
 51. Zero-Basis Partner Package: Self-Sufficient Setup Guide and Simulated Acceptance
 52. Every Workflow Terminal State Counts as Done
+53. One Done Colour for Every Terminal Status Badge
 - Appendix A State Code Reference
 - Appendix B Ticket Lifecycle Example
 
@@ -3599,7 +3600,11 @@ grey badge, distinct from Done, even though it is terminal.
 Active states keep their colours: built-in states from the
 `STATUS_COLORS` table, custom states their deterministic hash
 colour. A state that is terminal in the ticket's pinned definition
-wins over any table or hash colour for that code.
+wins over any table or hash colour for that code. The reverse also
+holds: a state merely named `delivered` that is active in its
+pinned definition (`isTerminal === false`) must not wear the Done
+green or badge tint — it takes a hash colour (from a palette
+without the Done green or cancelled grey) and a plain badge.
 
 ### Mechanism
 

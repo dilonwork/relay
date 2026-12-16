@@ -420,10 +420,24 @@ export const STATUS_COLORS: Record<string, string> = {
 export function statusColor(code: string, opts?: { isTerminal?: boolean }): string {
   if (code === 'cancelled') return CANCELLED_COLOR;
   if (opts?.isTerminal) return DONE_COLOR;
+  // A state merely named delivered that is active in its pinned
+  // definition must not wear the Done green (review return,
+  // e54fb591): it takes a hash colour like any custom active state,
+  // from a palette without the Done green or cancelled grey (the
+  // plain hash of 'delivered' lands on the green).
+  if (code === 'delivered' && opts?.isTerminal === false) {
+    return hashStatusColor(
+      code,
+      Object.values(STATUS_COLORS).filter((c) => c !== DONE_COLOR && c !== CANCELLED_COLOR)
+    );
+  }
   if (STATUS_COLORS[code]) return STATUS_COLORS[code];
   // Custom states get a deterministic colour from the same palette, so
   // two custom states do not all collapse to one grey.
-  const palette = Object.values(STATUS_COLORS);
+  return hashStatusColor(code, Object.values(STATUS_COLORS));
+}
+
+function hashStatusColor(code: string, palette: string[]): string {
   let hash = 0;
   for (let i = 0; i < code.length; i++) hash = (hash * 31 + code.charCodeAt(i)) >>> 0;
   return palette[hash % palette.length];
@@ -436,6 +450,9 @@ export function statusColor(code: string, opts?: { isTerminal?: boolean }): stri
 // actual status name.
 export function statusBadgeClass(code: string, isTerminal?: boolean): string {
   if (code !== 'cancelled' && isTerminal) return `badge ${code} done-terminal`;
+  // Active state named delivered: drop the code class so the badge
+  // does not pick up the .badge.delivered Done tint (e54fb591).
+  if (code === 'delivered' && isTerminal === false) return 'badge';
   return `badge ${code}`;
 }
 
