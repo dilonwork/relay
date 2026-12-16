@@ -364,7 +364,7 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-906 tests in total: state machine 22, tickets 117, tasks 13, projects 52, workspaces 40, onboarding 60, agent-readable operating rules 13, public base URL 5, auth 43,
+907 tests in total: state machine 22, tickets 117, tasks 13, projects 52, workspaces 40, onboarding 61, agent-readable operating rules 13, public base URL 5, auth 43,
 admin 10, API keys 14, monitor 20, workflows 42, quick-create builder 12, documents 42, document tickets 16, document render 18, gantt helpers 37, admin nav 5, view hash 9, migrations 61, role lists 6, title bar 11, dashboard redesign 22, ticket detail redesign 20, projects redesign 27, tickets list redesign 27, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 11, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 10, admin users redesign 11.
 
 ## Accounts & authentication
