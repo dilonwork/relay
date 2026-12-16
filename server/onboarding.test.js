@@ -2235,6 +2235,82 @@ async function main() {
     assert.ok(!/echo.*\$KEY/.test(helper), 'helper never prints the key');
   });
 
+  // Manage key view data path matrix (ticket 1640fa7e): the admin
+  // Manage key page (admin-onboarding-keys) loads the package by
+  // project + role only — no workflow_id — then the agent's key
+  // list, and rotates through the same addressing. Every combination
+  // must answer a clean result, never throw (the reported 500).
+  await ok('manage-key matrix: multi-workflow role in the non-chosen workflow resolves uniquely (ticket 1640fa7e)', async () => {
+    const { db, project, topic } = await s3YouTube();
+    const worker = await auth.createAgent(db, {
+      username: 'youtube-worker', displayName: 'YouTube Worker', role: 'worker', projectId: project.id,
+    });
+    assert.equal(worker.ok, true, JSON.stringify(worker));
+    db.workspaceRoleAssignments.push(
+      { workspace_id: 'ws-yt', workflow_id: topic.id, user_id: worker.user.id, role: 'worker' },
+    );
+    // No workflow_id, exactly as the Manage key page calls it: worker
+    // lives only in Topic Selection while Video Production is chosen.
+    const pkg = await onboarding.getOnboardingPackage(db, { projectId: project.id, role: 'worker' });
+    assert.equal(pkg.ok, true, JSON.stringify(pkg));
+    assert.equal(pkg.workflow_id, topic.id);
+    assert.equal(pkg.agent.username, 'youtube-worker');
+    assert.ok(pkg.key && pkg.key.masked, 'masked key metadata present');
+    const listed = await auth.listApiKeys(db, pkg.agent.id);
+    assert.equal(listed.ok, true);
+    assert.equal(listed.keys.length, 1);
+    // Rotation through the same unaddressed path rotates this slot
+    // agent's key and no one else's.
+    const rotated = await onboarding.rotateOnboardingKey(db, { projectId: project.id, role: 'worker' });
+    assert.equal(rotated.ok, true, JSON.stringify(rotated));
+    assert.equal(rotated.status, 201);
+    assert.equal(await auth.authenticateApiKey(db, worker.key), null, 'old worker key dead');
+    const who = await auth.authenticateApiKey(db, rotated.key.key);
+    assert.equal(who.username, 'youtube-worker');
+  });
+
+  await ok('manage-key matrix: shared role keeps chosen default; absent role/agent/key answer cleanly (ticket 1640fa7e)', async () => {
+    const { db, project, topic, prod } = await s3YouTube();
+    const prodPm = await auth.createAgent(db, {
+      username: 'youtube-pm', displayName: 'YouTube PM', role: 'pm', projectId: project.id,
+    });
+    const topicPm = await auth.createAgent(db, {
+      username: 'youtube-pm-2', displayName: 'YouTube PM 2', role: 'pm', projectId: project.id,
+    });
+    db.workspaceRoleAssignments.push(
+      { workspace_id: 'ws-yt', workflow_id: prod.id, user_id: prodPm.user.id, role: 'pm' },
+      { workspace_id: 'ws-yt', workflow_id: topic.id, user_id: topicPm.user.id, role: 'pm' },
+    );
+    // pm is carried by both workflows: unaddressed keeps the chosen
+    // workflow (Video Production) — explicit addressing still wins.
+    const pkg = await onboarding.getOnboardingPackage(db, { projectId: project.id, role: 'pm' });
+    assert.equal(pkg.ok, true, JSON.stringify(pkg));
+    assert.equal(pkg.workflow_id, prod.id);
+    // A role in no included workflow: clean 404, never a throw.
+    const absent = await onboarding.getOnboardingPackage(db, { projectId: project.id, role: 'ui_ux' });
+    assert.deepEqual([absent.ok, absent.status, absent.error], [false, 404, 'agent_not_found']);
+    const absentRotate = await onboarding.rotateOnboardingKey(db, { projectId: project.id, role: 'ui_ux' });
+    assert.deepEqual([absentRotate.ok, absentRotate.status, absentRotate.error], [false, 404, 'agent_not_found']);
+    // Agent with no key yet: package carries key null; rotation
+    // issues the first key.
+    const engineer = await auth.createAgent(db, {
+      username: 'youtube-engineer', displayName: 'YouTube Engineer', role: 'engineer', projectId: project.id,
+    });
+    db.apiKeys = db.apiKeys.filter((k) => k.user_id !== engineer.user.id);
+    const noKeyPkg = await onboarding.getOnboardingPackage(db, { projectId: project.id, role: 'engineer' });
+    assert.equal(noKeyPkg.ok, true, JSON.stringify(noKeyPkg));
+    assert.equal(noKeyPkg.key, null, 'no active key reads as null, not a 500');
+    const issued = await onboarding.rotateOnboardingKey(db, { projectId: project.id, role: 'engineer' });
+    assert.equal(issued.ok, true, JSON.stringify(issued));
+    assert.ok(await auth.authenticateApiKey(db, issued.key.key), 'first key works');
+    // Only a deactivated agent for the role: clean 404 both ways.
+    db.users.find((u) => u.id === engineer.user.id).is_active = false;
+    const deadPkg = await onboarding.getOnboardingPackage(db, { projectId: project.id, role: 'engineer' });
+    assert.deepEqual([deadPkg.ok, deadPkg.status, deadPkg.error], [false, 404, 'agent_not_found']);
+    const deadRotate = await onboarding.rotateOnboardingKey(db, { projectId: project.id, role: 'engineer' });
+    assert.deepEqual([deadRotate.ok, deadRotate.status, deadRotate.error], [false, 404, 'agent_not_found']);
+  });
+
   console.log(`\n${passed} onboarding package tests passed.`);
 }
 

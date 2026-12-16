@@ -784,6 +784,37 @@ async function main() {
     assert.equal(nextCalled, true);
   });
 
+  await ok('requireAdminSession: manage-key gate is session + admin only (ticket 1640fa7e)', async () => {
+    const cases = [
+      // [req, status, error] — refusal order: 401 unauthenticated,
+      // 403 session_required for API-key callers whatever the owner
+      // role, 403 wrong_role for a signed-in non-admin.
+      [{}, 401, 'unauthorized'],
+      [{ user: { roles: ['admin'] }, authType: 'api_key' }, 403, 'session_required'],
+      [{ user: { roles: ['engineer'] }, authType: 'api_key' }, 403, 'session_required'],
+      [{ user: { roles: ['admin'] } }, 403, 'session_required'],
+      [{ user: { roles: ['engineer'] }, authType: 'session' }, 403, 'wrong_role'],
+      [{ user: { roles: ['pm'] }, authType: 'session' }, 403, 'wrong_role'],
+    ];
+    for (const [req, status, error] of cases) {
+      const res = fakeRes();
+      let nextCalled = false;
+      auth.requireAdminSession(req, res, () => { nextCalled = true; });
+      assert.equal(res.statusCode, status, JSON.stringify(req));
+      assert.equal(res.body.error, error, JSON.stringify(req));
+      assert.equal(nextCalled, false, 'a refused caller never reaches the handler');
+      assert.ok(!JSON.stringify(res.body).includes('rl_'), 'refusal leaks no key material');
+    }
+    const adminRes = fakeRes();
+    let nextCalled = false;
+    auth.requireAdminSession(
+      { user: { roles: ['admin', 'pm'] }, authType: 'session' },
+      adminRes,
+      () => { nextCalled = true; }
+    );
+    assert.equal(nextCalled, true, 'a signed-in admin passes');
+  });
+
   await ok('humans are created with kind human by default; agents are created without a password', async () => {
     const db = new FakeDb();
     const human = await auth.createUser(db, {

@@ -74,6 +74,28 @@ app.post('/api/auth/login', async (req, res) => {
 // actor_role the client sends (design doc ch. 11). An API key
 // authenticates exactly like a session (design doc ch. 12).
 app.use('/api', auth.requireAuth(db));
+// Manage-key platform gate (ticket 1640fa7e): creating, listing,
+// rotating or revoking API keys — and viewing key metadata — is a
+// platform operation, so every admin manage-key path requires a
+// signed-in admin session (auth.requireAdminSession). An API key
+// answers 403 session_required whatever roles its owner holds; the
+// role-only requireAdmin below would have let an admin-role key mint
+// further keys. The gate mounts before requireAdmin so the refusal
+// order holds (401 unauthenticated from requireAuth, then
+// session_required for key callers, then wrong_role for a signed-in
+// non-admin). A future admin key endpoint joins this list and
+// inherits the gate. The onboarding prefix covers both the package
+// read (masked key metadata) and rotate-key; users/agents mints the
+// new agent's first key, so it is a manage-key path too. The exact
+// GET /api/admin/users carries per-agent key status, so it is gated
+// as a key-metadata view without touching the other user routes.
+app.use([
+  '/api/admin/users/agents',
+  '/api/admin/users/:id/api-keys',
+  '/api/admin/api-keys',
+  '/api/admin/projects/:id/onboarding/:role',
+], auth.requireAdminSession);
+app.get('/api/admin/users', auth.requireAdminSession);
 app.use('/api/admin', auth.requireAdmin);
 
 app.post('/api/auth/logout', async (req, res) => {

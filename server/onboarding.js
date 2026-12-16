@@ -544,9 +544,31 @@ async function buildOnboardingDocument(db, { projectId, role, workflowId, worksp
   if (project.type !== 'external') {
     return { ok: false, status: 400, error: 'not_external', message: 'Onboarding packages are for external projects only.' };
   }
-  const entry = addressedEntry(loaded, workflowId || null);
+  let entry = addressedEntry(loaded, workflowId || null);
   if (!entry) {
     return { ok: false, status: 404, error: 'workflow_not_found', message: 'Workflow not found.' };
+  }
+  // Multi-workflow Projects (ticket 1640fa7e): when no workflow is
+  // addressed and exactly one included workflow carries this role,
+  // that workflow is the addressed one. The admin Manage key page
+  // (admin-onboarding-keys) reaches the package by project + role
+  // only, so a role living solely in the non-chosen workflow (e.g.
+  // Topic Selection's planner/worker in the merged YouTube Project)
+  // used to answer 404 agent_not_found — and a role carried by
+  // several workflows resolved to the chosen one, whose slot agent
+  // may not be the one the admin selected. A unique carrier is
+  // unambiguous, so resolve to it and let the package/rotation name
+  // that workflow's slot agent; several carriers keep the chosen
+  // workflow default, and no carrier keeps the 404 below.
+  let addressedWorkflowUnique = false;
+  if (!workflowId && loaded.entries.length > 1) {
+    const carrying = loaded.entries.filter(
+      (e) => workflows.flowRolesFromDefinition(e.definition).includes(role)
+    );
+    if (carrying.length === 1) {
+      entry = carrying[0];
+      addressedWorkflowUnique = true;
+    }
   }
   const workflow = entry.workflow;
   const definition = entry.definition;
@@ -677,6 +699,11 @@ async function buildOnboardingDocument(db, { projectId, role, workflowId, worksp
     role_label: label,
     workflow_name: flowName,
     workflow_id: workflow ? workflow.id : null,
+    // True when the addressed workflow was resolved as the role's
+    // unique carrier in a multi-workflow Project (ticket 1640fa7e):
+    // the package/rotation then name that workflow's slot agent,
+    // exactly as if the caller had addressed it explicitly.
+    addressed_workflow_unique: addressedWorkflowUnique,
     workflow_version: entry.version,
     chat_room: room,
     states,
@@ -921,7 +948,9 @@ async function getOnboardingPackage(db, { projectId, role, baseUrl, origin, acto
   const agent = await findRoleAgent(db, {
     projectId: doc.project.id,
     role,
-    workflowId: workflowId || null,
+    // A uniquely-resolved workflow (ticket 1640fa7e) addresses its
+    // slot agent exactly like an explicit workflow_id.
+    workflowId: workflowId || (doc.addressed_workflow_unique ? doc.workflow_id : null),
     workspaceId: gate.workspace ? gate.workspace.id : null,
   });
   if (!agent) {
@@ -1012,7 +1041,10 @@ async function rotateOnboardingKey(db, { projectId, role, actorId, actor, workfl
       const agent = await findRoleAgent(client, {
         projectId: doc.project.id,
         role,
-        workflowId: workflowId || null,
+        // A uniquely-resolved workflow (ticket 1640fa7e) addresses
+        // its slot agent exactly like an explicit workflow_id, so a
+        // rotation can never revoke another workflow's agent's key.
+        workflowId: workflowId || (doc.addressed_workflow_unique ? doc.workflow_id : null),
         workspaceId: gate.workspace ? gate.workspace.id : null,
       });
       if (!agent) {
