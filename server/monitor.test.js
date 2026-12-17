@@ -190,11 +190,12 @@ class FakeDb {
 
 // Seed a ticket whose latest applied transition was
 // `transitionMinutesAgo` minutes before NOW.
-function seedTicket(db, { title = 't', status, project_id = null, assignee_id = null, workflow_id = null, workspace_id = null, transitionMinutesAgo = 60 }) {
+function seedTicket(db, { title = 't', status, project_id = null, assignee_id = null, workflow_id = null, workspace_id = null, transitionMinutesAgo = 60, waiting_on = null, waiting_reason = null, waiting_since = null }) {
   const ticketId = `ticket-${++db.seq}`;
   const transitionId = `transition-${++db.seq}`;
   db.tickets.push({
     id: ticketId, title, status, project_id, assignee_id, workflow_id, workspace_id,
+    waiting_on, waiting_reason, waiting_since,
     developer_id: null, description: '',
     created_at: iso(-180), updated_at: iso(-transitionMinutesAgo),
   });
@@ -584,6 +585,53 @@ async function main() {
     seedTicket(db, { title: 'producing stuck', status: 'producing', project_id: 'proj-1', workflow_id: wf.id, transitionMinutesAgo: 600 });
     const rows = await monitor.listStalled(db, { now: NOW });
     assert.deepEqual(rows.map((r) => r.title), ['producing stuck']);
+  });
+
+
+  await ok('8e8d615a: waiting on Dylan is never stalled; agent/external surface labelled; NULL unchanged', async () => {
+    const db = new FakeDb();
+    seedTicket(db, {
+      title: 'waiting on dylan', status: 'in_dev', transitionMinutesAgo: 600,
+      waiting_on: 'dylan', waiting_reason: 'budget decision', waiting_since: iso(-300),
+    });
+    seedTicket(db, {
+      title: 'waiting on agent', status: 'in_dev', transitionMinutesAgo: 600,
+      waiting_on: 'agent', waiting_reason: 'needs reviewer answer', waiting_since: iso(-120),
+    });
+    seedTicket(db, {
+      title: 'waiting external', status: 'in_review', transitionMinutesAgo: 600,
+      waiting_on: 'external', waiting_reason: 'vendor ticket', waiting_since: iso(-45),
+    });
+    seedTicket(db, { title: 'plain stalled', status: 'in_dev', transitionMinutesAgo: 600 });
+    seedTicket(db, { title: 'plain fresh', status: 'in_dev', transitionMinutesAgo: 10 });
+    const rows = await monitor.listStalled(db, { now: NOW });
+    assert.deepEqual(rows.map((r) => r.title).sort(),
+      ['plain stalled', 'waiting external', 'waiting on agent'],
+      'dylan wait exempt, agent/external/plain surface, fresh does not');
+    const agent = rows.find((r) => r.title === 'waiting on agent');
+    assert.equal(agent.waiting_on, 'agent');
+    assert.equal(agent.waiting_reason, 'needs reviewer answer');
+    assert.equal(agent.waiting_since, iso(-120));
+    assert.equal(agent.waiting_minutes, 120);
+    const external = rows.find((r) => r.title === 'waiting external');
+    assert.deepEqual([external.waiting_on, external.waiting_minutes], ['external', 45]);
+    const plain = rows.find((r) => r.title === 'plain stalled');
+    assert.deepEqual(
+      [plain.waiting_on, plain.waiting_reason, plain.waiting_since, plain.waiting_minutes],
+      [null, null, null, null], 'NULL waiting keeps today\'s shape');
+    assert.equal(plain.needs_reminder, true, 'NULL waiting reminder behavior unchanged');
+  });
+
+  await ok('8e8d615a: acknowledging a Dylan-waiting ticket answers not_stalled', async () => {
+    const db = new FakeDb();
+    const { ticketId } = seedTicket(db, {
+      title: 'waiting on dylan', status: 'in_dev', transitionMinutesAgo: 600,
+      waiting_on: 'dylan', waiting_reason: 'decision', waiting_since: iso(-300),
+    });
+    const ack = await monitor.acknowledgeReminder(db, ticketId, {
+      actorId: 'pm-1', actorRoles: ['pm'], now: NOW,
+    });
+    assert.deepEqual([ack.ok, ack.status, ack.error], [false, 400, 'not_stalled']);
   });
 
   console.log(`\n${passed} PM stall monitor tests passed.`);

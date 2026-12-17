@@ -222,7 +222,14 @@ app.get('/api/tickets', async (req, res) => {
     // assigned to one project only ever sees that project's tickets:
     // the assignment overrides the query filter.
     const projectFilter = req.query.project_id ? String(req.query.project_id).trim() : undefined;
-    const rows = await tickets.listTickets(db, statuses, projectFilter || undefined, req.user.project_id, req.actor);
+    // ?waiting_on=agent|dylan|external|none filters by the waiting
+    // condition (ticket 8e8d615a); an unknown value is a 400, not a
+    // silently unfiltered list.
+    const waitingFilter = req.query.waiting_on ? String(req.query.waiting_on).trim() : undefined;
+    if (waitingFilter && waitingFilter !== 'none' && !tickets.WAITING_ON_VALUES.includes(waitingFilter)) {
+      return res.status(400).json({ error: 'bad_request', message: `waiting_on must be one of ${tickets.WAITING_ON_VALUES.join(', ')}, none.` });
+    }
+    const rows = await tickets.listTickets(db, statuses, projectFilter || undefined, req.user.project_id, req.actor, waitingFilter);
     // Every row carries the caller's next step (ticket 7da410a5): the
     // list shows the Next-step column on all tabs, and the Gantt and
     // Dashboard callers ignore the extra field.
@@ -279,6 +286,11 @@ app.post('/api/tickets/:id/transitions', async (req, res) => {
       // The onboarding version the caller works from (ticket 474f772a):
       // recorded when it matches the current fingerprint, never blocks.
       onboardingVersion: req.body ? req.body.onboarding_version : undefined,
+      // Waiting condition carried by the move (ticket 8e8d615a):
+      // waiting_on + waiting_reason sets it atomically; omitting
+      // waiting_on clears any existing condition.
+      waitingOn: req.body ? req.body.waiting_on : undefined,
+      waitingReason: req.body ? req.body.waiting_reason : undefined,
       // An account assigned to one project may not transition tickets
       // of any other project (403 out_of_scope, no history row is
       // written for the refusal).
@@ -638,6 +650,29 @@ app.patch('/api/tickets/:id/plan', async (req, res) => {
       actorRoles: req.user.roles,
       dependsOn: req.body ? req.body.depends_on : undefined,
       files: req.body ? req.body.files : undefined,
+      assignedProjectId: req.user.project_id,
+      actor: req.actor,
+    });
+    if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
+    res.json(result.ticket);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Set or clear a ticket's waiting condition (ticket 8e8d615a):
+// { waiting_on: 'agent' | 'dylan' | 'external', reason } sets it
+// (reason required), { waiting_on: null } clears it. The service
+// enforces who may (assignee, current-state owner role, PM,
+// Leader) and the Workspace 404 rule; the route passes the result
+// straight through, like the plan route above.
+app.patch('/api/tickets/:id/waiting', async (req, res) => {
+  try {
+    const result = await tickets.updateTicketWaiting(db, req.params.id, {
+      actorId: req.user.id,
+      actorRoles: req.user.roles,
+      waitingOn: req.body ? req.body.waiting_on : undefined,
+      reason: req.body ? req.body.reason : undefined,
       assignedProjectId: req.user.project_id,
       actor: req.actor,
     });

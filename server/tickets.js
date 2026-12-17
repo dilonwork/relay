@@ -95,6 +95,132 @@ function cleanFiles(value) {
   return { ok: true, value: out };
 }
 
+// Waiting condition (ticket 8e8d615a, design doc ch. 56): who or
+// what a ticket waits for, orthogonal to its status. waiting_on is
+// 'agent' (another agent or role must act), 'dylan' (the human
+// owner must decide or act) or 'external' (outside Relay entirely);
+// NULL means not waiting on anything in particular and keeps every
+// pre-existing behavior, the stall monitor included.
+// waiting_reason is required whenever waiting_on is set — a badge
+// that only says "Waiting: Dylan" without why sends the reader
+// hunting through history — and waiting_since stamps the set/change
+// so duration can be shown. Clearing clears all three fields. The
+// value can never go stale: any status transition clears it unless
+// the transition payload sets a new waiting condition atomically,
+// a claim clears it, and a terminal ticket never carries one.
+const WAITING_ON_VALUES = ['agent', 'dylan', 'external'];
+// Reason length cap: handoff/reason text elsewhere carries no cap,
+// so this is a sanity bound only — long enough for a real blocker
+// note, short enough for a badge tooltip and a history row.
+const WAITING_REASON_MAX_LENGTH = 500;
+// The ticket_transitions actor_role CHECK list (migration 035): a
+// waiting history row must name one of these roles even when the
+// actor was authorized as the assignee rather than by role.
+const WAITING_HISTORY_ROLES = [
+  'pm', 'leader', 'engineer', 'reviewer', 'tester', 'deployer',
+  'ui_ux', 'video_producer', 'planner', 'worker', 'reporter',
+];
+
+// Clean a waiting payload ({ waiting_on, reason }) into the stored
+// triple, or an error. waiting_on null/undefined/blank means clear
+// (the reason is ignored and cleared with it); a set value must be
+// in the enum and carry a non-empty reason within the cap.
+function cleanWaiting(waitingOn, reason) {
+  if (waitingOn === undefined || waitingOn === null || !String(waitingOn).trim()) {
+    return { ok: true, value: { waiting_on: null, waiting_reason: null } };
+  }
+  const value = String(waitingOn).trim();
+  if (!WAITING_ON_VALUES.includes(value)) {
+    return {
+      ok: false, status: 400, error: 'bad_request',
+      message: `waiting_on must be one of ${WAITING_ON_VALUES.join(', ')} or null; got ${JSON.stringify(waitingOn)}.`,
+    };
+  }
+  const cleanReason = reason === undefined || reason === null ? '' : String(reason).trim();
+  if (!cleanReason) {
+    return {
+      ok: false, status: 400, error: 'waiting_reason_required',
+      message: 'A reason is required whenever waiting_on is set: say what exactly is being waited for.',
+    };
+  }
+  if (cleanReason.length > WAITING_REASON_MAX_LENGTH) {
+    return {
+      ok: false, status: 400, error: 'bad_request',
+      message: `waiting reason must be at most ${WAITING_REASON_MAX_LENGTH} characters.`,
+    };
+  }
+  return { ok: true, value: { waiting_on: value, waiting_reason: cleanReason } };
+}
+
+function waitingLabel(value) {
+  return value ? value[0].toUpperCase() + value.slice(1) : 'none';
+}
+
+// Write the waiting fields and their history row together. The
+// history row is a same-status applied row (the claim precedent):
+// from_status = to_status = the ticket's status at the time, and
+// the reason names the old and new values plus the waiting reason,
+// so the audit trail answers who set it, what changed, and why.
+// Clearing an already-clear ticket writes nothing — no change, no
+// row. Returns the updated ticket row, or the ticket unchanged.
+async function applyWaiting(client, ticket, next, { actorId, actorRole, status }) {
+  const oldOn = ticket.waiting_on || null;
+  if (!next.waiting_on && !oldOn) return ticket;
+  const { rows } = await client.query(
+    `UPDATE tickets SET waiting_on = $1, waiting_reason = $2,
+       waiting_since = $3, updated_at = CURRENT_TIMESTAMP
+     WHERE id = $4 RETURNING *`,
+    [next.waiting_on, next.waiting_reason, next.waiting_on ? new Date().toISOString() : null, ticket.id]
+  );
+  const reasonText = next.waiting_on
+    ? `Waiting on: ${waitingLabel(oldOn)} -> ${waitingLabel(next.waiting_on)}: ${next.waiting_reason}`
+    : `Waiting on: ${waitingLabel(oldOn)} -> none (cleared)`;
+  const atStatus = status || ticket.status;
+  await client.query(
+    `INSERT INTO ticket_transitions (ticket_id, actor_id, actor_role, from_status, to_status, reason, handoff, artifacts, result)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'applied') RETURNING *`,
+    [ticket.id, actorId, actorRole, atStatus, atStatus, reasonText, '', JSON.stringify([])]
+  );
+  return rows[0] || ticket;
+}
+
+// Who may set or clear a ticket's waiting condition: the assignee,
+// the role owning the ticket's current state, the PM, or the
+// Leader. Role-based authorization also passes the workflow-scoped
+// gate (ticket fdc8d948, S2) for that role; the assignee path
+// relies on Workspace visibility, which the caller checked first —
+// the assignee is by definition working this ticket in this
+// Workspace. Returns { ok, actorRole } where actorRole is the role
+// the history row is written under.
+async function waitingAuthorization(client, ticket, { actorId, actorRoles, actor, definition, roleMap }) {
+  const entry = roleMap ? roleMap[ticket.status] : null;
+  let ownerRole = entry ? entry.role : null;
+  if (!ownerRole && definition) {
+    const outgoing = (definition.transitions || []).find((r) => r.from === ticket.status);
+    ownerRole = outgoing ? outgoing.role : null;
+  }
+  const qualifyingRoles = [ownerRole, 'pm', 'leader']
+    .filter((role, i, all) => role && all.indexOf(role) === i && actorRoles.includes(role));
+  const isAssignee = !!ticket.assignee_id && ticket.assignee_id === actorId;
+  if (!isAssignee && qualifyingRoles.length === 0) {
+    return {
+      ok: false, status: 403, error: 'wrong_role',
+      message: `Setting waiting_on requires the assignee, the role owning ${ticket.status}${ownerRole ? ` (${ownerRole})` : ''}, the PM, or the Leader.`,
+    };
+  }
+  for (const role of qualifyingRoles) {
+    const scoped = await scopedRoleGate(client, actor, ticket, role);
+    if (scoped.ok) return { ok: true, actorRole: role };
+  }
+  if (isAssignee) {
+    const actorRole = actorRoles.find((r) => WAITING_HISTORY_ROLES.includes(r)) || ownerRole || 'pm';
+    return { ok: true, actorRole };
+  }
+  // Authorized by account role but refused by the scoped gate for
+  // every qualifying role: surface that refusal (403 wrong_role).
+  return scopedRoleGate(client, actor, ticket, qualifyingRoles[0]);
+}
+
 // Short id for human-readable messages: the first 8 characters,
 // the same short form the list shows.
 function shortTicketId(id) {
@@ -388,7 +514,7 @@ async function attachTerminalFlags(db, rows) {
   return out;
 }
 
-async function listTickets(db, statuses, projectFilter, assignedProjectId, actor) {
+async function listTickets(db, statuses, projectFilter, assignedProjectId, actor, waitingFilter) {
   const wanted = Array.isArray(statuses) ? statuses : [];
   const terminalOnly = wanted.includes(TERMINAL_FILTER);
   const plain = wanted.filter((s) => s !== TERMINAL_FILTER);
@@ -403,9 +529,18 @@ async function listTickets(db, statuses, projectFilter, assignedProjectId, actor
   // Dashboard, which all read this endpoint. Legacy-unscoped
   // tickets stay visible (locked decision 1).
   const visible = await attachTerminalFlags(db, workspaces.filterVisible(actor, rows));
-  const filtered = terminalOnly
+  const statusFiltered = terminalOnly
     ? visible.filter((t) => t.is_terminal || plain.includes(t.status))
     : visible;
+  // Waiting filter (ticket 8e8d615a): ?waiting_on=agent|dylan|
+  // external keeps only tickets waiting on that kind; 'none' keeps
+  // only tickets with no waiting condition. Anything else is
+  // ignored here — the route validates and answers 400.
+  const filtered = waitingFilter
+    ? statusFiltered.filter((t) => (waitingFilter === 'none'
+      ? !t.waiting_on
+      : t.waiting_on === waitingFilter))
+    : statusFiltered;
   return attachTaskCounts(db, filtered);
 }
 
@@ -879,13 +1014,22 @@ function nextOwnershipForCustom(ticket, rule, actorId) {
   return { assigneeId: null, developerId: ticket.developer_id || null };
 }
 
-async function transitionTicket(db, ticketId, { actorId, actorRoles, toStatus, reason, handoff, artifacts, assignedProjectId, onboardingVersion, actor }) {
+async function transitionTicket(db, ticketId, { actorId, actorRoles, toStatus, reason, handoff, artifacts, assignedProjectId, onboardingVersion, actor, waitingOn, waitingReason }) {
   if (!actorId || !String(actorId).trim() || !Array.isArray(actorRoles) || !toStatus) {
     return { ok: false, status: 400, error: 'bad_request', message: 'actor_id, actor roles and to_status are required.' };
   }
   const cleanReason = reason === undefined || reason === null ? '' : String(reason);
   const cleanHandoff = handoff === undefined || handoff === null ? '' : String(handoff);
   const cleanArtifacts = normalizeArtifacts(artifacts);
+  // Waiting condition carried by the transition (ticket 8e8d615a):
+  // waiting_on + waiting_reason in the payload sets the new waiting
+  // condition atomically with the move; omitting waiting_on clears
+  // any existing condition (see the clearing rule at the UPDATE
+  // below). An explicit null also clears. Validation happens before
+  // the transaction so a bad payload never touches the ticket.
+  const waitingGiven = waitingOn !== undefined;
+  const cleanedWaiting = waitingGiven ? cleanWaiting(waitingOn, waitingReason) : null;
+  if (cleanedWaiting && !cleanedWaiting.ok) return cleanedWaiting;
 
   return db.withTransaction(async (client) => {
     // FOR UPDATE serializes pickups: two actors cannot claim one ticket.
@@ -961,6 +1105,31 @@ async function transitionTicket(db, ticketId, { actorId, actorRoles, toStatus, r
     const scoped = await scopedRoleGate(client, actor, ticket, check.rule.role);
     if (!scoped.ok) return scoped;
 
+    // Definition-required waiting (ticket 8e8d615a): a workflow
+    // definition may mark a transition requiresWaiting, meaning the
+    // move declares a waiting condition and the payload must carry
+    // waiting_on + waiting_reason. The platform default forces
+    // nothing — any transition may set a waiting condition, none
+    // must — until a definition opts in (flow v2; design doc
+    // ch. 56 documents the contract). A refused move writes no
+    // history row, like every other refusal.
+    if (check.rule.requiresWaiting && !(cleanedWaiting && cleanedWaiting.value.waiting_on)) {
+      return {
+        ok: false, status: 400, error: 'waiting_required',
+        message: `Moving ${ticket.status} -> ${toStatus} declares a waiting condition: carry waiting_on (agent, dylan or external) and waiting_reason in the transition payload.`,
+      };
+    }
+    // A terminal ticket never carries a waiting condition (the
+    // clearing rule), so setting one on the move into a terminal
+    // state is refused instead of stored-then-cleared.
+    if (cleanedWaiting && cleanedWaiting.value.waiting_on
+      && sm.isTerminalFor(resolved.definition, toStatus)) {
+      return {
+        ok: false, status: 400, error: 'bad_request',
+        message: `${toStatus} is terminal; a terminal ticket cannot wait on anything. Omit waiting_on to clear it.`,
+      };
+    }
+
     // Closure guard (ticket 0ae37c3b, design doc ch. 38): a ticket
     // cannot move into a terminal state while any of its Tasks is
     // still open. The guard runs after validation passes and before
@@ -1035,6 +1204,19 @@ async function transitionTicket(db, ticketId, { actorId, actorRoles, toStatus, r
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'applied') RETURNING *`,
       [ticket.id, String(actorId).trim(), check.rule.role, ticket.status, toStatus, cleanReason.trim(), cleanHandoff.trim(), JSON.stringify(cleanArtifacts)]
     );
+    // Waiting clearing rule (ticket 8e8d615a): the move clears any
+    // existing waiting condition unless the payload sets a new one,
+    // so a waiting badge can never outlive the state it described.
+    // Terminal moves clear too (setting one was refused above).
+    // The set/change/clear writes its own history row in this
+    // transaction, under the transition's role.
+    const nextWaiting = cleanedWaiting
+      ? cleanedWaiting.value
+      : { waiting_on: null, waiting_reason: null };
+    const ticketAfterWaiting = await applyWaiting(
+      client, { ...ticket, status: toStatus }, nextWaiting,
+      { actorId: String(actorId).trim(), actorRole: check.rule.role, status: toStatus }
+    );
     // Onboarding sync recording (ticket 474f772a, D3): a transition
     // carrying a current onboarding version records it — proof the
     // agent works from a fresh copy. A stale or missing version is
@@ -1046,7 +1228,11 @@ async function transitionTicket(db, ticketId, { actorId, actorRoles, toStatus, r
       role: check.rule.role,
       reportedVersion: onboardingVersion,
     });
-    return { ok: true, status: 200, ticket: updatedRows[0], transition: transitionRows[0] };
+    return {
+      ok: true, status: 200,
+      ticket: { ...updatedRows[0], waiting_on: ticketAfterWaiting.waiting_on || null, waiting_reason: ticketAfterWaiting.waiting_reason || null, waiting_since: ticketAfterWaiting.waiting_since || null },
+      transition: transitionRows[0],
+    };
   });
 }
 
@@ -1408,7 +1594,19 @@ async function claimTicket(db, ticketId, { actorId, actorRoles, assignedProjectI
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'applied') RETURNING *`,
       [ticket.id, claimer, role, ticket.status, ticket.status, 'Claimed from the queue', '', JSON.stringify([])]
     );
-    return { ok: true, status: 200, ticket: updatedRows[0], transition: transitionRows[0] };
+    // A claim clears the waiting condition (ticket 8e8d615a): the
+    // ticket has an owner working it now, so whatever it waited
+    // for is either resolved or the claimer's to re-declare. The
+    // clear writes its own history row when one was set.
+    const ticketAfterWaiting = await applyWaiting(
+      client, ticket, { waiting_on: null, waiting_reason: null },
+      { actorId: claimer, actorRole: role, status: ticket.status }
+    );
+    return {
+      ok: true, status: 200,
+      ticket: { ...updatedRows[0], waiting_on: ticketAfterWaiting.waiting_on || null, waiting_reason: ticketAfterWaiting.waiting_reason || null, waiting_since: ticketAfterWaiting.waiting_since || null },
+      transition: transitionRows[0],
+    };
   });
 }
 
@@ -1468,6 +1666,57 @@ async function updateTicketPlan(db, ticketId, { actorId, actorRoles, dependsOn, 
   return { ok: true, status: 200, ticket: rows[0] };
 }
 
+
+// Set or clear a ticket's waiting condition without moving it
+// (ticket 8e8d615a, design doc ch. 56): PATCH
+// /api/tickets/:id/waiting with { waiting_on, reason }, or
+// waiting_on null to clear. Authorized for the assignee, the role
+// owning the current state, the PM and the Leader (see
+// waitingAuthorization); Workspace visibility answers 404 first,
+// exactly like every other ticket operation, so a cross-Workspace
+// ticket is indistinguishable from a nonexistent one. A terminal
+// ticket refuses: terminal clears waiting, it never gains one.
+async function updateTicketWaiting(db, ticketId, { actorId, actorRoles, waitingOn, reason, assignedProjectId, actor }) {
+  if (!actorId || !String(actorId).trim() || !Array.isArray(actorRoles)) {
+    return { ok: false, status: 400, error: 'bad_request', message: 'actor_id and actor roles are required.' };
+  }
+  const cleaned = cleanWaiting(waitingOn, reason);
+  if (!cleaned.ok) return cleaned;
+  const actorIdClean = String(actorId).trim();
+  return db.withTransaction(async (client) => {
+    const { rows } = await client.query(
+      'SELECT * FROM tickets WHERE id = $1 FOR UPDATE',
+      [ticketId]
+    );
+    const ticket = rows[0];
+    if (!ticket || !workspaces.rowVisibleTo(actor, ticket)) {
+      return { ok: false, status: 404, error: 'ticket_not_found', message: 'Ticket not found.' };
+    }
+    const scope = sm.checkProjectScope(ticket, actorRoles, assignedProjectId);
+    if (!scope.ok) {
+      return { ok: false, status: 403, error: scope.error, message: scope.message };
+    }
+    const resolved = await workflows.definitionForTicket(client, ticket);
+    if (resolved.missing) {
+      return { ok: false, status: 500, error: 'workflow_not_found', message: 'This ticket names a workflow that no longer exists.' };
+    }
+    if (sm.isTerminalFor(resolved.definition, ticket.status)) {
+      return { ok: false, status: 403, error: 'terminal', message: `Ticket is ${ticket.status}; a terminal ticket cannot wait on anything.` };
+    }
+    const roleMap = ticket.workflow_id
+      ? resolved.definition.roles
+      : await workflows.getRoleMap(client, ticket.project_id, ticket.workspace_id);
+    const auth = await waitingAuthorization(client, ticket, {
+      actorId: actorIdClean, actorRoles, actor, definition: resolved.definition, roleMap,
+    });
+    if (!auth.ok) return auth;
+    const updated = await applyWaiting(client, ticket, cleaned.value, {
+      actorId: actorIdClean, actorRole: auth.actorRole, status: ticket.status,
+    });
+    return { ok: true, status: 200, ticket: updated };
+  });
+}
+
 module.exports = {
   SOURCES,
   getTicket,
@@ -1482,6 +1731,9 @@ module.exports = {
   transitionTicket,
   claimTicket,
   updateTicketPlan,
+  updateTicketWaiting,
+  WAITING_ON_VALUES,
+  WAITING_REASON_MAX_LENGTH,
   findClaimBlock,
   attachTerminalFlags,
   TERMINAL_FILTER,

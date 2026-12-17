@@ -1086,6 +1086,27 @@ async function main() {
     assert.ok(sql.includes('b7afdef4'), '036: the narrowing must name the S5 ticket');
   });
 
+
+  await ok('migration 040 adds ticket waiting_on columns, enum CHECK and partial index (ticket 8e8d615a)', async () => {
+    const sql = readMigration('040_ticket_waiting_on.sql');
+    assert.ok(sql.includes('ALTER TABLE tickets'), '040: must alter tickets');
+    assert.ok(sql.includes('ADD COLUMN IF NOT EXISTS waiting_on TEXT'),
+      '040: waiting_on is a nullable column (NULL = not waiting, backfill-free)');
+    assert.ok(sql.includes('ADD COLUMN IF NOT EXISTS waiting_reason TEXT'),
+      '040: waiting_reason carries the required why');
+    assert.ok(sql.includes('ADD COLUMN IF NOT EXISTS waiting_since TIMESTAMPTZ'),
+      '040: waiting_since stamps the set/change for duration display');
+    assert.ok(sql.includes("CHECK (waiting_on IS NULL OR waiting_on IN ('agent', 'dylan', 'external'))"),
+      '040: the enum is pinned at the database level');
+    assert.ok(sql.includes('tickets_waiting_on_check'),
+      '040: the CHECK is named so the guarded add can skip when present');
+    assert.ok(sql.includes('CREATE INDEX IF NOT EXISTS idx_tickets_waiting_on'),
+      '040: the waiting filter is indexed');
+    assert.ok(sql.includes('WHERE waiting_on IS NOT NULL'),
+      '040: the index is partial — most tickets are not waiting');
+    assert.ok(sql.includes('8e8d615a'), '040: header must name this ticket');
+  });
+
   console.log(`\n${passed} migration tests passed.`);
 }
 

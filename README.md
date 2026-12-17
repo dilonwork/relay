@@ -165,7 +165,7 @@ relay/
 │   ├── viewHash.test.js
 │   └── migrations.test.js
 ├── db/
-│   └── migrations/       # schema as SQL migrations (001-039)
+│   └── migrations/       # schema as SQL migrations (001-040)
 ├── doc/
 │   └── design.md         # design document (Traditional Chinese)
 ├── screenshots/          # README screenshots (see screenshots/README.md)
@@ -195,7 +195,7 @@ not done by the code in this repo; the server creates the `tickets`,
 `monitor_reminders`, `workflows`, `tasks`, `workspaces`,
 `workspace_members`, `workspace_role_assignments` and
 `workspace_member_removals` tables itself on startup (migrations
-`db/migrations/001-039`). The `tasks` table holds the Task sub-dimension
+`db/migrations/001-040`). The `tasks` table holds the Task sub-dimension
 under Tickets: leaders decompose a ticket into Tasks (Pending / In
 Progress / Completed), engineers update Task statuses, and the ticket
 detail and list payloads carry `task_completed` / `task_total`.
@@ -342,7 +342,7 @@ way, including the three-layer role-map fallback and the delete rules.
 Custom workflow definitions are covered too: the three example flows
 are walked end to end (including the backward move), the definition
 validator's rules are tested case by case, and the migration files
-(001-039) are checked statically, including the Workspace schema and
+(001-040) are checked statically, including the Workspace schema and
 backfill guards in 036, the removal tombstones in 038, and the
 merged/archived project columns and handoff link in 039. The document service is tested the
 same way, including the filename slug, the project scope rules, the
@@ -364,8 +364,8 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-907 tests in total: state machine 22, tickets 117, tasks 13, projects 52, workspaces 40, onboarding 61, agent-readable operating rules 13, public base URL 5, auth 43,
-admin 10, API keys 14, monitor 20, workflows 42, quick-create builder 12, documents 42, document tickets 16, document render 18, gantt helpers 37, admin nav 5, view hash 9, migrations 61, role lists 6, title bar 11, dashboard redesign 22, ticket detail redesign 20, projects redesign 27, tickets list redesign 27, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 11, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 10, admin users redesign 11.
+918 tests in total: state machine 22, tickets 125, tasks 13, projects 52, workspaces 40, onboarding 61, agent-readable operating rules 13, public base URL 5, auth 43,
+admin 10, API keys 14, monitor 22, workflows 42, quick-create builder 12, documents 42, document tickets 16, document render 18, gantt helpers 37, admin nav 5, view hash 9, migrations 62, role lists 6, title bar 11, dashboard redesign 22, ticket detail redesign 20, projects redesign 27, tickets list redesign 27, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 11, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 10, admin users redesign 11.
 
 ## Accounts & authentication
 
@@ -564,6 +564,29 @@ admin 10, API keys 14, monitor 20, workflows 42, quick-create builder 12, docume
   error (400); a wrong role, illegal transition or self-work attempt is
   an authorization error (403). Neither writes a history row
   (ticket a0767724): the error response carries the reason.
+- **Waiting condition:** a ticket can declare who or what it waits
+  for, orthogonal to its status: `waiting_on` is `agent` (another
+  agent or role must act), `dylan` (the human owner must decide or
+  act) or `external` (outside Relay entirely); `null` means not
+  waiting on anything in particular. A `waiting_reason` is required
+  whenever `waiting_on` is set, and `waiting_since` stamps the
+  set/change so the UI can show the duration. Set or clear it with
+  `PATCH /api/tickets/:id/waiting` (`{ waiting_on, reason }`, or
+  `waiting_on: null` to clear) — authorized for the assignee, the
+  role owning the current state, the PM and the Leader, with the
+  usual Workspace 404 for tickets the caller cannot see — or carry
+  `waiting_on` + `waiting_reason` in a transition payload to set it
+  atomically with the move. Any status transition clears the
+  condition unless the payload sets a new one; a claim clears it; a
+  terminal ticket never carries one, so the badge can never go
+  stale. Every set/change/clear writes a history row. The list
+  filters with `?waiting_on=agent|dylan|external|none`, the ticket
+  list and detail show a `Waiting: Dylan/Agent/External` badge with
+  duration (the status badge is unchanged), and the detail page
+  carries the set/clear control. A workflow definition may mark a
+  transition `requiresWaiting`, making the payload mandatory for
+  that move; the platform default forces nothing (design doc
+  ch. 56).
 - **PM monitor:** the PM duty agent polls `GET /api/monitor/stalled`
   every 15 minutes for tickets stuck in a working state (or
   `needs_clarification`) with no transition for over 30 minutes. The
@@ -574,6 +597,12 @@ admin 10, API keys 14, monitor 20, workflows 42, quick-create builder 12, docume
   chat after 3 reminders with `POST /api/monitor/stalled/:id/escalated`.
   At most one reminder per ticket per 15-minute cycle. The server has
   no channel to the chat rooms, so it never sends a message itself.
+  A ticket waiting on Dylan (`waiting_on: 'dylan'`) is never
+  stalled — it is blocked on the owner, and reminding an agent only
+  creates noise; waiting on an agent or something external still
+  surfaces after the usual threshold, labelled with `waiting_on`,
+  `waiting_reason`, `waiting_since` and `waiting_minutes`. No
+  waiting condition keeps the original behavior exactly.
 
 ## Users split (humans and agents)
 

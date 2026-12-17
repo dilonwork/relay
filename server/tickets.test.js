@@ -92,7 +92,7 @@ class FakeDb {
   // ticket): only id and status matter to the duplicate check.
   // depends_on / files default to empty (ticket d9f355b4): a seeded
   // ticket carries no plan unless the test says so.
-  seedTicket({ id, status = 'requirement', depends_on = [], files = [], workflow_id = null, workflow_version_id = null, project_id = null, workspace_id = null, assignee_id = null, developer_id = null }) {
+  seedTicket({ id, status = 'requirement', depends_on = [], files = [], workflow_id = null, workflow_version_id = null, project_id = null, workspace_id = null, assignee_id = null, developer_id = null, waiting_on = null, waiting_reason = null, waiting_since = null }) {
     const row = {
       id: id || `ticket-${++this.seq}`,
       title: 'Seed ticket',
@@ -108,6 +108,9 @@ class FakeDb {
       workspace_id,
       depends_on: [...depends_on],
       files: [...files],
+      waiting_on,
+      waiting_reason,
+      waiting_since,
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     };
@@ -284,6 +287,17 @@ class FakeDb {
       if (!t) return { rows: [] };
       t.depends_on = params[0];
       t.files = params[1];
+      t.updated_at = new Date().toISOString();
+      return { rows: [{ ...t }] };
+    }
+    if (sql.startsWith('UPDATE tickets SET waiting_on')) {
+      // Waiting condition (ticket 8e8d615a): waiting_on, reason,
+      // since, in that order; NULLs clear all three.
+      const t = this.tickets.find((x) => x.id === params[3]);
+      if (!t) return { rows: [] };
+      t.waiting_on = params[0];
+      t.waiting_reason = params[1];
+      t.waiting_since = params[2];
       t.updated_at = new Date().toISOString();
       return { rows: [{ ...t }] };
     }
@@ -4129,6 +4143,245 @@ async function main() {
     });
     assert.deepEqual([refused.ok, refused.status, refused.error], [false, 403, 'terminal']);
     assert.match(refused.message, /Ticket is published; a terminal ticket's plan cannot change\./);
+  });
+
+
+  // ---- Waiting condition (ticket 8e8d615a) -----------------------
+  await ok('8e8d615a: set/change/clear writes fields, waiting_since and a history row each time', async () => {
+    const db = new FakeDb();
+    const t = db.seedTicket({ status: 'in_dev', assignee_id: 'eng-1', developer_id: 'eng-1' });
+    const set = await tickets.updateTicketWaiting(db, t.id, {
+      actorId: 'eng-1', actorRoles: ['engineer'], waitingOn: 'dylan', reason: 'Needs the budget decision',
+    });
+    assert.equal(set.ok, true, JSON.stringify(set));
+    assert.equal(set.ticket.waiting_on, 'dylan');
+    assert.equal(set.ticket.waiting_reason, 'Needs the budget decision');
+    assert.ok(set.ticket.waiting_since, 'waiting_since is stamped on set');
+    const changed = await tickets.updateTicketWaiting(db, t.id, {
+      actorId: 'pm-1', actorRoles: ['pm'], waitingOn: 'external', reason: 'Vendor ticket 42',
+    });
+    assert.equal(changed.ok, true, JSON.stringify(changed));
+    assert.equal(changed.ticket.waiting_on, 'external');
+    const cleared = await tickets.updateTicketWaiting(db, t.id, {
+      actorId: 'lead-1', actorRoles: ['leader'], waitingOn: null,
+    });
+    assert.equal(cleared.ok, true, JSON.stringify(cleared));
+    assert.deepEqual(
+      [cleared.ticket.waiting_on, cleared.ticket.waiting_reason, cleared.ticket.waiting_since],
+      [null, null, null], 'clearing clears reason and since with it');
+    const history = db.transitions.filter((tr) => tr.ticket_id === t.id);
+    assert.equal(history.length, 3, 'set, change and clear each write a history row');
+    assert.match(history[0].reason, /Waiting on: none -> Dylan: Needs the budget decision/);
+    assert.equal(history[0].actor_id, 'eng-1');
+    assert.match(history[1].reason, /Waiting on: Dylan -> External: Vendor ticket 42/);
+    assert.match(history[2].reason, /Waiting on: External -> none \(cleared\)/);
+    assert.ok(history.every((tr) => tr.from_status === 'in_dev' && tr.to_status === 'in_dev' && tr.result === 'applied'));
+    // Clearing an already-clear ticket is a no-op with no row.
+    const again = await tickets.updateTicketWaiting(db, t.id, {
+      actorId: 'pm-1', actorRoles: ['pm'], waitingOn: null,
+    });
+    assert.equal(again.ok, true);
+    assert.equal(db.transitions.filter((tr) => tr.ticket_id === t.id).length, 3);
+  });
+
+  await ok('8e8d615a: reason is required, enum and length cap are enforced', async () => {
+    const db = new FakeDb();
+    const t = db.seedTicket({ status: 'in_dev', assignee_id: 'eng-1' });
+    const noReason = await tickets.updateTicketWaiting(db, t.id, {
+      actorId: 'eng-1', actorRoles: ['engineer'], waitingOn: 'agent', reason: '  ',
+    });
+    assert.deepEqual([noReason.ok, noReason.status, noReason.error], [false, 400, 'waiting_reason_required']);
+    const badEnum = await tickets.updateTicketWaiting(db, t.id, {
+      actorId: 'eng-1', actorRoles: ['engineer'], waitingOn: 'nobody', reason: 'x',
+    });
+    assert.deepEqual([badEnum.ok, badEnum.status], [false, 400]);
+    const tooLong = await tickets.updateTicketWaiting(db, t.id, {
+      actorId: 'eng-1', actorRoles: ['engineer'], waitingOn: 'agent',
+      reason: 'x'.repeat(tickets.WAITING_REASON_MAX_LENGTH + 1),
+    });
+    assert.deepEqual([tooLong.ok, tooLong.status], [false, 400]);
+    assert.equal(db.tickets[0].waiting_on, null, 'refusals never touch the ticket');
+    assert.equal(db.transitions.length, 0, 'refusals write no history row');
+  });
+
+  await ok('8e8d615a: authorization matrix — assignee, state owner, PM, Leader yes; others 403; terminal 403', async () => {
+    const db = new FakeDb();
+    // in_review is owned by reviewer; assignee is rev-1.
+    const t = db.seedTicket({ status: 'in_review', assignee_id: 'rev-1', developer_id: 'eng-1' });
+    const attempt = (actorId, actorRoles) => tickets.updateTicketWaiting(db, t.id, {
+      actorId, actorRoles, waitingOn: 'agent', reason: 'probe',
+    });
+    assert.equal((await attempt('rev-1', ['reviewer'])).ok, true, 'assignee (also owner)');
+    assert.equal((await attempt('rev-2', ['reviewer'])).ok, true, 'state-owner role, not assignee');
+    assert.equal((await attempt('pm-1', ['pm'])).ok, true, 'PM');
+    assert.equal((await attempt('lead-1', ['leader'])).ok, true, 'Leader');
+    const denied = await attempt('eng-2', ['engineer']);
+    assert.deepEqual([denied.ok, denied.status, denied.error], [false, 403, 'wrong_role']);
+    assert.match(denied.message, /assignee.*reviewer.*PM.*Leader/);
+    const deniedTester = await attempt('test-1', ['tester']);
+    assert.equal(deniedTester.status, 403);
+    // Assignee authorized by ownership alone, holding no qualifying
+    // role for the state: history row uses their flow role.
+    const t2 = db.seedTicket({ status: 'pending_review', assignee_id: 'eng-9' });
+    const byAssignee = await tickets.updateTicketWaiting(db, t2.id, {
+      actorId: 'eng-9', actorRoles: ['engineer'], waitingOn: 'dylan', reason: 'ship it?',
+    });
+    assert.equal(byAssignee.ok, true, JSON.stringify(byAssignee));
+    const row = db.transitions.find((tr) => tr.ticket_id === t2.id);
+    assert.equal(row.actor_role, 'engineer');
+    const terminal = db.seedTicket({ status: 'delivered' });
+    const refused = await tickets.updateTicketWaiting(db, terminal.id, {
+      actorId: 'pm-1', actorRoles: ['pm'], waitingOn: 'dylan', reason: 'x',
+    });
+    assert.deepEqual([refused.ok, refused.status, refused.error], [false, 403, 'terminal']);
+  });
+
+  await ok('8e8d615a: cross-Workspace waiting PATCH answers 404, member succeeds', async () => {
+    const db = new FakeDb();
+    db.seedWorkspace({ id: 'ws-a', project_id: 'proj-1' });
+    db.seedWorkspace({ id: 'ws-b', project_id: 'proj-2' });
+    const inB = db.seedTicket({ id: 't-b', status: 'in_dev', project_id: 'proj-2', workspace_id: 'ws-b', assignee_id: 'eng-b' });
+    const memberA = {
+      user_id: 'pm-a',
+      memberships: [{ workspace_id: 'ws-a', project_id: 'proj-1', name: 'Default', is_default: true }],
+      role_assignments: [], key_workspace_id: null, auth_type: 'session',
+    };
+    const denied = await tickets.updateTicketWaiting(db, inB.id, {
+      actorId: 'pm-a', actorRoles: ['pm'], waitingOn: 'dylan', reason: 'probe', actor: memberA,
+    });
+    assert.deepEqual([denied.ok, denied.status, denied.error], [false, 404, 'ticket_not_found']);
+    const missing = await tickets.updateTicketWaiting(db, 'no-such-ticket', {
+      actorId: 'pm-a', actorRoles: ['pm'], waitingOn: 'dylan', reason: 'probe', actor: memberA,
+    });
+    assert.deepEqual([missing.status, missing.error], [404, 'ticket_not_found'],
+      'cross-Workspace and nonexistent answer identically');
+    assert.equal(db.transitions.length, 0, 'no history row leaks the probe');
+    const memberB = {
+      user_id: 'pm-b',
+      memberships: [{ workspace_id: 'ws-b', project_id: 'proj-2', name: 'Default', is_default: true }],
+      role_assignments: [], key_workspace_id: null, auth_type: 'session',
+    };
+    const own = await tickets.updateTicketWaiting(db, inB.id, {
+      actorId: 'pm-b', actorRoles: ['pm'], waitingOn: 'dylan', reason: 'decision', actor: memberB,
+    });
+    assert.equal(own.ok, true, JSON.stringify(own));
+  });
+
+  await ok('8e8d615a: transition clears waiting unless payload sets a new one; terminal clears; setting on terminal refused', async () => {
+    const db = new FakeDb();
+    const t = db.seedTicket({
+      status: 'in_dev', assignee_id: 'eng-1', developer_id: 'eng-1',
+      waiting_on: 'dylan', waiting_reason: 'decision', waiting_since: new Date().toISOString(),
+    });
+    const moved = await tickets.transitionTicket(db, t.id, {
+      actorId: 'eng-1', actorRoles: ['engineer'], toStatus: 'pending_review',
+      reason: 'done', handoff: 'review please',
+    });
+    assert.equal(moved.ok, true, JSON.stringify(moved));
+    assert.deepEqual([moved.ticket.waiting_on, moved.ticket.waiting_reason, moved.ticket.waiting_since],
+      [null, null, null], 'a plain transition clears the waiting condition');
+    assert.ok(db.transitions.some((tr) => /Waiting on: Dylan -> none/.test(tr.reason)),
+      'the clear writes a history row');
+    // Payload sets atomically with the move.
+    const picked = await tickets.transitionTicket(db, t.id, {
+      actorId: 'rev-1', actorRoles: ['reviewer'], toStatus: 'in_review', reason: 'pickup',
+      waitingOn: 'agent', waitingReason: 'needs the engineer to answer a question',
+    });
+    assert.equal(picked.ok, true, JSON.stringify(picked));
+    assert.equal(picked.ticket.waiting_on, 'agent');
+    assert.ok(picked.ticket.waiting_since);
+    assert.ok(db.transitions.some((tr) => /Waiting on: none -> Agent/.test(tr.reason)));
+    // Setting on the move into a terminal state is refused cleanly.
+    const t2 = db.seedTicket({ status: 'deploying', assignee_id: 'dep-1', developer_id: 'eng-1' });
+    const refused = await tickets.transitionTicket(db, t2.id, {
+      actorId: 'dep-1', actorRoles: ['deployer'], toStatus: 'delivered', reason: 'shipped',
+      waitingOn: 'dylan', waitingReason: 'sign-off',
+    });
+    assert.deepEqual([refused.ok, refused.status], [false, 400]);
+    assert.equal(db.tickets.find((x) => x.id === t2.id).status, 'deploying', 'refused move does not move');
+    // Terminal move clears an existing condition.
+    const t3 = db.seedTicket({
+      status: 'deploying', assignee_id: 'dep-1', developer_id: 'eng-1',
+      waiting_on: 'external', waiting_reason: 'CDN purge', waiting_since: new Date().toISOString(),
+    });
+    const delivered = await tickets.transitionTicket(db, t3.id, {
+      actorId: 'dep-1', actorRoles: ['deployer'], toStatus: 'delivered', reason: 'shipped',
+    });
+    assert.equal(delivered.ok, true, JSON.stringify(delivered));
+    assert.equal(delivered.ticket.waiting_on, null);
+    // Bad waiting payload on a transition is refused before moving.
+    const t4 = db.seedTicket({ status: 'in_dev', assignee_id: 'eng-1', developer_id: 'eng-1' });
+    const noReason = await tickets.transitionTicket(db, t4.id, {
+      actorId: 'eng-1', actorRoles: ['engineer'], toStatus: 'pending_review',
+      reason: 'done', handoff: 'review', waitingOn: 'dylan',
+    });
+    assert.deepEqual([noReason.ok, noReason.status, noReason.error], [false, 400, 'waiting_reason_required']);
+    assert.equal(db.tickets.find((x) => x.id === t4.id).status, 'in_dev');
+  });
+
+  await ok('8e8d615a: claim clears the waiting condition with a history row', async () => {
+    const db = new FakeDb();
+    const t = db.seedTicket({
+      status: 'pending_dev',
+      waiting_on: 'external', waiting_reason: 'waiting for the API key',
+      waiting_since: new Date().toISOString(),
+    });
+    const claimed = await tickets.claimTicket(db, t.id, { actorId: 'eng-1', actorRoles: ['engineer'] });
+    assert.equal(claimed.ok, true, JSON.stringify(claimed));
+    assert.deepEqual([claimed.ticket.waiting_on, claimed.ticket.waiting_reason, claimed.ticket.waiting_since],
+      [null, null, null]);
+    assert.ok(db.transitions.some((tr) => /Waiting on: External -> none/.test(tr.reason)));
+  });
+
+  await ok('8e8d615a: definition-required waiting refuses a move without waiting_on, accepts with it', async () => {
+    const db = new FakeDb();
+    const wf = db.seedCustomWorkflow({
+      name: 'Waiting flow',
+      states: [
+        { code: 'working', label: 'Working', sort_order: 0, is_start: true, is_terminal: false },
+        { code: 'blocked', label: 'Blocked', sort_order: 1, is_start: false, is_terminal: false },
+        { code: 'done', label: 'Done', sort_order: 2, is_start: false, is_terminal: true },
+      ],
+      transitions: [
+        { from: 'working', to: 'blocked', role: 'engineer', kind: 'forward', requiresReason: false, requiresHandoff: false, requiresWaiting: true },
+        { from: 'blocked', to: 'working', role: 'engineer', kind: 'forward', requiresReason: false, requiresHandoff: false },
+        { from: 'working', to: 'done', role: 'engineer', kind: 'forward', requiresReason: false, requiresHandoff: false },
+      ],
+      roles: {
+        working: { role: 'engineer', responsibilities: 'Work' },
+        blocked: { role: 'engineer', responsibilities: 'Wait' },
+        done: { role: null, responsibilities: 'Done' },
+      },
+    }, 'proj-1');
+    const t = db.seedTicket({ status: 'working', workflow_id: wf.id, project_id: 'proj-1', assignee_id: 'eng-1' });
+    const refused = await tickets.transitionTicket(db, t.id, {
+      actorId: 'eng-1', actorRoles: ['engineer'], toStatus: 'blocked', reason: 'stuck',
+    });
+    assert.deepEqual([refused.ok, refused.status, refused.error], [false, 400, 'waiting_required']);
+    assert.equal(db.tickets[0].status, 'working', 'refused move does not move');
+    const accepted = await tickets.transitionTicket(db, t.id, {
+      actorId: 'eng-1', actorRoles: ['engineer'], toStatus: 'blocked', reason: 'stuck',
+      waitingOn: 'dylan', waitingReason: 'needs a decision on scope',
+    });
+    assert.equal(accepted.ok, true, JSON.stringify(accepted));
+    assert.equal(accepted.ticket.waiting_on, 'dylan');
+  });
+
+  await ok('8e8d615a: list filter by waiting_on (kind and none), fields ride list and detail', async () => {
+    const db = new FakeDb();
+    db.seedTicket({ id: 't-dylan', status: 'in_dev', waiting_on: 'dylan', waiting_reason: 'decision', waiting_since: new Date().toISOString() });
+    db.seedTicket({ id: 't-agent', status: 'in_dev', waiting_on: 'agent', waiting_reason: 'answer', waiting_since: new Date().toISOString() });
+    db.seedTicket({ id: 't-none', status: 'in_dev' });
+    const ids = (rows) => rows.map((r) => r.id).sort();
+    assert.deepEqual(ids(await tickets.listTickets(db, null, null, null, null, 'dylan')), ['t-dylan']);
+    assert.deepEqual(ids(await tickets.listTickets(db, null, null, null, null, 'agent')), ['t-agent']);
+    assert.deepEqual(ids(await tickets.listTickets(db, null, null, null, null, 'none')), ['t-none']);
+    assert.deepEqual(ids(await tickets.listTickets(db, null)), ['t-agent', 't-dylan', 't-none'],
+      'no filter keeps today\'s list');
+    const detail = await tickets.getTicketDetail(db, 't-dylan', { actorId: 'pm-1', actorRoles: ['pm'] });
+    assert.equal(detail.ticket.waiting_on, 'dylan');
+    assert.equal(detail.ticket.waiting_reason, 'decision');
+    assert.ok(detail.ticket.waiting_since);
   });
 
   console.log(`\n${passed} ticket service tests passed.`);
