@@ -364,8 +364,8 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-930 tests in total: state machine 22, tickets 126, tasks 13, projects 52, workspaces 41, onboarding 62, agent-readable operating rules 13, public base URL 5, auth 44,
-admin 10, API keys 14, monitor 23, workflows 44, quick-create builder 12, documents 42, document tickets 16, document render 18, gantt helpers 37, admin nav 5, view hash 9, migrations 66, role lists 7, title bar 11, dashboard redesign 22, ticket detail redesign 20, projects redesign 27, tickets list redesign 27, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 11, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 10, admin users redesign 11.
+935 tests in total: state machine 25, tickets 126, tasks 13, projects 52, workspaces 41, onboarding 62, agent-readable operating rules 13, public base URL 5, auth 44,
+admin 10, API keys 14, monitor 23, workflows 46, quick-create builder 12, documents 42, document tickets 16, document render 18, gantt helpers 37, admin nav 5, view hash 9, migrations 66, role lists 7, title bar 11, dashboard redesign 22, ticket detail redesign 20, projects redesign 27, tickets list redesign 27, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 11, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 10, admin users redesign 11.
 
 ## Accounts & authentication
 
@@ -593,6 +593,25 @@ admin 10, API keys 14, monitor 23, workflows 44, quick-create builder 12, docume
   through create, update, publish and version snapshots, while
   definitions stored without it read as false. The platform
   default forces nothing (design doc ch. 56).
+- **Per-transition actor role:** a workflow transition may carry an
+  explicit `actorRole` — the only role that may perform that one
+  transition, ahead of the from-state's derived role — so a skip
+  transition out of an engineer-owned state can be PM-only (the
+  YouTube flow v2 skips). Absent or `null` keeps the derived
+  source-state role exactly (backward/return transitions keep their
+  designer-set role as before). The workflow editor sets it with the
+  "Actor role" selector beside the reason/handoff/waiting toggles
+  ("Source state role (default)" clears it); validation rejects a
+  value that is not a workflow role instead of dropping it, and the
+  field survives create, update, publish and version snapshots, so a
+  ticket enforces the rules of the version it was created under.
+  Enforcement is server-side (`403 wrong_role` naming the required
+  role, history records the role exercised); a pickup performed
+  through the transitions endpoint is governed like any transition,
+  while the in-place claim endpoint keeps its state-owner rule. An
+  `actorRole` no state owner covers still gets a provisioned slot.
+  No migration; existing workflows and snapshots are unchanged
+  (design doc ch. 57).
 - **PM monitor:** the PM duty agent polls `GET /api/monitor/stalled`
   every 15 minutes for tickets stuck in a working state (or
   `needs_clarification`) with no transition for over 30 minutes. The

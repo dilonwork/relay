@@ -1099,6 +1099,9 @@ export default function WorkflowsPanel({ projects, createRequest, onFormOpenChan
             A transition moves a ticket from one state to another. The role
             shown is the from-state&apos;s role (from the Roles table below)
             — the server derives it on save, so the two never drift apart.
+            The Actor role selector optionally restricts one transition to
+            a single role instead (for example a PM-only skip); leave it on
+            &quot;Source state role (default)&quot; for the derived role.
             Backward and Return transitions must require a reason; Cancel
             is built in for every workflow (PM, any non-terminal state,
             reason required) and is not listed here.
@@ -1110,6 +1113,7 @@ export default function WorkflowsPanel({ projects, createRequest, onFormOpenChan
                 <th>To</th>
                 <th>Kind</th>
                 <th>Role</th>
+                <th>Actor role</th>
                 <th>Reason required</th>
                 <th>Handoff required</th>
                 <th>Waiting required</th>
@@ -1159,6 +1163,20 @@ export default function WorkflowsPanel({ projects, createRequest, onFormOpenChan
                     </select>
                   </td>
                   <td data-label="Role">{ROLE_LABELS[formRoles[t.from]?.role || ''] || '—'}</td>
+                  <td data-label="Actor role">
+                    <select
+                      value={t.actorRole || ''}
+                      onChange={(e) => setTransitionField(i, { actorRole: e.target.value || null })}
+                      aria-label={`Transition ${i + 1} actor role`}
+                    >
+                      <option value="">Source state role (default)</option>
+                      {WORKFLOW_ROLES.map((r) => (
+                        <option key={r} value={r}>
+                          {ROLE_LABELS[r] || r}
+                        </option>
+                      ))}
+                    </select>
+                  </td>
                   <td>
                     <label className="mobile-toggle">
                       <input

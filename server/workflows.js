@@ -37,7 +37,11 @@
 // re-derives each transition's role from the roles map on save, so the
 // two can never drift apart — except a backward transition (kind
 // 'return' or 'backward'), whose role is set by the workflow designer
-// and kept as passed in (ticket a0767724). A backward transition
+// and kept as passed in (ticket a0767724). A transition may also carry
+// an explicit actorRole (ticket e9b1d134, ch. 57): the only role that
+// may perform that one transition, ahead of the derived role — a skip
+// transition out of an engineer-owned state can be PM-only. Absent or
+// null actorRole keeps the derived-role behavior exactly. A backward transition
 // (kind 'backward' or 'return') must require a reason. 'cancelled' is
 // the universal cancel target: it is terminal in every workflow even
 // when it is not listed among the workflow's states, and a listed
@@ -139,7 +143,10 @@ function normalizeWorkflow(row) {
 
 // The roles a workflow needs one agent each for: the distinct
 // non-null roles in its roles map, in the workflow's state order
-// (terminal states have role null and contribute nothing). Used by
+// (terminal states have role null and contribute nothing), plus any
+// per-transition actorRole (ticket e9b1d134) no state owner already
+// covers — that role must hold a slot assignment or the scoped gate
+// would refuse every actor for its transition. Used by
 // external project creation (one role agent per flow role, ticket
 // 0f26169c) and by the onboarding package. For the built-in flow that
 // is pm, leader, engineer, reviewer, tester, deployer — six roles; a
@@ -154,6 +161,10 @@ function flowRolesFromDefinition(definition) {
   for (const code of codes) {
     const entry = roles[code];
     const role = entry && typeof entry === 'object' ? entry.role : entry;
+    if (typeof role === 'string' && role && !seen.includes(role)) seen.push(role);
+  }
+  for (const t of definition.transitions || []) {
+    const role = t && t.actorRole;
     if (typeof role === 'string' && role && !seen.includes(role)) seen.push(role);
   }
   return seen;
@@ -289,7 +300,8 @@ function validateRolesMap(roles, states) {
 //   - roles covers exactly the states (see validateRolesMap).
 //   - transitions is a non-empty array; from/to are existing states;
 //     from != to; kind is one of the editable kinds; requiresReason
-//     and requiresHandoff are booleans; a backward/return transition
+//     and requiresHandoff are booleans; actorRole, when present and
+//     non-null, is a valid workflow role (ticket e9b1d134); a backward/return transition
 //     must require a reason; the role is a valid workflow role and
 //     equals the from-state's role in the roles map; no duplicate
 //     (from, to) pair.
@@ -350,6 +362,14 @@ function validateWorkflowDefinition({ states, transitions, roles }) {
     }
     if (!WORKFLOW_ROLES.includes(t.role)) {
       return fail(`transitions[${i}].role must be one of ${WORKFLOW_ROLES.join(', ')}.`);
+    }
+    // Per-transition actor role (ticket e9b1d134): optional, and null
+    // clears it back to the derived source-state role. When present
+    // it must name a workflow role — an invalid value fails here,
+    // never silently dropped by normalize, or the designer would
+    // believe a transition is restricted when it is not.
+    if (t.actorRole !== undefined && t.actorRole !== null && !WORKFLOW_ROLES.includes(t.actorRole)) {
+      return fail(`transitions[${i}].actorRole must be one of ${WORKFLOW_ROLES.join(', ')}.`);
     }
     // The transition's role is the role the flow was designed with.
     // It need not equal the roles map's role for the from-state: the
@@ -433,6 +453,11 @@ function normalizeDefinition({ states, transitions, roles }) {
     requiresWaiting: !!t.requiresWaiting,
     kind: t.kind,
     selfCheck: false,
+    // Ticket e9b1d134: preserve the explicit actor role. Absent or
+    // null stays absent in storage, so legacy definitions normalize
+    // byte-identically and clearing the selector restores the
+    // derived source-state role with no residue.
+    ...(t.actorRole ? { actorRole: t.actorRole } : {}),
   }));
   return { states: cleanStates, transitions: cleanTransitions };
 }

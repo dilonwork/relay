@@ -1400,6 +1400,107 @@ async function main() {
     assert.ok(panel.includes('Waiting required'), 'toggle labelled like its neighbours');
   });
 
+  await ok('e9b1d134: actorRole survives normalize, create, publish snapshot; clearing restores default', async () => {
+    const definition = (actorRole) => ({
+      roles: {
+        topic_selection: { role: 'engineer', responsibilities: 'Pick a topic' },
+        script: { role: 'engineer', responsibilities: 'Write the script' },
+        done: { role: null, responsibilities: 'Done' },
+      },
+      states: [
+        { code: 'topic_selection', label: 'Topic selection', sort_order: 0, is_start: true, is_terminal: false },
+        { code: 'script', label: 'Script', sort_order: 1, is_start: false, is_terminal: false },
+        { code: 'done', label: 'Done', sort_order: 2, is_start: false, is_terminal: true },
+      ],
+      transitions: [
+        { from: 'topic_selection', to: 'script', role: 'engineer', kind: 'forward', requiresReason: true, requiresHandoff: false, ...(actorRole === undefined ? {} : { actorRole }) },
+        { from: 'script', to: 'done', role: 'engineer', kind: 'forward', requiresReason: false, requiresHandoff: false },
+      ],
+    });
+    // Normalize: a set actorRole is preserved; absent/null stay absent
+    // in storage so legacy definitions normalize byte-identically.
+    assert.equal(workflows.normalizeDefinition(definition('pm')).transitions[0].actorRole, 'pm');
+    for (const cleared of [undefined, null]) {
+      const clean = workflows.normalizeDefinition(definition(cleared));
+      assert.ok(!('actorRole' in clean.transitions[0]), `actorRole ${cleared} omitted from storage`);
+      assert.equal(clean.transitions[0].role, 'engineer', 'derived source-state role stands');
+    }
+    // Validation: a valid workflow role (story_editor included)
+    // passes; anything else fails cleanly, never silently dropped.
+    assert.equal(workflows.validateWorkflowDefinition(definition('story_editor')).ok, true);
+    assert.equal(workflows.validateWorkflowDefinition(definition(null)).ok, true);
+    for (const bad of ['superuser', '', 42]) {
+      const check = workflows.validateWorkflowDefinition(definition(bad));
+      assert.equal(check.ok, false, `actorRole ${JSON.stringify(bad)} rejected`);
+      assert.match(check.message, /actorRole must be one of/);
+    }
+    // Create persists it and publishes it in version 1.
+    const db = new FakeDb();
+    const created = await workflows.createWorkflow(db, { ...ADMIN, name: 'Actor role flow', ...definition('pm') });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    assert.equal(created.workflow.transitions[0].actorRole, 'pm', 'create persists actorRole');
+    assert.equal(db.workflowVersions[0].definition.transitions[0].actorRole, 'pm',
+      'publish snapshot carries actorRole');
+    // An actorRole no state owner covers still needs a slot.
+    assert.deepEqual(workflows.flowRolesFromDefinition(db.workflowVersions[0].definition), ['engineer', 'pm']);
+    // Clearing it on update removes it from storage and the v2 snapshot.
+    const updated = await workflows.updateWorkflow(db, created.workflow.id, { ...ADMIN, ...definition(null) });
+    assert.equal(updated.ok, true, JSON.stringify(updated));
+    assert.ok(!('actorRole' in updated.workflow.transitions[0]), 'clearing removes actorRole');
+    const v2 = db.workflowVersions.find((v) => v.version === 2);
+    assert.ok(!('actorRole' in v2.definition.transitions[0]), 'v2 snapshot carries the clear');
+    // Editor selector present and bound (source assertion).
+    const panel = fs.readFileSync(path.join(__dirname, '..', 'src', 'WorkflowsPanel.tsx'), 'utf8');
+    assert.ok(panel.includes('value={t.actorRole || \'\'}'), 'selector shows actorRole, absent = default');
+    assert.ok(panel.includes('setTransitionField(i, { actorRole: e.target.value || null })'),
+      'selector writes actorRole, default clears it');
+    assert.ok(panel.includes('Source state role (default)'), 'default option labelled');
+    assert.ok(panel.includes('<th>Actor role</th>'), 'selector column beside the toggles');
+  });
+
+  await ok('e9b1d134: in-flight ticket keeps its snapshot actorRole rules after a new version', async () => {
+    const definition = (actorRole) => ({
+      roles: {
+        working: { role: 'engineer', responsibilities: 'Work' },
+        done: { role: null, responsibilities: 'Done' },
+      },
+      states: [
+        { code: 'working', label: 'Working', sort_order: 0, is_start: true, is_terminal: false },
+        { code: 'done', label: 'Done', sort_order: 1, is_start: false, is_terminal: true },
+      ],
+      transitions: [
+        { from: 'working', to: 'done', role: 'engineer', kind: 'forward', requiresReason: false, requiresHandoff: false, ...(actorRole === undefined ? {} : { actorRole }) },
+      ],
+    });
+    const db = new FakeDb();
+    const created = await workflows.createWorkflow(db, { ...ADMIN, name: 'Snapshot actor role', ...definition(undefined) });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    const v1 = db.workflowVersions.find((v) => v.version === 1);
+    const updated = await workflows.updateWorkflow(db, created.workflow.id, { ...ADMIN, ...definition('pm') });
+    assert.equal(updated.ok, true, JSON.stringify(updated));
+    // Ticket created under v1 resolves the v1 definition: no
+    // actorRole, the engineer still moves it.
+    const pinned = await workflows.definitionForTicket(db, {
+      workflow_id: created.workflow.id, workflow_version_id: v1.id,
+    });
+    assert.ok(!('actorRole' in pinned.definition.transitions[0]), 'v1 snapshot has no actorRole');
+    const legacy = sm.validateTransitionFor(pinned.definition, {
+      ticket: { status: 'working', developer_id: null }, actorId: 'eng-1',
+      actorRoles: ['engineer'], toStatus: 'done',
+    });
+    assert.equal(legacy.ok, true, 'in-flight ticket unaffected by the new version');
+    // A ticket on the live (v2) definition is PM-only for that move.
+    const live = await workflows.definitionForTicket(db, { workflow_id: created.workflow.id });
+    assert.equal(live.definition.transitions[0].actorRole, 'pm');
+    const refused = sm.validateTransitionFor(live.definition, {
+      ticket: { status: 'working', developer_id: null }, actorId: 'eng-1',
+      actorRoles: ['engineer'], toStatus: 'done',
+    });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.error, 'wrong_role');
+  });
+
+
   console.log(`\n${passed} workflow service tests passed.`);
 }
 

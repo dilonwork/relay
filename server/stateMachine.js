@@ -245,7 +245,18 @@ function checkProjectScope(ticket, actorRoles, assignedProjectId) {
 // comparing against the definition's own map would mistake a custom
 // workflow's override for an intrinsic role (see the 'workflow
 // override' test in stateMachine.test.js).
+// Per-transition actor role (ticket e9b1d134, design doc ch. 57): a
+// transition may carry an explicit actorRole — the only role that may
+// perform that one transition, whatever the from-state's owner is.
+// It wins over both the derived/stored role and the roles-map
+// override, so a skip transition out of an engineer-owned state can
+// be PM-only. Absent or null actorRole is the legacy behavior above,
+// byte for byte. A present-but-unknown actorRole fails closed: no
+// account holds it, so the attempt is refused naming it (definition
+// validation rejects such a value at authoring time; this covers a
+// hand-edited stored definition).
 function effectiveTransitionRole(rule, mapRole) {
+  if (rule.actorRole) return rule.actorRole;
   if (!mapRole || !ROLES.includes(mapRole)) return rule.role;
   if (rule.role !== BUILTIN_DEFINITION.roles[rule.from]) return rule.role;
   return mapRole;
@@ -264,7 +275,12 @@ function effectiveTransitionRole(rule, mapRole) {
 // the history row records the role actually exercised — except for a
 // transition performed by a different role than the state's owner,
 // which keeps its own role (ticket a0767724: the Leader's return from
-// pending_dev is not rewritten to the map's engineer). Cancel stays
+// pending_dev is not rewritten to the map's engineer). A transition
+// carrying an explicit actorRole (ticket e9b1d134) requires that role
+// alone, ahead of both the stored role and the override; this covers
+// a pickup performed through the transitions endpoint, while the
+// in-place claim endpoint keeps its state-owner rule (ch. 57).
+// Cancel stays
 // PM-only and ignores overrides. Missing-content failures
 // (reason_required, handoff_required) are validation errors, not
 // authorization failures: the caller distinguishes them by error code,
@@ -347,7 +363,9 @@ function validateTransition(opts) {
 // targets; the server re-validates.
 // `roleOverrides` is the active workflow's roles map (design doc
 // ch. 14): the role required for a transition out of the current state
-// is the override's role when it names a valid workflow role.
+// is the override's role when it names a valid workflow role — unless
+// the transition carries an explicit actorRole (ticket e9b1d134),
+// which is then the only role offered the move.
 function allowedTransitionsFor(definition, ticket, actorRole, roleOverrides) {
   if (!ROLES.includes(actorRole) || isTerminalFor(definition, ticket.status)) return [];
   const override = roleOverrides && roleOverrides[ticket.status];
