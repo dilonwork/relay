@@ -18,9 +18,11 @@ audit rules and the data model.
 ## Screenshots
 
 The screenshots below are light-theme captures taken from the live
-app (production build). The ticket list and Gantt shots were
-recaptured 2026-12-13 and match main; the other five are from
-2026-12-10. Recapturing them in both themes is deferred; see
+app (production build). The ticket list and ticket detail shots
+were recaptured 2026-12-17 and show the waiting-condition badge
+and set/clear control (ticket 8e8d615a); the Gantt shot is from
+2026-12-13 and the other four are from 2026-12-10. Recapturing
+them in both themes is deferred; see
 [screenshots/README.md](screenshots/README.md) for the capture list.
 
 ![Dashboard — project overview](screenshots/dashboard.png)
@@ -1282,7 +1284,8 @@ log records the role actually exercised.
 | `GET` | `/api/meta/transitions` | Legal transition table (source of truth for the UI); `?workflow_id=` returns that workflow's table instead of the built-in one |
 | `POST` | `/api/tickets` | Create a ticket (PM role required; optional `project_id` and `workflow_id`, defaulting to the built-in flow; optional `depends_on` (UUID[] — ticket ids this ticket depends on) and `files` (TEXT[] — repo-relative paths this ticket will touch); entries are trimmed and de-duplicated, a non-UUID dependency or an empty file string is 400; both default to empty, so existing tickets carry no constraint) |
 | `PATCH` | `/api/tickets/:id/plan` | Set or adjust a ticket's plan after creation (leader only; the ticket must exist and not be terminal — a terminal ticket's plan is history; a field left out keeps its current value, null clears it; no transition row is written, since this is not a state change; verified to work on an `in_dev` ticket as well, ticket a0767724) |
-| `GET` | `/api/tickets?status=<state>&project_id=<id\|none>` | List tickets, optionally filtered by state and project; `status=__terminal__` lists Done (any terminal state of each ticket's pinned workflow, ticket 9d47da27) and unions with plain states; every row carries `is_terminal`; an assigned caller only sees their project's tickets |
+| `GET` | `/api/tickets?status=<state>&project_id=<id\|none>&waiting_on=<agent\|dylan\|external\|none>` | List tickets, optionally filtered by state, project and waiting condition; `status=__terminal__` lists Done (any terminal state of each ticket's pinned workflow, ticket 9d47da27) and unions with plain states; `waiting_on=none` lists tickets with no waiting condition (ticket 8e8d615a); every row carries `is_terminal` and the `waiting_on`/`waiting_reason`/`waiting_since` fields; an assigned caller only sees their project's tickets |
+| `PATCH` | `/api/tickets/:id/waiting` | Set or clear a ticket's waiting condition (`{ waiting_on, reason }` with `waiting_on` one of `agent`/`dylan`/`external` and a required reason, or `waiting_on: null` to clear; ticket 8e8d615a); authorized for the assignee, the role owning the current state, the PM and the Leader, with the Workspace 404 for tickets the caller cannot see; every set/change/clear writes a history row with `result: 'waiting'` (audit, not a move — the stall monitor's clock ignores it); re-setting the identical condition is a no-op |
 | `GET` | `/api/tickets/:id` | One ticket with its full transition history; reading another project's ticket is rejected 403 `out_of_scope` for an assigned caller |
 | `GET` | `/api/tickets/:id/transitions` | Transition history of one ticket; same scope check as the detail |
 | `POST` | `/api/tickets/:id/transitions` | Transition a ticket (`to_status`, `reason`, `handoff`, `artifacts`); a transition on another project's ticket is rejected 403 `out_of_scope` for an assigned caller; a move into a terminal state is rejected 409 `tasks_incomplete` while any Task of the ticket is still open (the message names the open Tasks; moving to `cancelled` stays allowed) |
