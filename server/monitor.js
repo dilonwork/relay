@@ -11,6 +11,10 @@
 // latest *applied* row in ticket_transitions, not tickets.updated_at:
 // moving a ticket to a project also bumps updated_at, and a rejected
 // attempt does not move the ticket, so neither resets the clock.
+// Waiting-condition rows (result 'waiting', ticket 8e8d615a) are
+// excluded the same way: declaring, changing or clearing who a
+// ticket waits for is not progress, so it neither delays stall
+// surfacing nor resets the reminder episode.
 //
 // One row per ticket in monitor_reminders, keyed by the stalled
 // episode: the id of the latest applied transition. When the ticket

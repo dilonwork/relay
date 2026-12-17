@@ -75,6 +75,7 @@ Tickets carry project development work through a pipeline: the PM creates a requ
 53. One Done Colour for Every Terminal Status Badge
 54. Non-Standard Ports Behind Nginx Paths; 443 the Single Entry
 55. Manage Key Is a Platform Operation: Session-Only Key Management
+56. Ticket Waiting Condition: waiting_on
 - Appendix A State Code Reference
 - Appendix B Ticket Lifecycle Example
 
@@ -3872,10 +3873,15 @@ owner about tickets nobody can move, and Dylan has no list of
   terminal tickets never carry one, and setting one on the move
   into a terminal state is refused (400) rather than
   stored-then-cleared.
-- Every set/change/clear writes a same-status applied history row
-  (actor, old → new, reason) in the same transaction. Clearing an
-  already-clear ticket is a no-op with no row. Refusals write no
-  row, like every other refusal (ch. 7).
+- Every set/change/clear writes a same-status history row
+  (actor, old → new, reason) in the same transaction, with
+  `result = 'waiting'` (migration 046) — audit, not a move, so
+  the stall monitor's applied-only clock and reminder episode
+  ignore it exactly like a `rejected` row. Clearing an
+  already-clear ticket is a no-op with no row, and re-setting
+  the identical condition (same `waiting_on`, same reason) is
+  likewise a no-op that keeps the original `waiting_since`.
+  Refusals write no row, like every other refusal (ch. 7).
 
 ### Definition-driven requirement (flow v2 contract)
 
@@ -3900,7 +3906,12 @@ reminding an agent only creates noise. `agent`/`external` waits
 surface after the existing 30-minute threshold, labelled with
 `waiting_on`, `waiting_reason`, `waiting_since` and
 `waiting_minutes` so the PM's reminder names the blocker. NULL
-keeps today's behavior exactly.
+keeps today's behavior exactly. The 30 minutes run from the
+latest applied transition: declaring, changing or clearing a
+wait never resets the clock or the reminder episode, so a ticket
+29 minutes into a working state still surfaces one minute later
+even if a wait is declared in between, and repeated re-declaring
+cannot suppress it.
 
 ### API and GUI
 
@@ -3920,10 +3931,16 @@ so dark mode stays dark; the panel wraps for mobile.
 Migration 040 adds the three nullable columns (existing rows stay
 NULL — no backfill), the enum CHECK (guarded add, the
 011/014/016/017 convention), and a partial index for the filter.
-`tickets.test.js` covers set/change/clear history, reason-required
-and enum/cap refusals, the authorization matrix, cross-Workspace
-404 parity, transition/claim/terminal clearing, the
-definition-required refusal, and the list filter;
-`monitor.test.js` covers the Dylan exemption, agent/external
-labelling, NULL unchanged, and the ack refusal;
-`migrations.test.js` pins the 040 SQL statically.
+Migration 046 widens the `ticket_transitions.result` CHECK with
+`'waiting'` (002 updated in place; waiting rows written before
+046 stay `applied` — the table is append-only — and age out at
+the ticket's next real transition). `tickets.test.js` covers
+set/change/clear history, reason-required and enum/cap refusals,
+the authorization matrix, cross-Workspace 404 parity,
+transition/claim/terminal clearing, the definition-required
+refusal, and the list filter; `monitor.test.js` covers the Dylan
+exemption, agent/external labelling, NULL unchanged, the ack
+refusal, and — through the real `updateTicketWaiting` path — that
+declaring or clearing a wait neither delays stall surfacing nor
+resets the reminder episode; `migrations.test.js` pins the 040
+and 046 SQL statically.

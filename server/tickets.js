@@ -157,15 +157,25 @@ function waitingLabel(value) {
 }
 
 // Write the waiting fields and their history row together. The
-// history row is a same-status applied row (the claim precedent):
-// from_status = to_status = the ticket's status at the time, and
-// the reason names the old and new values plus the waiting reason,
-// so the audit trail answers who set it, what changed, and why.
-// Clearing an already-clear ticket writes nothing — no change, no
-// row. Returns the updated ticket row, or the ticket unchanged.
+// history row is a same-status row with result 'waiting'
+// (migration 046): from_status = to_status = the ticket's status
+// at the time, and the reason names the old and new values plus
+// the waiting reason, so the audit trail answers who set it, what
+// changed, and why. It is deliberately not 'applied': the stall
+// monitor's clock and reminder episode key on the latest applied
+// row, and declaring or clearing a wait is not progress on the
+// ticket — as an applied row it reset both, so re-declaring a
+// wait could suppress stall surfacing indefinitely (ticket
+// 8e8d615a review). Clearing an already-clear ticket writes
+// nothing, and re-setting the identical condition (same
+// waiting_on, same reason) is likewise a no-op: no row, and
+// waiting_since keeps the original stamp, so duration stays
+// honest. Returns the updated ticket row, or the ticket unchanged.
 async function applyWaiting(client, ticket, next, { actorId, actorRole, status }) {
   const oldOn = ticket.waiting_on || null;
   if (!next.waiting_on && !oldOn) return ticket;
+  if (next.waiting_on && next.waiting_on === oldOn
+    && next.waiting_reason === (ticket.waiting_reason || null)) return ticket;
   const { rows } = await client.query(
     `UPDATE tickets SET waiting_on = $1, waiting_reason = $2,
        waiting_since = $3, updated_at = CURRENT_TIMESTAMP
@@ -178,7 +188,7 @@ async function applyWaiting(client, ticket, next, { actorId, actorRole, status }
   const atStatus = status || ticket.status;
   await client.query(
     `INSERT INTO ticket_transitions (ticket_id, actor_id, actor_role, from_status, to_status, reason, handoff, artifacts, result)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'applied') RETURNING *`,
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'waiting') RETURNING *`,
     [ticket.id, actorId, actorRole, atStatus, atStatus, reasonText, '', JSON.stringify([])]
   );
   return rows[0] || ticket;

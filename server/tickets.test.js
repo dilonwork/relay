@@ -339,7 +339,8 @@ class FakeDb {
         reason: isCreation ? params[4] : params[5],
         handoff: isCreation ? params[5] : params[6],
         artifacts: JSON.parse(isCreation ? params[6] : params[7]),
-        result: sql.includes("'rejected'") ? 'rejected' : 'applied',
+        result: sql.includes("'rejected'") ? 'rejected'
+          : sql.includes("'waiting'") ? 'waiting' : 'applied',
         created_at: new Date().toISOString(),
       };
       this.transitions.push(tr);
@@ -4157,6 +4158,17 @@ async function main() {
     assert.equal(set.ticket.waiting_on, 'dylan');
     assert.equal(set.ticket.waiting_reason, 'Needs the budget decision');
     assert.ok(set.ticket.waiting_since, 'waiting_since is stamped on set');
+    // Re-setting the identical condition is a no-op: no history
+    // row, and waiting_since keeps the original stamp (a refresh
+    // would let repeated re-declaring hide how long the wait has
+    // really run — ticket 8e8d615a review).
+    const reset = await tickets.updateTicketWaiting(db, t.id, {
+      actorId: 'eng-1', actorRoles: ['engineer'], waitingOn: 'dylan', reason: 'Needs the budget decision',
+    });
+    assert.equal(reset.ok, true, JSON.stringify(reset));
+    assert.equal(reset.ticket.waiting_since, set.ticket.waiting_since);
+    assert.equal(db.transitions.filter((tr) => tr.ticket_id === t.id).length, 1,
+      'identical re-set writes no history row');
     const changed = await tickets.updateTicketWaiting(db, t.id, {
       actorId: 'pm-1', actorRoles: ['pm'], waitingOn: 'external', reason: 'Vendor ticket 42',
     });
@@ -4175,7 +4187,10 @@ async function main() {
     assert.equal(history[0].actor_id, 'eng-1');
     assert.match(history[1].reason, /Waiting on: Dylan -> External: Vendor ticket 42/);
     assert.match(history[2].reason, /Waiting on: External -> none \(cleared\)/);
-    assert.ok(history.every((tr) => tr.from_status === 'in_dev' && tr.to_status === 'in_dev' && tr.result === 'applied'));
+    // result 'waiting', not 'applied': the stall monitor's clock
+    // and reminder episode key on the latest applied row, and a
+    // waiting declaration must reset neither (migration 046).
+    assert.ok(history.every((tr) => tr.from_status === 'in_dev' && tr.to_status === 'in_dev' && tr.result === 'waiting'));
     // Clearing an already-clear ticket is a no-op with no row.
     const again = await tickets.updateTicketWaiting(db, t.id, {
       actorId: 'pm-1', actorRoles: ['pm'], waitingOn: null,
