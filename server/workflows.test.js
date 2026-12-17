@@ -640,6 +640,56 @@ async function main() {
     assert.equal(allowed.workflow.project_id, 'proj-2');
   });
 
+  await ok('89ca5517: a chosen workflow edits in place; only an actual move is refused', async () => {
+    const db = new FakeDb();
+    const created = await workflows.createWorkflow(db, { ...ADMIN, name: 'A', projectId: 'proj-1', roles: workflows.BUILTIN_WORKFLOW_ROLES });
+    const id = created.workflow.id;
+    await workflows.setActiveWorkflow(db, { ...ADMIN, projectId: 'proj-1', workflowId: id });
+    const editedStates = created.workflow.states.map((s, i) => (i === 0 ? { ...s, label: 'Requirement v2' } : s));
+    // The editor payload before the fix: same project_id sent with a
+    // definition edit. It must succeed and publish a new version.
+    const sameProject = await workflows.updateWorkflow(db, id, {
+      ...ADMIN, name: 'A', projectId: 'proj-1', states: editedStates,
+    });
+    assert.equal(sameProject.ok, true, JSON.stringify(sameProject));
+    assert.equal(sameProject.workflow.project_id, 'proj-1');
+    assert.equal(sameProject.workflow.states[0].label, 'Requirement v2');
+    assert.ok(db.workflowVersions.some((v) => v.version === 2), 'definition edit publishes version 2');
+    // Omitting project_id (the live workaround) keeps working.
+    const omitted = await workflows.updateWorkflow(db, id, { ...ADMIN, name: 'A2' });
+    assert.equal(omitted.ok, true, JSON.stringify(omitted));
+    assert.equal(omitted.workflow.project_id, 'proj-1');
+    // An actual move of the chosen workflow is still refused,
+    // including a move to Global.
+    for (const target of ['proj-2', null, '']) {
+      const moved = await workflows.updateWorkflow(db, id, { ...ADMIN, projectId: target });
+      assert.equal(moved.ok, false, `move to ${JSON.stringify(target)} refused`);
+      assert.equal(moved.status, 400);
+      assert.equal(moved.error, 'workflow_in_use');
+    }
+    assert.equal(db.workflows.find((w) => w.id === id).project_id, 'proj-1');
+    // null/'' equivalence: a chosen Global workflow edited with
+    // projectId '' or null is not a move and succeeds.
+    const global = await workflows.createWorkflow(db, { ...ADMIN, name: 'G', projectId: null, roles: workflows.BUILTIN_WORKFLOW_ROLES });
+    await workflows.setActiveWorkflow(db, { ...ADMIN, projectId: 'proj-2', workflowId: global.workflow.id });
+    for (const same of ['', null]) {
+      const edited = await workflows.updateWorkflow(db, global.workflow.id, {
+        ...ADMIN, name: `G${same === '' ? '1' : '2'}`, projectId: same,
+      });
+      assert.equal(edited.ok, true, JSON.stringify(edited));
+      assert.equal(edited.workflow.project_id, null);
+    }
+    // Editor source: update omits unchanged project_id, and a failed
+    // save keeps the form open with the error beside Save.
+    const panel = fs.readFileSync(path.join(__dirname, '..', 'src', 'WorkflowsPanel.tsx'), 'utf8');
+    assert.ok(panel.includes('formProjectId !== loadedProjectId'), 'unchanged project_id omitted on update');
+    assert.ok(panel.includes('setLoadedProjectId(w.project_id'), 'loaded project tracked on open');
+    const catchBlock = panel.slice(panel.indexOf('} catch (err) {', panel.indexOf('async function handleSubmit')));
+    assert.ok(!catchBlock.slice(0, catchBlock.indexOf('} finally')).includes('setFormOpen(false)'),
+      'failed save keeps the form open with edits intact');
+    assert.ok(panel.includes('className="banner error" role="alert"'), 'save error is a visible alert in the form');
+  });
+
   await ok('set active: a project chooses its workflow; Global workflows work too; null clears it', async () => {
     const db = new FakeDb();
     db.seedGlobalFlow();

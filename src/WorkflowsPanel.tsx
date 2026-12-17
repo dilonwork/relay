@@ -84,6 +84,11 @@ export default function WorkflowsPanel({ projects, createRequest, onFormOpenChan
   const [editingId, setEditingId] = useState<string | null>(null);
   const [formName, setFormName] = useState('');
   const [formProjectId, setFormProjectId] = useState('');
+  // The project the edited workflow was loaded with ('' = Global).
+  // On update, project_id is sent only when the operator actually
+  // changed the selection (ticket 89ca5517): always sending it made
+  // every save of a project's chosen workflow look like a move.
+  const [loadedProjectId, setLoadedProjectId] = useState('');
   const [formStates, setFormStates] = useState<WorkflowState[]>([]);
   const [formTransitions, setFormTransitions] = useState<WorkflowTransition[]>([]);
   const [formRoles, setFormRoles] = useState<RolesMap>(emptyRoles());
@@ -365,6 +370,7 @@ export default function WorkflowsPanel({ projects, createRequest, onFormOpenChan
     setEditingId(w.id);
     setFormName(w.name);
     setFormProjectId(w.project_id || '');
+    setLoadedProjectId(w.project_id || '');
     setFormStates(clone(w.states || []).sort((a, b) => a.sort_order - b.sort_order));
     setFormTransitions(clone(w.transitions || []));
     setFormRoles(clone(w.roles || {}));
@@ -531,9 +537,14 @@ export default function WorkflowsPanel({ projects, createRequest, onFormOpenChan
     setBusy(true);
     try {
       if (editingId) {
+        // Omit project_id when unchanged (ticket 89ca5517): sending
+        // the loaded value made the server treat the save as a move
+        // and reject edits to a project's chosen workflow.
         const updated = await api.updateWorkflow(editingId, {
           name: formName,
-          project_id: formProjectId || null,
+          ...(formProjectId !== loadedProjectId
+            ? { project_id: formProjectId || null }
+            : {}),
           roles: formRoles,
           states,
           transitions,
@@ -553,6 +564,10 @@ export default function WorkflowsPanel({ projects, createRequest, onFormOpenChan
       setFormOpen(false);
       await load();
     } catch (err) {
+      // A failed save must look failed (ticket 89ca5517): the form
+      // stays open with the operator's edits intact, no success
+      // notice is shown, and the error renders in the form (top
+      // banner and beside the Save button).
       setFormError(err instanceof Error ? err.message : 'Failed to save workflow.');
     } finally {
       setBusy(false);
@@ -778,7 +793,7 @@ export default function WorkflowsPanel({ projects, createRequest, onFormOpenChan
               ))}
             </div>
           )}
-          {formError && <div className="banner error">{formError}</div>}
+          {formError && <div className="banner error" role="alert">{formError}</div>}
           {notice && <div className="banner notice">{notice}</div>}
           <h3 className="section" id="workflow-section-basics">
             Basics
@@ -1250,6 +1265,10 @@ export default function WorkflowsPanel({ projects, createRequest, onFormOpenChan
               display: contents on desktop (no layout change) and a sticky
               bottom bar below 700 px, so Save stays reachable without
               scrolling back down the form. */}
+          {/* Save failures also render here, just above Save, where
+              the operator is looking when they click it (ticket
+              89ca5517) — the top-of-form banner alone is easy to miss. */}
+          {formError && <div className="banner error" role="alert">{formError}</div>}
           <div className="editor-actions">
             <button className="primary" type="submit" disabled={busy}>
               {editingId ? 'Save changes' : 'Create workflow'}

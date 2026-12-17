@@ -643,12 +643,16 @@ async function getWorkflow(db, id, { assignedProjectId, actor } = {}) {
   return { ok: true, status: 200, workflow: normalizeWorkflow(row) };
 }
 
-// Update a workflow's name, definition, or project. Passing
-// projectId moves the workflow to another project (or to Global with
-// null); omitting it leaves the project unchanged. A workflow that
-// is a project's chosen workflow cannot be moved: change that
-// project's workflow first, or the project would be left pointing at
-// a workflow that belongs to another project.
+// Update a workflow's name, definition, or project. Passing a
+// projectId that differs from the workflow's current project moves
+// it to another project (or to Global with null); omitting it — or
+// passing the current value (null and '' are equivalent) — leaves
+// the project unchanged and is not a move (ticket 89ca5517: the
+// editor always sent project_id, so a chosen workflow could never
+// be edited in place). A workflow that is a project's chosen
+// workflow cannot actually be moved: change that project's
+// workflow first, or the project would be left pointing at a
+// workflow that belongs to another project.
 async function updateWorkflow(db, id, { actorId, actorRoles, name, projectId, roles, states, transitions, assignedProjectId, actor } = {}) {
   if (!requireAdmin(actorRoles)) {
     return { ok: false, status: 403, error: 'wrong_role', message: 'Only an Admin may update a workflow.' };
@@ -667,7 +671,11 @@ async function updateWorkflow(db, id, { actorId, actorRoles, name, projectId, ro
     return { ok: false, status: 403, error: 'out_of_scope', message: 'This workflow belongs to a different project than the one you are assigned to.' };
   }
   const moveTo = projectId === undefined ? undefined : cleanProjectId(projectId);
-  if (moveTo !== undefined) {
+  // Only an actual change of project is a move (ticket 89ca5517):
+  // a same-value project_id is a no-op field, so definition edits
+  // to a project's chosen workflow proceed and publish as usual.
+  const isMove = moveTo !== undefined && moveTo !== cleanProjectId(row.project_id);
+  if (isMove) {
     // Workspace enforcement (ticket fdc8d948, S2; move path closed
     // in the S3 fix, ticket 0dec4b81): moving a workflow into a
     // Project requires membership in one of its Workspaces, like
