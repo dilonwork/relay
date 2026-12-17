@@ -68,11 +68,11 @@ function mobileBlock(css) {
 
   await ok('toggle cells wrap the input in a labelled mobile-toggle', () => {
     const src = readSrc('WorkflowsPanel.tsx');
-    for (const text of ['Start', 'Terminal', 'Reason required', 'Handoff required']) {
+    for (const text of ['Start', 'Terminal', 'Reason required', 'Handoff required', 'Waiting required']) {
       assert.match(src, new RegExp(`<span>${text}</span>`), `a toggle label must read "${text}"`);
     }
     const wraps = (src.match(/<label className="mobile-toggle">/g) || []).length;
-    assert.equal(wraps, 4, `expected 4 toggle labels (start, terminal, reason, handoff), found ${wraps}`);
+    assert.equal(wraps, 5, `expected 5 toggle labels (start, terminal, reason, handoff, waiting), found ${wraps}`);
   });
 
   await ok('Save/Cancel are wrapped in the editor-actions sticky bar hook', () => {

@@ -3894,9 +3894,15 @@ until a definition opts in. This is the hook flow v2 uses for
 states like "waiting for Dylan's approval": the definition marks
 the entering transition, and the agent cannot enter the state
 without declaring who it waits for and why. Authoring support
-(workflow editor + definition normalization preserving the flag)
-is flow v2's to add; the enforcement reads the stored definition,
-so a definition carrying the flag is honored today.
+landed with ticket 2678b0e6: the workflow editor carries a
+"Waiting required" toggle beside the reason/handoff toggles, and
+`normalizeDefinition` preserves `requiresWaiting` as a strict
+boolean on every path that normalizes (create, update, publish,
+version snapshot), so a published snapshot carries the flag and
+tickets created under it enforce it. Definitions and snapshots
+stored without the flag read as false; validation accepts the
+flag only as a boolean when present. The built-in Default
+definition marks no transition.
 
 ### Stall monitor
 

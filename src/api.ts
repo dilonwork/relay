@@ -142,6 +142,9 @@ export interface WorkflowTransition {
   role: string;
   requiresReason: boolean;
   requiresHandoff: boolean;
+  // Ticket 2678b0e6: optional — definitions stored before the flag
+  // existed omit it and read as false.
+  requiresWaiting?: boolean;
   kind: string;
   selfCheck: boolean;
 }

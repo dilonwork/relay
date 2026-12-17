@@ -339,6 +339,12 @@ function validateWorkflowDefinition({ states, transitions, roles }) {
     if (typeof t.requiresReason !== 'boolean' || typeof t.requiresHandoff !== 'boolean') {
       return fail(`transitions[${i}].requiresReason and requiresHandoff must be booleans.`);
     }
+    // requiresWaiting (ticket 2678b0e6) is optional for backward
+    // compatibility with definitions stored before it existed, but
+    // when present it must be a boolean.
+    if (t.requiresWaiting !== undefined && typeof t.requiresWaiting !== 'boolean') {
+      return fail(`transitions[${i}].requiresWaiting must be a boolean.`);
+    }
     if ((t.kind === 'backward' || t.kind === 'return') && !t.requiresReason) {
       return fail(`transitions[${i}] is a ${t.kind} transition, so it must require a reason.`);
     }
@@ -421,6 +427,10 @@ function normalizeDefinition({ states, transitions, roles }) {
     role: (t.kind === 'return' || t.kind === 'backward') ? t.role : roles[t.from].role,
     requiresReason: !!t.requiresReason,
     requiresHandoff: !!t.requiresHandoff,
+    // Ticket 2678b0e6: preserve the waiting requirement (ticket
+    // 8e8d615a enforcement reads it from the stored definition);
+    // absent on legacy definitions reads as false.
+    requiresWaiting: !!t.requiresWaiting,
     kind: t.kind,
     selfCheck: false,
   }));

@@ -4392,6 +4392,57 @@ async function main() {
     assert.equal(accepted.ticket.waiting_on, 'dylan');
   });
 
+  await ok('2678b0e6: published snapshot enforces requiresWaiting; legacy definition without flag enforces nothing', async () => {
+    const db = new FakeDb();
+    const definition = {
+      name: 'Snapshot waiting flow',
+      states: [
+        { code: 'working', label: 'Working', sort_order: 0, is_start: true, is_terminal: false },
+        { code: 'blocked', label: 'Blocked', sort_order: 1, is_start: false, is_terminal: false },
+        { code: 'done', label: 'Done', sort_order: 2, is_start: false, is_terminal: true },
+      ],
+      transitions: [
+        { from: 'working', to: 'blocked', role: 'engineer', kind: 'forward', requiresReason: false, requiresHandoff: false, requiresWaiting: true },
+        { from: 'blocked', to: 'working', role: 'engineer', kind: 'forward', requiresReason: false, requiresHandoff: false },
+        { from: 'working', to: 'done', role: 'engineer', kind: 'forward', requiresReason: false, requiresHandoff: false },
+      ],
+      roles: {
+        working: { role: 'engineer', responsibilities: 'Work' },
+        blocked: { role: 'engineer', responsibilities: 'Wait' },
+        done: { role: null, responsibilities: 'Done' },
+      },
+    };
+    const wf = db.seedCustomWorkflow(definition, 'proj-1');
+    // The ticket follows the published version snapshot, whose
+    // definition carries the flag exactly as authored.
+    db.workflowVersions.push({
+      id: 'wv-waiting', workflow_id: wf.id, version: 1,
+      definition: JSON.parse(JSON.stringify({ states: definition.states, transitions: definition.transitions, roles: definition.roles })),
+      published_at: new Date().toISOString(), published_by: 'admin-1',
+    });
+    const t = db.seedTicket({ status: 'working', workflow_id: wf.id, workflow_version_id: 'wv-waiting', project_id: 'proj-1', assignee_id: 'eng-1' });
+    const refused = await tickets.transitionTicket(db, t.id, {
+      actorId: 'eng-1', actorRoles: ['engineer'], toStatus: 'blocked', reason: 'stuck',
+    });
+    assert.deepEqual([refused.ok, refused.status, refused.error], [false, 400, 'waiting_required']);
+    const accepted = await tickets.transitionTicket(db, t.id, {
+      actorId: 'eng-1', actorRoles: ['engineer'], toStatus: 'blocked', reason: 'stuck',
+      waitingOn: 'dylan', waitingReason: 'needs a decision on scope',
+    });
+    assert.equal(accepted.ok, true, JSON.stringify(accepted));
+    assert.equal(accepted.ticket.waiting_on, 'dylan');
+    // Legacy definition without the flag: the same move needs no
+    // waiting payload.
+    const legacy = JSON.parse(JSON.stringify(definition));
+    delete legacy.transitions[0].requiresWaiting;
+    const wf2 = db.seedCustomWorkflow(legacy, 'proj-1');
+    const t2 = db.seedTicket({ status: 'working', workflow_id: wf2.id, project_id: 'proj-1', assignee_id: 'eng-1' });
+    const legacyMove = await tickets.transitionTicket(db, t2.id, {
+      actorId: 'eng-1', actorRoles: ['engineer'], toStatus: 'blocked', reason: 'stuck',
+    });
+    assert.equal(legacyMove.ok, true, JSON.stringify(legacyMove));
+  });
+
   await ok('8e8d615a: list filter by waiting_on (kind and none), fields ride list and detail', async () => {
     const db = new FakeDb();
     db.seedTicket({ id: 't-dylan', status: 'in_dev', waiting_on: 'dylan', waiting_reason: 'decision', waiting_since: new Date().toISOString() });
