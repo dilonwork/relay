@@ -20,7 +20,7 @@ const sm = require('./stateMachine');
 const workflows = require('./workflows');
 const workspaces = require('./workspaces');
 
-const WORKFLOW_ROLES = ['pm', 'leader', 'engineer', 'reviewer', 'tester', 'deployer', 'ui_ux', 'video_producer', 'planner', 'worker', 'reporter'];
+const WORKFLOW_ROLES = ['pm', 'leader', 'engineer', 'reviewer', 'tester', 'deployer', 'ui_ux', 'video_producer', 'story_editor', 'planner', 'worker', 'reporter'];
 // Account kinds (ticket 0f26169c): 'human' accounts sign in with a
 // password and never have an API key; 'agent' accounts sign in with
 // an API key only and have no password (password_hash NULL).

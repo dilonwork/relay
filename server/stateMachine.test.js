@@ -51,9 +51,10 @@ async function main() {
   await ok('14 states, 2 terminal states', async () => {
     assert.equal(sm.STATUSES.length, 14);
     assert.deepEqual(sm.TERMINAL_STATUSES, ['delivered', 'cancelled']);
-    assert.equal(sm.ROLES.length, 11);
+    assert.equal(sm.ROLES.length, 12);
     assert.ok(sm.ROLES.includes('ui_ux'));
     assert.ok(sm.ROLES.includes('video_producer'));
+    assert.ok(sm.ROLES.includes('story_editor'));
     for (const role of ['planner', 'worker', 'reporter']) {
       assert.ok(sm.ROLES.includes(role));
     }

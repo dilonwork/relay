@@ -165,7 +165,7 @@ relay/
 │   ├── viewHash.test.js
 │   └── migrations.test.js
 ├── db/
-│   └── migrations/       # schema as SQL migrations (001-040)
+│   └── migrations/       # schema as SQL migrations (001-045)
 ├── doc/
 │   └── design.md         # design document (Traditional Chinese)
 ├── screenshots/          # README screenshots (see screenshots/README.md)
@@ -195,7 +195,7 @@ not done by the code in this repo; the server creates the `tickets`,
 `monitor_reminders`, `workflows`, `tasks`, `workspaces`,
 `workspace_members`, `workspace_role_assignments` and
 `workspace_member_removals` tables itself on startup (migrations
-`db/migrations/001-040`). The `tasks` table holds the Task sub-dimension
+`db/migrations/001-045`). The `tasks` table holds the Task sub-dimension
 under Tickets: leaders decompose a ticket into Tasks (Pending / In
 Progress / Completed), engineers update Task statuses, and the ticket
 detail and list payloads carry `task_completed` / `task_total`.
@@ -342,9 +342,9 @@ way, including the three-layer role-map fallback and the delete rules.
 Custom workflow definitions are covered too: the three example flows
 are walked end to end (including the backward move), the definition
 validator's rules are tested case by case, and the migration files
-(001-040) are checked statically, including the Workspace schema and
+(001-045) are checked statically, including the Workspace schema and
 backfill guards in 036, the removal tombstones in 038, and the
-merged/archived project columns and handoff link in 039. The document service is tested the
+merged/archived project columns and handoff link in 039, and the story_editor role CHECK widenings in 043-045. The document service is tested the
 same way, including the filename slug, the project scope rules, the
 project ownership (project_id stored and returned, the list filters by
 project, unassigned documents show as Unassigned, the agent upload
@@ -364,16 +364,16 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-918 tests in total: state machine 22, tickets 125, tasks 13, projects 52, workspaces 40, onboarding 61, agent-readable operating rules 13, public base URL 5, auth 43,
-admin 10, API keys 14, monitor 22, workflows 42, quick-create builder 12, documents 42, document tickets 16, document render 18, gantt helpers 37, admin nav 5, view hash 9, migrations 62, role lists 6, title bar 11, dashboard redesign 22, ticket detail redesign 20, projects redesign 27, tickets list redesign 27, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 11, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 10, admin users redesign 11.
+925 tests in total: state machine 22, tickets 125, tasks 13, projects 52, workspaces 41, onboarding 62, agent-readable operating rules 13, public base URL 5, auth 44,
+admin 10, API keys 14, monitor 22, workflows 42, quick-create builder 12, documents 42, document tickets 16, document render 18, gantt helpers 37, admin nav 5, view hash 9, migrations 65, role lists 7, title bar 11, dashboard redesign 22, ticket detail redesign 20, projects redesign 27, tickets list redesign 27, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 11, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 10, admin users redesign 11.
 
 ## Accounts & authentication
 
 - **Accounts:** one account, one username (case-insensitive, unique), a
   display name, and one or more roles. Roles are `pm`, `leader`,
-  `engineer`, `reviewer`, `tester`, `deployer`, `ui_ux`, `video_producer`, `planner`, `worker`, `reporter`, plus `guest`
+  `engineer`, `reviewer`, `tester`, `deployer`, `ui_ux`, `video_producer`, `story_editor`, `planner`, `worker`, `reporter`, plus `guest`
   (read-only, with the PM's visibility) and `admin` for account
-  management. The `video_producer` role finds matching images online, assembles them into a video, and adds subtitles; it owns the editing step (YouTube Video Production project, ticket de601e61). An account may hold several roles at once — for example
+  management. The `video_producer` role finds matching images online, assembles them into a video, and adds subtitles; it owns the editing step (YouTube Video Production project, ticket de601e61). The `story_editor` role owns story framing and narrative polish states (YouTube flow v2, ticket e599f389); it is a distinct workflow role and slot — initially the PM doubles in it, and partner Workspaces stay pinned to flow v1 (nine slots) until flow v2 is published and the pin upgraded, when the default Workspace gains the tenth slot. Publishing flow v2, upgrading the pin, and creating/provisioning the story_editor agent and key are admin-session steps for Dylan, not API-key actions. An account may hold several roles at once — for example
   `engineer` + `reviewer`, matching the design doc's rule that one person
   may wear several hats but never review, test or deploy their own work.
   Deactivated accounts cannot log in, and their sessions stop working

@@ -565,6 +565,20 @@ async function main() {
     assert.equal(await auth.countUsers(db), 1);
   });
 
+  await ok('story_editor is a valid account role; a typo is rejected (ticket e599f389)', async () => {
+    const db = new FakeDb();
+    const created = await auth.createUser(db, {
+      username: 'se', password: 'correct horse battery staple', displayName: 'Se', roles: ['story_editor'],
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    assert.deepEqual(created.user.roles, ['story_editor']);
+    const typo = await auth.createUser(db, {
+      username: 'se2', password: 'correct horse battery staple', displayName: 'Se2', roles: ['storyeditor'],
+    });
+    assert.equal(typo.ok, false);
+    assert.equal(typo.status, 400);
+  });
+
   await ok('guest is a valid account role', async () => {
     const db = new FakeDb();
     const created = await auth.createUser(db, {

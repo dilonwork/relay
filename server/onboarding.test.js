@@ -870,6 +870,38 @@ async function main() {
     assert.ok(doc.document.markdown.includes('Video Producer'), 'the document names the role');
   });
 
+  await ok('a story_editor agent on a project with a story state gets its onboarding package (ticket e599f389)', async () => {
+    const db = new FakeDb();
+    const project = db.seedProject('Acme Story', 'external');
+    // A narrow flow v2 shape: story_editor owns the narrative polish
+    // state; duties come from the definition, not platform text.
+    const flow = db.seedWorkflow({
+      id: 'test-workflow-story',
+      name: 'Video Production v2',
+      roles: {
+        script: { role: 'engineer', responsibilities: 'Write the script.' },
+        narrative_polish: { role: 'story_editor', responsibilities: 'Frame the story and polish the narrative.' },
+      },
+      states: [
+        { code: 'script', label: 'Script' },
+        { code: 'narrative_polish', label: 'Narrative polish' },
+      ],
+    });
+    project.workflow_id = flow.id;
+    const agent = await auth.createAgent(db, {
+      username: 'acme-story-story-editor', displayName: 'Acme Story Story Editor', role: 'story_editor', projectId: project.id,
+    });
+    assert.equal(agent.ok, true, JSON.stringify(agent));
+    const pkg = await onboarding.getOnboardingPackage(db, { projectId: project.id, role: 'story_editor' });
+    assert.equal(pkg.ok, true, JSON.stringify(pkg));
+    assert.equal(pkg.role, 'story_editor');
+    assert.equal(pkg.role_label, 'Story Editor');
+    const doc = await onboarding.buildOnboardingDocument(db, { projectId: project.id, role: 'story_editor' });
+    assert.equal(doc.ok, true, JSON.stringify(doc));
+    assert.ok(doc.document.markdown.includes('Story Editor'), 'the document names the role');
+    assert.ok(doc.document.markdown.includes('Frame the story and polish the narrative.'), 'duties come from the definition');
+  });
+
   await ok('a project with no chosen workflow serves the built-in roles but not roles outside them', async () => {
     const db = new FakeDb();
     const project = db.seedProject('Acme Support', 'external');
