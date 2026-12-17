@@ -3829,3 +3829,100 @@ agents/keys created; `onboarding.test.js` runs the Manage key
 matrix (multi-workflow unique role, shared role, absent role,
 no-key agent, deactivated-only agent) through package, key list
 and rotation.
+
+## 56. Ticket Waiting Condition: waiting_on (ticket 8e8d615a)
+
+### Problem
+
+A ticket's status says where it sits in the workflow, not what it
+is blocked on. A ticket in `in_dev` waiting for Dylan's decision,
+for another agent's answer, or for a vendor looks exactly like a
+ticket being actively worked — so the PM stall monitor nags the
+owner about tickets nobody can move, and Dylan has no list of
+"what is waiting on me".
+
+### Semantics (locked)
+
+- `waiting_on` ∈ `agent` | `dylan` | `external`, nullable.
+  `agent`: another agent or role must act. `dylan`: the human
+  owner must decide or act. `external`: outside Relay entirely
+  (vendor, shipment, third-party system). NULL means not waiting
+  on anything in particular and keeps every pre-existing behavior,
+  the stall monitor included.
+- `waiting_reason` (free text, ≤ 500 chars) is required whenever
+  `waiting_on` is set — a badge without a why sends the reader
+  hunting through history. `waiting_since` stamps each set/change
+  so duration can be shown. Clearing clears all three fields.
+- The badge is information only; the status badge is unchanged.
+
+### Setting and clearing
+
+- `PATCH /api/tickets/:id/waiting` with `{ waiting_on, reason }`
+  sets; `{ waiting_on: null }` clears. Authorized for the
+  assignee, the role owning the ticket's current state, the PM,
+  and the Leader. Role-based authorization passes the
+  workflow-scoped gate (ch. 47); the assignee path relies on
+  Workspace visibility. Cross-Workspace answers the same 404 as a
+  nonexistent ticket. A terminal ticket refuses (403 `terminal`).
+- A transition payload may carry `waiting_on` + `waiting_reason`
+  to set the condition atomically with the move.
+- Clearing rule (never stale): any status transition clears the
+  condition unless the payload sets a new one; a claim clears it;
+  terminal tickets never carry one, and setting one on the move
+  into a terminal state is refused (400) rather than
+  stored-then-cleared.
+- Every set/change/clear writes a same-status applied history row
+  (actor, old → new, reason) in the same transaction. Clearing an
+  already-clear ticket is a no-op with no row. Refusals write no
+  row, like every other refusal (ch. 7).
+
+### Definition-driven requirement (flow v2 contract)
+
+A workflow definition may mark a transition `requiresWaiting:
+true`: that move declares a waiting condition, and a payload
+without `waiting_on` is refused cleanly (400 `waiting_required`,
+no history row, ticket unmoved). The platform default forces
+nothing — any transition may set a waiting condition, none must —
+until a definition opts in. This is the hook flow v2 uses for
+states like "waiting for Dylan's approval": the definition marks
+the entering transition, and the agent cannot enter the state
+without declaring who it waits for and why. Authoring support
+(workflow editor + definition normalization preserving the flag)
+is flow v2's to add; the enforcement reads the stored definition,
+so a definition carrying the flag is honored today.
+
+### Stall monitor
+
+`waiting_on = 'dylan'` is never stalled and cannot be
+acknowledged as stalled: the ticket is blocked on the owner, and
+reminding an agent only creates noise. `agent`/`external` waits
+surface after the existing 30-minute threshold, labelled with
+`waiting_on`, `waiting_reason`, `waiting_since` and
+`waiting_minutes` so the PM's reminder names the blocker. NULL
+keeps today's behavior exactly.
+
+### API and GUI
+
+List/detail/queue payloads carry the three fields (they ride the
+ticket row). `GET /api/tickets?waiting_on=agent|dylan|external|
+none` filters server-side; an unknown value is a 400. The ticket
+list shows the badge next to the status (desktop and mobile) with
+duration and the reason in the tooltip, plus a Waiting filter.
+The detail page shows the badge in the title bar and a waiting
+panel (who, why, duration) with the set/clear control — enabled
+for the assignee, state-owner role, PM and Leader, disabled with
+the reason shown otherwise. Amber tint via theme variables only,
+so dark mode stays dark; the panel wraps for mobile.
+
+### Schema and tests
+
+Migration 040 adds the three nullable columns (existing rows stay
+NULL — no backfill), the enum CHECK (guarded add, the
+011/014/016/017 convention), and a partial index for the filter.
+`tickets.test.js` covers set/change/clear history, reason-required
+and enum/cap refusals, the authorization matrix, cross-Workspace
+404 parity, transition/claim/terminal clearing, the
+definition-required refusal, and the list filter;
+`monitor.test.js` covers the Dylan exemption, agent/external
+labelling, NULL unchanged, and the ack refusal;
+`migrations.test.js` pins the 040 SQL statically.

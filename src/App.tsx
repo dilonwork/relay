@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ApiError, api, getToken, onUnauthorized, setToken } from './api';
-import type { LegalTransition, Project, PublicUser, QueueEntry, RoleAgent, Ticket, TicketWithHistory, Transition, User, Workflow, WorkspaceSummary } from './api';
+import { ApiError, WAITING_LABELS, api, getToken, onUnauthorized, setToken, waitingBadgeText, waitingDurationText } from './api';
+import type { LegalTransition, Project, PublicUser, QueueEntry, RoleAgent, Ticket, TicketWithHistory, Transition, User, WaitingOn, Workflow, WorkspaceSummary } from './api';
 import { ROLE_LABELS, composeTicketDescription, countProjectAttention, countTicketsByProject, isClarificationState, isTerminalFor, isTerminalTicket, roleForState, stateLabelFor, statusBadgeClass, statusLabel, targetsForUser, validateNewTicket } from './helpers';
 import NewTicketForm, { type CreatedTicketSummary } from './NewTicketForm';
 import { ADMIN_TABS, adminTabForView, adminViewForTab, isAdminView } from './adminNav';
@@ -123,6 +123,9 @@ export default function App() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
+  // Waiting-condition control (ticket 8e8d615a) on the detail page.
+  const [waitingChoice, setWaitingChoice] = useState<WaitingOn>('dylan');
+  const [waitingReasonInput, setWaitingReasonInput] = useState('');
 
   // Projects (Project view): the formal list tickets belong to.
   // 'all' shows every project; 'none' shows uncategorized tickets only;
@@ -865,6 +868,33 @@ export default function App() {
     }
   }
 
+  // Set or clear the waiting condition (ticket 8e8d615a) without
+  // moving the ticket. The server enforces who may; the control is
+  // disabled with the reason shown for everyone else.
+  async function handleSetWaiting(waitingOn: WaitingOn | null) {
+    if (!detail) return;
+    setError('');
+    setNotice('');
+    setBusy(true);
+    try {
+      const res = await api.setTicketWaiting(
+        detail.id,
+        waitingOn,
+        waitingOn ? waitingReasonInput.trim() : undefined
+      );
+      setNotice(res.waiting_on
+        ? `Waiting condition set: ${waitingBadgeText(res)}.`
+        : 'Waiting condition cleared.');
+      setWaitingReasonInput('');
+      await loadDetail(detail.id);
+      await loadTickets();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Waiting update failed.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   // Top-level view navigation. Opening a ticket switches to its own
   // detail view; going back returns to the Tickets sub-page it came
   // from (list or Gantt).
@@ -1050,6 +1080,18 @@ export default function App() {
     && !isTerminalFor(detailWorkflow, detail.status)
     && !isClarificationState(detailMeta, detail.status);
   const canClaim = couldClaim && !detail.claim_blocked;
+  // Who may set/clear waiting_on (ticket 8e8d615a), mirroring the
+  // server: the assignee, the role owning the current state, the
+  // PM, or the Leader. Terminal tickets never wait.
+  const waitingOwnerRole = detail
+    ? (detailWorkflow?.roles?.[detail.status]?.role || claimRole)
+    : null;
+  const canSetWaiting = !!detail
+    && !isTerminalFor(detailWorkflow, detail.status)
+    && (detail.assignee_id === user.id
+      || user.roles.includes('pm')
+      || user.roles.includes('leader')
+      || (!!waitingOwnerRole && user.roles.includes(waitingOwnerRole)));
   const claimBlocked = couldClaim && !!detail.claim_blocked;
   const latestHandoff = detail
     ? [...detail.transitions].reverse().find((tr) => tr.handoff && tr.handoff.trim())
@@ -1124,7 +1166,19 @@ export default function App() {
   // without scrolling; it no longer sits in the detail card.
   const detailBadge =
     mainView === 'detail' && detail ? (
-      <span className={statusBadgeClass(detail.status, isTerminalTicket(detail, detailWorkflow ?? undefined))}>{stateLabelFor(detailWorkflow, detail.status)}</span>
+      <>
+        <span className={statusBadgeClass(detail.status, isTerminalTicket(detail, detailWorkflow ?? undefined))}>{stateLabelFor(detailWorkflow, detail.status)}</span>
+        {waitingBadgeText(detail) && (
+          <span
+            className="badge in-progress"
+            title={detail.waiting_reason || undefined}
+            style={{ marginLeft: 4, whiteSpace: 'nowrap' }}
+          >
+            {waitingBadgeText(detail)}
+            {waitingDurationText(detail) ? ` · ${waitingDurationText(detail)}` : ''}
+          </span>
+        )}
+      </>
     ) : undefined;
   const canManageProjects = isPm || isAdmin;
   // The project currently in view: a specific project (single-project
@@ -1510,6 +1564,74 @@ export default function App() {
           onCreateAnother={handleCreateAnother}
         />
       ) : mainView === 'detail' ? (
+        <>
+        {/* Waiting condition (ticket 8e8d615a): who/what this ticket
+            waits for, why, and since when — plus the set/clear
+            control for the assignee, state-owner role, PM and
+            Leader. Everyone else sees it disabled with the reason.
+            Theme variables only, so dark mode stays dark; the row
+            wraps for mobile. */}
+        {detail && (
+          <div
+            className="card"
+            style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', marginBottom: 12 }}
+          >
+            <strong>Waiting</strong>
+            {detail.waiting_on ? (
+              <span>
+                <span className="badge in-progress">{waitingBadgeText(detail)}</span>{' '}
+                {detail.waiting_reason}
+                {waitingDurationText(detail) ? (
+                  <span className="muted"> · waiting {waitingDurationText(detail)}</span>
+                ) : null}
+              </span>
+            ) : (
+              <span className="muted">Not waiting on anything in particular.</span>
+            )}
+            <span style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', marginLeft: 'auto' }}>
+              <select
+                value={waitingChoice}
+                onChange={(e) => setWaitingChoice(e.target.value as WaitingOn)}
+                disabled={!canSetWaiting || busy}
+                aria-label="Waiting on"
+              >
+                <option value="dylan">{WAITING_LABELS.dylan}</option>
+                <option value="agent">{WAITING_LABELS.agent}</option>
+                <option value="external">{WAITING_LABELS.external}</option>
+              </select>
+              <input
+                type="text"
+                value={waitingReasonInput}
+                onChange={(e) => setWaitingReasonInput(e.target.value)}
+                disabled={!canSetWaiting || busy}
+                placeholder="Reason (required)"
+                aria-label="Waiting reason"
+                maxLength={500}
+              />
+              <button
+                type="button"
+                disabled={!canSetWaiting || busy || !waitingReasonInput.trim()}
+                onClick={() => handleSetWaiting(waitingChoice)}
+              >
+                Set waiting
+              </button>
+              <button
+                type="button"
+                disabled={!canSetWaiting || busy || !detail.waiting_on}
+                onClick={() => handleSetWaiting(null)}
+              >
+                Clear
+              </button>
+            </span>
+            {!canSetWaiting && (
+              <span className="muted" style={{ flexBasis: '100%' }}>
+                {isTerminalFor(detailWorkflow, detail.status)
+                  ? 'A terminal ticket cannot wait on anything.'
+                  : 'Only the assignee, the role owning the current state, the PM, or the Leader can set the waiting condition.'}
+              </span>
+            )}
+          </div>
+        )}
         <TicketDetail
           detail={detail}
           workflow={detailWorkflow}
@@ -1539,6 +1661,7 @@ export default function App() {
           claimBlocked={claimBlocked}
           projectName={projectName}
         />
+        </>
       ) : mainView === 'tickets-gantt' ? (
         <TicketGantt
           projects={projects}

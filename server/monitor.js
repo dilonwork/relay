@@ -143,6 +143,13 @@ async function listStalled(db, { assignedProjectId, actor, now = new Date() } = 
   }
   const candidates = [];
   for (const ticket of all) {
+    // Waiting on Dylan is never stalled (ticket 8e8d615a): the
+    // ticket is blocked on the human owner's decision, and
+    // reminding an agent about it only creates noise. Waiting on
+    // an agent or something external still surfaces after the
+    // usual threshold, labelled below; no waiting condition keeps
+    // today's behavior exactly.
+    if (ticket.waiting_on === 'dylan') continue;
     const definition = await definitionFor(ticket);
     if (!definition) continue;
     if (isStalledState(definition, !!ticket.workflow_id, ticket.status)) {
@@ -201,6 +208,17 @@ async function listStalled(db, { assignedProjectId, actor, now = new Date() } = 
       escalated_at: escalatedAt ? toDate(escalatedAt).toISOString() : null,
       needs_reminder: needsReminder,
       needs_escalation: needsEscalation,
+      // Waiting label (ticket 8e8d615a): agent/external waits
+      // surface with who/what is waited on and for how long, so
+      // the PM's reminder can name the blocker instead of nagging
+      // the owner. All null when the ticket carries no waiting
+      // condition (and dylan waits never reach this list at all).
+      waiting_on: ticket.waiting_on || null,
+      waiting_reason: ticket.waiting_reason || null,
+      waiting_since: ticket.waiting_since ? toDate(ticket.waiting_since).toISOString() : null,
+      waiting_minutes: ticket.waiting_since
+        ? Math.max(0, Math.floor(minutesBetween(current, ticket.waiting_since)))
+        : null,
       notify_role: notifyRole,
       // What would unblock it: the legal moves for the responsible role,
       // under the same workflow override.
@@ -235,7 +253,11 @@ async function loadTicketForAck(db, ticketId, { actorId, actorRoles, assignedPro
     return { ok: false, status: 403, error: scope.error, message: scope.message };
   }
   const current = toDate(now);
-  const info = await stalledInfo(db, ticket, current);
+  // A ticket waiting on Dylan is never stalled (ticket 8e8d615a),
+  // so there is nothing to acknowledge for it either.
+  const info = ticket.waiting_on === 'dylan'
+    ? { stalled: false }
+    : await stalledInfo(db, ticket, current);
   if (!info.stalled) {
     return { ok: false, status: 400, error: 'not_stalled', message: 'Ticket is not stalled; there is nothing to remind about or escalate.' };
   }

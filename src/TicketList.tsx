@@ -1,6 +1,7 @@
 import { Fragment, useState } from 'react';
 import type { ReactElement } from 'react';
 import type { Project, PublicUser, QueueEntry, Workflow, WorkspaceSummary } from './api';
+import { WAITING_LABELS, waitingBadgeText, waitingDurationText } from './api';
 import {
   QUEUE_TABS,
   ROLE_LABELS,
@@ -90,6 +91,11 @@ export default function TicketList(props: TicketListProps) {
 
   const [query, setQuery] = useState('');
   const [density, setDensity] = useState<Density>('comfortable');
+  // Waiting filter (ticket 8e8d615a): 'all', one waiting kind, or
+  // 'none' (no waiting condition). Client-side over the loaded
+  // rows, composing with search, workspace and status filters —
+  // the API offers the same filter as ?waiting_on= for agents.
+  const [waitingFilter, setWaitingFilter] = useState('all');
 
   // ALL-tab redesign (ticket 506116ea): group filter chips, group-by
   // toggle (default on), per-group collapse, and the expanded mobile
@@ -182,6 +188,25 @@ export default function TicketList(props: TicketListProps) {
     );
   }
 
+  // Waiting badge (ticket 8e8d615a): information only — the status
+  // badge is unchanged. Amber tint via the shared theme variables,
+  // so dark mode stays dark; the reason rides in the tooltip and
+  // the duration shows how long the ticket has waited.
+  function waitingBadge(t: QueueEntry): ReactElement | null {
+    const text = waitingBadgeText(t);
+    if (!text) return null;
+    const duration = waitingDurationText(t);
+    return (
+      <span
+        className="badge in-progress"
+        title={t.waiting_reason ? `${text} — ${t.waiting_reason}` : text}
+        style={{ marginLeft: 4, whiteSpace: 'nowrap' }}
+      >
+        {text}{duration ? ` · ${duration}` : ''}
+      </span>
+    );
+  }
+
   // Tab counts come from the searched set, so a tab's count is exactly
   // the rows it shows; tab switches are client-side, no round trip.
   // The status filter (Admin Overview deep-link, ticket 1b17c264)
@@ -189,8 +214,11 @@ export default function TicketList(props: TicketListProps) {
   // and the rows agree with the status chip. The Workspace filter
   // (ticket 119cbdf3, S4) narrows first of all — tickets and the
   // claimable queue alike — so every count below agrees with it.
-  const workspaceTickets = filterTicketsByWorkspace(tickets, workspaceFilter);
-  const workspaceQueue = filterTicketsByWorkspace(queueTickets, workspaceFilter);
+  const byWaiting = (rows: QueueEntry[]) => (waitingFilter === 'all'
+    ? rows
+    : rows.filter((t) => (waitingFilter === 'none' ? !t.waiting_on : t.waiting_on === waitingFilter)));
+  const workspaceTickets = byWaiting(filterTicketsByWorkspace(tickets, workspaceFilter));
+  const workspaceQueue = byWaiting(filterTicketsByWorkspace(queueTickets, workspaceFilter));
   const statusTickets = filterTicketsByStatus(workspaceTickets, statusFilter);
   const counts = countTicketsByTab(statusTickets, workspaceQueue, query);
   const tabTickets = filterTicketsByTitle(
@@ -234,6 +262,7 @@ export default function TicketList(props: TicketListProps) {
         <td>{projectName(t.project_id)}</td>
         <td>
           <span className={statusBadgeClass(t.status, isTerminalTicket(t, workflowFor(t)))}>{labelFor(t, t.status)}</span>
+          {waitingBadge(t)}
         </td>
         <td title={t.assignee_id || ''}>{userName(t.assignee_id)}</td>
         <td>{nextStep(t)}</td>
@@ -305,6 +334,7 @@ export default function TicketList(props: TicketListProps) {
           </span>
           <span className="ticket-row-line2 muted">
             {projectName(t.project_id)} · {userName(t.assignee_id)} · {formatTime(t.updated_at)}
+            {waitingBadgeText(t) ? ` · ${waitingBadgeText(t)}` : ''}
           </span>
         </button>
         {expanded && (
@@ -316,6 +346,7 @@ export default function TicketList(props: TicketListProps) {
             </div>
             <div className="ticket-card-meta">
               <span className={statusBadgeClass(t.status, isTerminalTicket(t, workflowFor(t)))}>{labelFor(t, t.status)}</span>
+              {waitingBadge(t)}
               <span>{projectName(t.project_id)}</span>
               <span className="muted">
                 {formatTime(t.updated_at)}
@@ -411,6 +442,23 @@ export default function TicketList(props: TicketListProps) {
             </select>
           </label>
         )}
+        {/* Waiting filter (ticket 8e8d615a): who/what tickets wait
+            for. Always available — waiting on Dylan is exactly the
+            list the owner wants one click away. */}
+        <label className="tickets-workspace-filter">
+          Waiting
+          <select
+            value={waitingFilter}
+            onChange={(e) => setWaitingFilter(e.target.value)}
+            aria-label="Filter by waiting condition"
+          >
+            <option value="all">All</option>
+            <option value="dylan">Waiting: {WAITING_LABELS.dylan}</option>
+            <option value="agent">Waiting: {WAITING_LABELS.agent}</option>
+            <option value="external">Waiting: {WAITING_LABELS.external}</option>
+            <option value="none">Not waiting</option>
+          </select>
+        </label>
         {/* Status group chips + group-by (ticket 506116ea): ALL tab only.
             One horizontally scrollable chip row, one chip per group plus
             All; each chip's count is the rows it shows. */}

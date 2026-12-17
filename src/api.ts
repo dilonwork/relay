@@ -46,6 +46,40 @@ export interface Ticket {
   // when sequencing and files do not block it. Attached by the list,
   // queue and detail endpoints.
   claim_blocked?: ClaimBlocked | null;
+  // Waiting condition (ticket 8e8d615a): who or what the ticket
+  // waits for, orthogonal to status. null/absent means not waiting
+  // on anything in particular. waiting_reason is required whenever
+  // waiting_on is set; waiting_since stamps the set/change.
+  waiting_on?: WaitingOn | null;
+  waiting_reason?: string | null;
+  waiting_since?: string | null;
+}
+
+// Who or what a ticket waits for (ticket 8e8d615a): another agent,
+// the human owner, or something outside Relay entirely.
+export type WaitingOn = 'agent' | 'dylan' | 'external';
+
+export const WAITING_LABELS: Record<WaitingOn, string> = {
+  agent: 'Agent',
+  dylan: 'Dylan',
+  external: 'External',
+};
+
+// "Waiting: Dylan" badge text, or null when not waiting.
+export function waitingBadgeText(ticket: Ticket): string | null {
+  return ticket.waiting_on ? `Waiting: ${WAITING_LABELS[ticket.waiting_on]}` : null;
+}
+
+// How long the ticket has waited, compact ("5m", "2h 15m", "3d 4h"),
+// or null when there is no waiting_since to measure from.
+export function waitingDurationText(ticket: Ticket, now: Date = new Date()): string | null {
+  if (!ticket.waiting_on || !ticket.waiting_since) return null;
+  const minutes = Math.max(0, Math.floor((now.getTime() - new Date(ticket.waiting_since).getTime()) / 60000));
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return minutes % 60 ? `${hours}h ${minutes % 60}m` : `${hours}h`;
+  const days = Math.floor(hours / 24);
+  return hours % 24 ? `${days}d ${hours % 24}h` : `${days}d`;
 }
 
 // A Task under a ticket (ticket 0ae37c3b, design doc ch. 38): a
@@ -543,10 +577,11 @@ export const api = {
     const qs = params.toString();
     return request<LegalTransition[]>(qs ? `/api/meta/transitions?${qs}` : '/api/meta/transitions');
   },
-  listTickets: (status?: string, projectId?: string) => {
+  listTickets: (status?: string, projectId?: string, waitingOn?: string) => {
     const params = new URLSearchParams();
     if (status) params.set('status', status);
     if (projectId) params.set('project_id', projectId);
+    if (waitingOn) params.set('waiting_on', waitingOn);
     const qs = params.toString();
     return request<Ticket[]>(qs ? `/api/tickets?${qs}` : '/api/tickets');
   },
@@ -555,7 +590,7 @@ export const api = {
     request<Ticket>('/api/tickets', { method: 'POST', body: JSON.stringify(payload) }),
   transitionTicket: (
     id: string,
-    payload: { to_status: string; reason: string; handoff: string; artifacts: string[] }
+    payload: { to_status: string; reason: string; handoff: string; artifacts: string[]; waiting_on?: WaitingOn | null; waiting_reason?: string }
   ) =>
     request<{ ticket: Ticket; transition: Transition }>(
       `/api/tickets/${encodeURIComponent(id)}/transitions`,
@@ -568,6 +603,14 @@ export const api = {
       `/api/tickets/${encodeURIComponent(id)}/claim`,
       { method: 'POST' }
     ),
+  // Set or clear the waiting condition (ticket 8e8d615a): a reason
+  // is required when setting; waiting_on null clears. The server
+  // enforces who may (assignee, state-owner role, PM, Leader).
+  setTicketWaiting: (id: string, waitingOn: WaitingOn | null, reason?: string) =>
+    request<Ticket>(`/api/tickets/${encodeURIComponent(id)}/waiting`, {
+      method: 'PATCH',
+      body: JSON.stringify({ waiting_on: waitingOn, reason }),
+    }),
   assignTicketProject: (id: string, projectId: string | null) =>
     request<Ticket>(`/api/tickets/${encodeURIComponent(id)}/project`, {
       method: 'PATCH',
