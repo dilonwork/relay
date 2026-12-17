@@ -99,7 +99,7 @@ CREATE TABLE IF NOT EXISTS workspace_role_assignments (
   workflow_id UUID NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
   user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   role TEXT NOT NULL
-    CHECK (role IN ('pm', 'leader', 'engineer', 'reviewer', 'tester', 'deployer', 'ui_ux', 'video_producer', 'planner', 'worker', 'reporter')),
+    CHECK (role IN ('pm', 'leader', 'engineer', 'reviewer', 'tester', 'deployer', 'ui_ux', 'video_producer', 'story_editor', 'planner', 'worker', 'reporter')),
   created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (workspace_id, workflow_id, user_id, role)
 );
@@ -183,7 +183,7 @@ JOIN workspaces w ON w.project_id = p.id AND w.is_default
 JOIN workflows wf ON (wf.project_id = p.id OR wf.id = p.workflow_id)
 CROSS JOIN LATERAL unnest(u.roles) AS r(role)
 WHERE u.project_id IS NOT NULL
-  AND r.role IN ('pm', 'leader', 'engineer', 'reviewer', 'tester', 'deployer', 'ui_ux', 'video_producer', 'planner', 'worker', 'reporter')
+  AND r.role IN ('pm', 'leader', 'engineer', 'reviewer', 'tester', 'deployer', 'ui_ux', 'video_producer', 'story_editor', 'planner', 'worker', 'reporter')
   AND (
     u.kind = 'human'
     OR (
@@ -201,7 +201,7 @@ JOIN projects p ON p.id = w.project_id
 JOIN workflows wf ON (wf.project_id = p.id OR wf.id = p.workflow_id)
 CROSS JOIN LATERAL unnest(u.roles) AS r(role)
 WHERE w.is_default AND u.kind = 'human' AND 'admin' = ANY (u.roles)
-  AND r.role IN ('pm', 'leader', 'engineer', 'reviewer', 'tester', 'deployer', 'ui_ux', 'video_producer', 'planner', 'worker', 'reporter')
+  AND r.role IN ('pm', 'leader', 'engineer', 'reviewer', 'tester', 'deployer', 'ui_ux', 'video_producer', 'story_editor', 'planner', 'worker', 'reporter')
 ON CONFLICT DO NOTHING;
 
 -- Backfill 5: scope each existing api_key to the default Workspace

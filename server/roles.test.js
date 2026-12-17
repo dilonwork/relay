@@ -42,6 +42,21 @@ function ok(name, fn) {
     assert.equal(helpers.ROLE_LABELS.video_producer, 'Video Producer');
   });
 
+  await ok('story_editor is a workflow role everywhere, labelled Story Editor (ticket e599f389)', () => {
+    for (const list of [auth.WORKFLOW_ROLES, sm.ROLES, workflows.WORKFLOW_ROLES, helpers.WORKFLOW_ROLES]) {
+      assert.ok(list.includes('story_editor'), JSON.stringify(list));
+    }
+    assert.ok(auth.ALL_ROLES.includes('story_editor'));
+    assert.ok(helpers.ALL_ROLES.includes('story_editor'));
+    assert.equal(helpers.ROLE_LABELS.story_editor, 'Story Editor');
+    // A typo is not a role anywhere.
+    for (const list of [auth.WORKFLOW_ROLES, sm.ROLES, auth.ALL_ROLES, helpers.ALL_ROLES]) {
+      assert.ok(!list.includes('storyeditor'), JSON.stringify(list));
+    }
+    // Distinct from pm: PM doubling is staffing, not an alias.
+    assert.notEqual(auth.WORKFLOW_ROLES.indexOf('story_editor'), auth.WORKFLOW_ROLES.indexOf('pm'));
+  });
+
   await ok('planner, worker and reporter are workflow roles everywhere, labelled', () => {
     for (const role of ['planner', 'worker', 'reporter']) {
       for (const list of [auth.WORKFLOW_ROLES, sm.ROLES, workflows.WORKFLOW_ROLES, helpers.WORKFLOW_ROLES]) {
@@ -84,8 +99,8 @@ function ok(name, fn) {
     assert.deepEqual([...auth.ALL_ROLES], [...auth.WORKFLOW_ROLES, 'guest', 'admin']);
   });
 
-  await ok('the built-in 14-state flow is unchanged: no ui_ux, video_producer, planner, worker or reporter anywhere', () => {
-    for (const role of ['ui_ux', 'video_producer', 'planner', 'worker', 'reporter']) {
+  await ok('the built-in 14-state flow is unchanged: no ui_ux, video_producer, story_editor, planner, worker or reporter anywhere', () => {
+    for (const role of ['ui_ux', 'video_producer', 'story_editor', 'planner', 'worker', 'reporter']) {
       for (const entry of Object.values(workflows.BUILTIN_WORKFLOW_ROLES)) {
         assert.notEqual(entry.role, role);
       }

@@ -38,7 +38,13 @@
 // 034/035 add video_producer the same way (ticket de601e61): 034
 // widens the users roles CHECK to all 13 roles and 035 the actor_role
 // CHECK to all 11 flow roles; 003 and 002 are updated in place again,
-// 027/028 left untouched as the historical 12/10-role steps. Migration 018 guarantees
+// 027/028 left untouched as the historical 12/10-role steps.
+// Migrations 043/044/045 add story_editor the same way (ticket
+// e599f389): 043 widens the users roles CHECK to all 14 roles, 044
+// the actor_role CHECK to all 12 flow roles, and 045 the
+// workspace_role_assignments role CHECK (from 036) to all 12 flow
+// roles; 003, 002 and 036 are updated in place again, 034/035 left
+// untouched as the historical 13/11-role steps. Migration 018 guarantees
 // documents.project_id exists with its FK and index (ticket
 // 8f52044c): 015 already created all three on a fresh database, so
 // 018 is an idempotent ensure-step, guarded the same way as
@@ -156,6 +162,8 @@ const ROLES_AT_016 = [...ROLES_AT_014, 'guest'];
 const FLOW_ROLES_AT_017 = ['pm', 'leader', 'engineer', 'reviewer', 'tester', 'deployer', 'ui_ux'];
 const ROLES_AT_027 = ['pm', 'leader', 'engineer', 'reviewer', 'tester', 'deployer', 'ui_ux', 'planner', 'worker', 'reporter', 'guest', 'admin'];
 const FLOW_ROLES_AT_028 = ['pm', 'leader', 'engineer', 'reviewer', 'tester', 'deployer', 'ui_ux', 'planner', 'worker', 'reporter'];
+const ROLES_AT_034 = ['pm', 'leader', 'engineer', 'reviewer', 'tester', 'deployer', 'ui_ux', 'video_producer', 'planner', 'worker', 'reporter', 'guest', 'admin'];
+const FLOW_ROLES_AT_035 = ['pm', 'leader', 'engineer', 'reviewer', 'tester', 'deployer', 'ui_ux', 'video_producer', 'planner', 'worker', 'reporter'];
 
 // The actor_role CHECK list: ticket_transitions.actor_role must be
 // one of the 11 workflow roles (stateMachine.js ROLES). Guest and
@@ -317,14 +325,15 @@ async function main() {
     assert.ok(insertAt > guardAt, '010: INSERT must be inside the guard (after DO $$)');
   });
 
-  await ok('migration 003 creates users with all 13 roles in the CHECK (034 updated it)', async () => {
-    assert.ok(ALL_ROLES.includes('ui_ux'), 'expected ui_ux in the 13 roles');
-    assert.ok(ALL_ROLES.includes('guest'), 'expected guest in the 13 roles');
-    assert.ok(ALL_ROLES.includes('planner'), 'expected planner in the 13 roles');
-    assert.ok(ALL_ROLES.includes('worker'), 'expected worker in the 13 roles');
-    assert.ok(ALL_ROLES.includes('reporter'), 'expected reporter in the 13 roles');
-    assert.ok(ALL_ROLES.includes('video_producer'), 'expected video_producer in the 13 roles');
-    assert.equal(ALL_ROLES.length, 13);
+  await ok('migration 003 creates users with all 14 roles in the CHECK (043 updated it)', async () => {
+    assert.ok(ALL_ROLES.includes('ui_ux'), 'expected ui_ux in the 14 roles');
+    assert.ok(ALL_ROLES.includes('guest'), 'expected guest in the 14 roles');
+    assert.ok(ALL_ROLES.includes('planner'), 'expected planner in the 14 roles');
+    assert.ok(ALL_ROLES.includes('worker'), 'expected worker in the 14 roles');
+    assert.ok(ALL_ROLES.includes('reporter'), 'expected reporter in the 14 roles');
+    assert.ok(ALL_ROLES.includes('video_producer'), 'expected video_producer in the 14 roles');
+    assert.ok(ALL_ROLES.includes('story_editor'), 'expected story_editor in the 14 roles');
+    assert.equal(ALL_ROLES.length, 14);
     assertExactRoles('003', readMigration('003_create_users.sql'), ALL_ROLES);
   });
 
@@ -416,13 +425,14 @@ async function main() {
     assert.ok(sql.includes('END IF;'), '027: guard must close with END IF');
   });
 
-  await ok('migration 002 creates ticket_transitions with actor_role CHECK of all 11 flow roles', async () => {
-    assert.equal(ROLES.length, 11);
-    assert.ok(ROLES.includes('ui_ux'), 'expected ui_ux in the 11 flow roles');
-    assert.ok(ROLES.includes('planner'), 'expected planner in the 11 flow roles');
-    assert.ok(ROLES.includes('worker'), 'expected worker in the 11 flow roles');
-    assert.ok(ROLES.includes('reporter'), 'expected reporter in the 11 flow roles');
-    assert.ok(ROLES.includes('video_producer'), 'expected video_producer in the 11 flow roles');
+  await ok('migration 002 creates ticket_transitions with actor_role CHECK of all 12 flow roles', async () => {
+    assert.equal(ROLES.length, 12);
+    assert.ok(ROLES.includes('ui_ux'), 'expected ui_ux in the 12 flow roles');
+    assert.ok(ROLES.includes('planner'), 'expected planner in the 12 flow roles');
+    assert.ok(ROLES.includes('worker'), 'expected worker in the 12 flow roles');
+    assert.ok(ROLES.includes('reporter'), 'expected reporter in the 12 flow roles');
+    assert.ok(ROLES.includes('video_producer'), 'expected video_producer in the 12 flow roles');
+    assert.ok(ROLES.includes('story_editor'), 'expected story_editor in the 12 flow roles');
     assert.ok(!ROLES.includes('guest'), 'guest is read-only and must not be a flow role');
     assert.ok(!ROLES.includes('admin'), 'admin does not transition and must not be a flow role');
     assertExactActorRoles('002', readMigration('002_create_ticket_transitions.sql'), ROLES);
@@ -497,7 +507,7 @@ async function main() {
     const sql = readMigration('034_add_video_producer_to_users_roles_check.sql');
     assert.ok(sql.includes('DROP CONSTRAINT IF EXISTS users_roles_check'), '034: missing DROP for users_roles_check');
     assert.ok(sql.includes('ADD CONSTRAINT users_roles_check CHECK'), '034: missing ADD for users_roles_check');
-    assertExactRoles('034', sql, ALL_ROLES);
+    assertExactRoles('034', sql, ROLES_AT_034);
   });
 
   await ok('migration 034 guards the ADD: skips it when a stored roles value is outside the 13 roles', async () => {
@@ -526,7 +536,7 @@ async function main() {
     const sql = readMigration('035_add_video_producer_to_ticket_transitions_actor_role_check.sql');
     assert.ok(sql.includes('DROP CONSTRAINT IF EXISTS ticket_transitions_actor_role_check'), '035: missing DROP for ticket_transitions_actor_role_check');
     assert.ok(sql.includes('ADD CONSTRAINT ticket_transitions_actor_role_check CHECK'), '035: missing ADD for ticket_transitions_actor_role_check');
-    assertExactActorRoles('035', sql, ROLES);
+    assertExactActorRoles('035', sql, FLOW_ROLES_AT_035);
   });
 
   await ok('migration 035 guards the ADD: skips it when a stored actor_role is outside the 11 roles', async () => {
@@ -552,6 +562,43 @@ async function main() {
     assert.ok(dropAt > guardAt, '035: DROP must be inside the guard (after DO $$)');
     assert.ok(addAt > dropAt, '035: ADD must come after DROP');
     assert.ok(sql.includes('END IF;'), '035: guard must close with END IF');
+  });
+
+  await ok('migration 043 drops users_roles_check and re-adds it with all 14 roles, guarded', async () => {
+    const sql = readMigration('043_add_story_editor_to_users_roles_check.sql');
+    assert.ok(sql.includes('DROP CONSTRAINT IF EXISTS users_roles_check'), '043: missing DROP for users_roles_check');
+    assert.ok(sql.includes('ADD CONSTRAINT users_roles_check CHECK'), '043: missing ADD for users_roles_check');
+    assertExactRoles('043', sql, ALL_ROLES);
+    assert.ok(sql.includes('DO $$'), '043: DROP+ADD must be inside a DO block guard');
+    assert.ok(sql.includes('FROM users WHERE NOT (roles <@ ARRAY['), '043: guard must check stored roles');
+    assert.ok(sql.indexOf('DROP CONSTRAINT IF EXISTS users_roles_check') > sql.indexOf('DO $$'), '043: DROP inside guard');
+    assert.ok(sql.includes('END IF;'), '043: guard must close with END IF');
+  });
+
+  await ok('migration 044 drops ticket_transitions_actor_role_check and re-adds it with all 12 flow roles, guarded', async () => {
+    const sql = readMigration('044_add_story_editor_to_ticket_transitions_actor_role_check.sql');
+    assert.ok(sql.includes('DROP CONSTRAINT IF EXISTS ticket_transitions_actor_role_check'), '044: missing DROP');
+    assert.ok(sql.includes('ADD CONSTRAINT ticket_transitions_actor_role_check CHECK'), '044: missing ADD');
+    assertExactActorRoles('044', sql, ROLES);
+    assert.ok(sql.includes('DO $$'), '044: DROP+ADD must be inside a DO block guard');
+    assert.ok(sql.includes('FROM ticket_transitions WHERE actor_role NOT IN ('), '044: guard must check stored actor_role');
+    assert.ok(sql.indexOf('DROP CONSTRAINT IF EXISTS ticket_transitions_actor_role_check') > sql.indexOf('DO $$'), '044: DROP inside guard');
+    assert.ok(sql.includes('END IF;'), '044: guard must close with END IF');
+  });
+
+  await ok('migration 045 drops workspace_role_assignments_role_check and re-adds it with all 12 flow roles, guarded', async () => {
+    const sql = readMigration('045_add_story_editor_to_workspace_role_assignments_check.sql');
+    assert.ok(sql.includes('DROP CONSTRAINT IF EXISTS workspace_role_assignments_role_check'), '045: missing DROP');
+    assert.ok(sql.includes('ADD CONSTRAINT workspace_role_assignments_role_check CHECK'), '045: missing ADD');
+    assert.ok(sql.includes("'story_editor'"), '045: story_editor must be in the CHECK list');
+    assert.ok(sql.includes('DO $$'), '045: DROP+ADD must be inside a DO block guard');
+    assert.ok(sql.includes('FROM workspace_role_assignments WHERE role NOT IN ('), '045: guard must check stored role');
+    assert.ok(sql.indexOf('DROP CONSTRAINT IF EXISTS workspace_role_assignments_role_check') > sql.indexOf('DO $$'), '045: DROP inside guard');
+    assert.ok(sql.includes('END IF;'), '045: guard must close with END IF');
+    // 036 updated in place carries the full 12-role list too.
+    const sql036 = readMigration('036_add_workspaces.sql');
+    assert.ok(sql036.includes("CHECK (role IN ('pm', 'leader', 'engineer', 'reviewer', 'tester', 'deployer', 'ui_ux', 'video_producer', 'story_editor', 'planner', 'worker', 'reporter'))"),
+      '036: workspace role CHECK must list all 12 flow roles');
   });
 
   await ok('migration 029 creates agent_onboarding_sync with a unique (project, agent, role) and the never-recorded state', async () => {

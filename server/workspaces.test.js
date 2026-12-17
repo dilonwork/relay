@@ -1738,6 +1738,100 @@ async function main() {
     assert.ok(!result.package_markdown.includes('Project prompt bundle'));
   });
 
+  await ok('story_editor slot derives from the pinned definition: v2 provisions ten, v1 stays nine (ticket e599f389)', async () => {
+    // Partner-pinned v1 (the s6 seed, no story_editor anywhere):
+    // provisioning derives exactly the nine v1 slots, unaffected.
+    const v1 = await s6Seed();
+    const v1Result = await provision(v1.db, v1.ws, s4Actor(v1.db, 'joiner'));
+    assert.equal(v1Result.ok, true, JSON.stringify(v1Result));
+    assert.equal(v1Result.provisioned.length, 9, 'v1 pin provisions nine slots');
+    assert.ok(!v1Result.provisioned.some((s) => s.role === 'story_editor'), 'no story_editor slot in v1');
+
+    // A v2-shaped definition naming story_editor validates and the
+    // slot count follows the definition (no hardcoded nine).
+    const workflowsSvc = require('./workflows.js');
+    const check = workflowsSvc.validateWorkflowDefinition({
+      states: [
+        { code: 'script', label: 'Script', is_start: true, is_terminal: false },
+        { code: 'narrative_polish', label: 'Narrative polish', is_start: false, is_terminal: false },
+        { code: 'done', label: 'Done', is_start: false, is_terminal: true },
+      ],
+      transitions: [
+        { from: 'script', to: 'narrative_polish', role: 'engineer', kind: 'forward', requiresReason: false, requiresHandoff: false },
+        { from: 'narrative_polish', to: 'done', role: 'story_editor', kind: 'forward', requiresReason: false, requiresHandoff: true },
+      ],
+      roles: {
+        script: { role: 'engineer', responsibilities: 'Write the script.' },
+        narrative_polish: { role: 'story_editor', responsibilities: 'Frame the story and polish the narrative.' },
+        done: { role: null, responsibilities: 'Terminal.' },
+      },
+    });
+    assert.equal(check.ok, true, JSON.stringify(check));
+
+    // Provisioning a Workspace pinned to a v2-shaped production
+    // definition (story_editor state added) yields the tenth slot.
+    const db = new FakeDb();
+    db.seedProject('proj-yt', 'wf-prod', { name: 'YouTube', type: 'external' });
+    const pairs = [
+      ['script', 'Script', 'pm'],
+      ['story', 'Story framing', 'story_editor'],
+      ['production', 'Production', 'engineer'],
+      ['video', 'Video', 'video_producer'],
+      ['review', 'Review', 'reviewer'],
+      ['thumbnail', 'Thumbnail', 'ui_ux'],
+      ['upload', 'Upload', 'deployer'],
+    ];
+    const prod = db.seedWorkflow('wf-prod', 'proj-yt');
+    prod.name = 'Video Production';
+    Object.assign(prod, {
+      states: [
+        ...pairs.map(([code, label], i) => ({ code, label, sort_order: i + 1, is_start: i === 0, is_terminal: false })),
+        { code: 'done', label: 'Done', sort_order: pairs.length + 1, is_start: false, is_terminal: true },
+      ],
+      roles: Object.fromEntries([
+        ...pairs.map(([code, , role]) => [code, { role, responsibilities: `Own ${code}.` }]),
+        ['done', { role: null, responsibilities: 'Terminal.' }],
+      ]),
+      transitions: pairs.map(([code], i) => ({
+        from: code,
+        to: i + 1 < pairs.length ? pairs[i + 1][0] : 'done',
+        role: pairs[i][2], kind: 'forward', requiresReason: false, requiresHandoff: false,
+      })),
+    });
+    const topic = db.seedWorkflow('wf-topic', 'proj-yt');
+    topic.name = 'Topic Selection';
+    const topicPairs = [['scanning', 'Scanning', 'worker'], ['scoring', 'Scoring', 'planner'], ['decision', 'Decision', 'pm']];
+    Object.assign(topic, {
+      states: [
+        ...topicPairs.map(([code, label], i) => ({ code, label, sort_order: i + 1, is_start: i === 0, is_terminal: false })),
+        { code: 'done', label: 'Done', sort_order: topicPairs.length + 1, is_start: false, is_terminal: true },
+      ],
+      roles: Object.fromEntries([
+        ...topicPairs.map(([code, , role]) => [code, { role, responsibilities: `Own ${code}.` }]),
+        ['done', { role: null, responsibilities: 'Terminal.' }],
+      ]),
+      transitions: topicPairs.map(([code], i) => ({
+        from: code,
+        to: i + 1 < topicPairs.length ? topicPairs[i + 1][0] : 'done',
+        role: topicPairs[i][2], kind: 'forward', requiresReason: false, requiresHandoff: false,
+      })),
+    });
+    db.seedUser('joiner', { kind: 'human', roles: ['pm'] });
+    const created = await projects.createWorkspace(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-yt', name: 'Default Team',
+      actor: s4Actor(db, 'joiner'),
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    const result = await provision(db, created.workspace, s4Actor(db, 'joiner'));
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.provisioned.length, 10, 'ten slots once flow v2 names story_editor');
+    const storySlot = result.provisioned.find((s) => s.role === 'story_editor');
+    assert.ok(storySlot, 'story_editor slot provisioned');
+    assert.equal(storySlot.workflow_id, 'wf-prod');
+    assert.ok(storySlot.key && storySlot.key.length > 10, 'scoped key issued for the story_editor slot');
+    assert.ok(storySlot.onboarding.markdown.includes('Story Editor'), 'onboarding document names Story Editor');
+  });
+
   await ok('S6: an archived Project provisions nothing (ticket 9f8086c9)', async () => {
     const { db, ws } = await s6Seed();
     const project = db.projects.find((p) => p.id === 'proj-yt');
