@@ -1,4 +1,4 @@
--- Relay migration 041: add story_editor to the ticket_transitions
+-- Relay migration 044: add story_editor to the ticket_transitions
 -- actor_role CHECK (ticket e599f389): story_editor joined the JS
 -- workflow role lists (stateMachine.js ROLES, auth.js
 -- WORKFLOW_ROLES) so a workflow may name it as a state's role, but

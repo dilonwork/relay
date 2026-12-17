@@ -1,4 +1,4 @@
--- Relay migration 042: add story_editor to the
+-- Relay migration 045: add story_editor to the
 -- workspace_role_assignments role CHECK (ticket e599f389):
 -- migration 036 created the table with a CHECK listing the 11 flow
 -- roles of the time, so assigning a story_editor slot in a
@@ -13,7 +13,7 @@
 -- identical constraint there. Widening cannot break existing rows;
 -- partner Workspaces pinned to flow v1 keep their existing
 -- assignments untouched.
--- Guard (same lesson as migrations 011/034/041): the server
+-- Guard (same lesson as migrations 011/034/044): the server
 -- re-runs every migration on each startup, so the ADD must never
 -- fail on existing rows. The DROP+ADD is skipped when any stored
 -- role falls outside the 12 roles; the DROP is inside the guard so
