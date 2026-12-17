@@ -1305,6 +1305,51 @@ async function main() {
     assert.equal(db.workspacePins.length, 1, 'member move pins the workflow');
   });
 
+  await ok('2678b0e6: requiresWaiting survives normalize, create, update and publish snapshot; editor toggle bound', async () => {
+    const definition = (waiting) => ({
+      roles: {
+        working: { role: 'engineer', responsibilities: 'Work' },
+        blocked: { role: 'engineer', responsibilities: 'Wait' },
+        done: { role: null, responsibilities: 'Done' },
+      },
+      states: [
+        { code: 'working', label: 'Working', sort_order: 0, is_start: true, is_terminal: false },
+        { code: 'blocked', label: 'Blocked', sort_order: 1, is_start: false, is_terminal: false },
+        { code: 'done', label: 'Done', sort_order: 2, is_start: false, is_terminal: true },
+      ],
+      transitions: [
+        { from: 'working', to: 'blocked', role: 'engineer', kind: 'forward', requiresReason: false, requiresHandoff: false, ...(waiting === undefined ? {} : { requiresWaiting: waiting }) },
+        { from: 'blocked', to: 'working', role: 'engineer', kind: 'forward', requiresReason: false, requiresHandoff: false },
+        { from: 'working', to: 'done', role: 'engineer', kind: 'forward', requiresReason: false, requiresHandoff: false },
+      ],
+    });
+    // Normalize: true/false preserved, absent reads as false.
+    for (const [input, expected] of [[true, true], [false, false], [undefined, false]]) {
+      const clean = workflows.normalizeDefinition(definition(input));
+      assert.equal(clean.transitions[0].requiresWaiting, expected, `normalize ${input}`);
+      assert.equal(clean.transitions[1].requiresWaiting, false);
+    }
+    // Create persists the flag and publishes it in version 1.
+    const db = new FakeDb();
+    const created = await workflows.createWorkflow(db, { ...ADMIN, name: 'Waiting authoring', ...definition(true) });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    assert.equal(created.workflow.transitions[0].requiresWaiting, true, 'create persists requiresWaiting');
+    assert.equal(db.workflowVersions.length, 1);
+    assert.equal(db.workflowVersions[0].definition.transitions[0].requiresWaiting, true,
+      'publish snapshot carries requiresWaiting');
+    // Update toggling it off persists and publishes version 2.
+    const updated = await workflows.updateWorkflow(db, created.workflow.id, { ...ADMIN, ...definition(false) });
+    assert.equal(updated.ok, true, JSON.stringify(updated));
+    assert.equal(updated.workflow.transitions[0].requiresWaiting, false, 'update persists requiresWaiting=false');
+    const v2 = db.workflowVersions.find((v) => v.version === 2);
+    assert.equal(v2.definition.transitions[0].requiresWaiting, false, 'v2 snapshot carries the edit');
+    // Editor toggle present and bound (source assertion).
+    const panel = fs.readFileSync(path.join(__dirname, '..', 'src', 'WorkflowsPanel.tsx'), 'utf8');
+    assert.ok(panel.includes('checked={!!t.requiresWaiting}'), 'toggle shows the flag, absent = off');
+    assert.ok(panel.includes('setTransitionField(i, { requiresWaiting: e.target.checked })'), 'toggle writes the flag');
+    assert.ok(panel.includes('Waiting required'), 'toggle labelled like its neighbours');
+  });
+
   console.log(`\n${passed} workflow service tests passed.`);
 }
 

@@ -355,7 +355,7 @@ export default function WorkflowsPanel({ projects, createRequest, onFormOpenChan
     }
     setFormTransitions((prev) => [
       ...prev,
-      { from, to, role: formRoles[from]?.role || 'leader', requiresReason: true, requiresHandoff: false, kind: 'backward', selfCheck: false },
+      { from, to, role: formRoles[from]?.role || 'leader', requiresReason: true, requiresHandoff: false, requiresWaiting: false, kind: 'backward', selfCheck: false },
     ]);
     setNotice(`Backward transition added: ${from} → ${to} (reason required).`);
     setFormError('');
@@ -488,7 +488,7 @@ export default function WorkflowsPanel({ projects, createRequest, onFormOpenChan
     const to = formStates[1]?.code || formStates[0]?.code || '';
     setFormTransitions((prev) => [
       ...prev,
-      { from, to, role: formRoles[from]?.role || 'leader', requiresReason: false, requiresHandoff: false, kind: 'forward', selfCheck: false },
+      { from, to, role: formRoles[from]?.role || 'leader', requiresReason: false, requiresHandoff: false, requiresWaiting: false, kind: 'forward', selfCheck: false },
     ]);
   }
 
@@ -1097,6 +1097,7 @@ export default function WorkflowsPanel({ projects, createRequest, onFormOpenChan
                 <th>Role</th>
                 <th>Reason required</th>
                 <th>Handoff required</th>
+                <th>Waiting required</th>
                 <th />
               </tr>
             </thead>
@@ -1163,6 +1164,17 @@ export default function WorkflowsPanel({ projects, createRequest, onFormOpenChan
                         aria-label={`Transition ${i + 1} requires handoff`}
                       />
                       <span>Handoff required</span>
+                    </label>
+                  </td>
+                  <td>
+                    <label className="mobile-toggle">
+                      <input
+                        type="checkbox"
+                        checked={!!t.requiresWaiting}
+                        onChange={(e) => setTransitionField(i, { requiresWaiting: e.target.checked })}
+                        aria-label={`Transition ${i + 1} requires waiting_on`}
+                      />
+                      <span>Waiting required</span>
                     </label>
                   </td>
                   <td>

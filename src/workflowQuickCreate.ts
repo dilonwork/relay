@@ -33,6 +33,7 @@ export interface QuickCreateTransition {
   role: string;
   requiresReason: boolean;
   requiresHandoff: boolean;
+  requiresWaiting: boolean;
   kind: string;
   selfCheck: boolean;
 }
@@ -115,6 +116,7 @@ export function buildLinearFlow(entries: QuickCreateEntry[]): QuickCreateResult 
       role: rows[i].role as string,
       requiresReason: false,
       requiresHandoff: false,
+      requiresWaiting: false,
       kind: i === 0 ? 'pickup' : 'forward',
       selfCheck: false,
     });

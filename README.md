@@ -364,8 +364,8 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-927 tests in total: state machine 22, tickets 125, tasks 13, projects 52, workspaces 41, onboarding 62, agent-readable operating rules 13, public base URL 5, auth 44,
-admin 10, API keys 14, monitor 23, workflows 42, quick-create builder 12, documents 42, document tickets 16, document render 18, gantt helpers 37, admin nav 5, view hash 9, migrations 66, role lists 7, title bar 11, dashboard redesign 22, ticket detail redesign 20, projects redesign 27, tickets list redesign 27, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 11, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 10, admin users redesign 11.
+929 tests in total: state machine 22, tickets 126, tasks 13, projects 52, workspaces 41, onboarding 62, agent-readable operating rules 13, public base URL 5, auth 44,
+admin 10, API keys 14, monitor 23, workflows 43, quick-create builder 12, documents 42, document tickets 16, document render 18, gantt helpers 37, admin nav 5, view hash 9, migrations 66, role lists 7, title bar 11, dashboard redesign 22, ticket detail redesign 20, projects redesign 27, tickets list redesign 27, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 11, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 10, admin users redesign 11.
 
 ## Accounts & authentication
 
@@ -588,8 +588,11 @@ admin 10, API keys 14, monitor 23, workflows 42, quick-create builder 12, docume
   duration (the status badge is unchanged), and the detail page
   carries the set/clear control. A workflow definition may mark a
   transition `requiresWaiting`, making the payload mandatory for
-  that move; the platform default forces nothing (design doc
-  ch. 56).
+  that move; the flag is authorable in the workflow editor
+  ("Waiting required" toggle, ticket 2678b0e6) and preserved
+  through create, update, publish and version snapshots, while
+  definitions stored without it read as false. The platform
+  default forces nothing (design doc ch. 56).
 - **PM monitor:** the PM duty agent polls `GET /api/monitor/stalled`
   every 15 minutes for tickets stuck in a working state (or
   `needs_clarification`) with no transition for over 30 minutes. The
