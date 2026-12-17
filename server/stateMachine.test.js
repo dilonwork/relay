@@ -509,6 +509,93 @@ async function main() {
     assert.equal(sm.isTerminalFor(sm.BUILTIN_DEFINITION, 'in_dev'), false);
   });
 
+  // Per-transition actor role (ticket e9b1d134): a skip transition out
+  // of an engineer-owned state restricted to the PM.
+  const skipDefinition = (actorRole) => ({
+    states: [
+      { code: 'topic_selection', label: 'Topic selection', sort_order: 0, is_start: true, is_terminal: false },
+      { code: 'script', label: 'Script', sort_order: 1, is_start: false, is_terminal: false },
+      { code: 'done', label: 'Done', sort_order: 2, is_start: false, is_terminal: true },
+    ],
+    transitions: [
+      { from: 'topic_selection', to: 'script', role: 'engineer', kind: 'forward', requiresReason: true, requiresHandoff: false, selfCheck: false, ...(actorRole === undefined ? {} : { actorRole }) },
+      { from: 'script', to: 'done', role: 'engineer', kind: 'forward', requiresReason: false, requiresHandoff: false, selfCheck: false },
+    ],
+    roles: { topic_selection: 'engineer', script: 'engineer', done: null },
+  });
+
+  await ok('e9b1d134: actorRole restricts a skip transition to that role alone', async () => {
+    const def = skipDefinition('pm');
+    const attempt = (roles) => sm.validateTransitionFor(def, {
+      ticket: ticket('topic_selection', 'dev-1'), actorId: 'actor-1', actorRoles: roles,
+      toStatus: 'script', reason: 'skip: topic already decided',
+      roleOverrides: { topic_selection: { role: 'engineer' } },
+    });
+    const refused = attempt(['engineer']);
+    assert.equal(refused.ok, false, 'source-state owner is refused');
+    assert.equal(refused.error, 'wrong_role');
+    assert.match(refused.message, /requires role pm/);
+    assert.equal(refused.attemptedRole, 'pm');
+    const allowed = attempt(['pm']);
+    assert.equal(allowed.ok, true, allowed.message || 'pm succeeds');
+    assert.equal(allowed.rule.role, 'pm', 'history records the actor role exercised');
+    assert.equal(allowed.attemptedRole, 'pm');
+    // The UI helper offers the move to the actor role only.
+    assert.deepEqual(sm.allowedTransitionsFor(def, ticket('topic_selection'), 'pm').map((t) => t.to), ['script', 'cancelled']);
+    assert.deepEqual(sm.allowedTransitionsFor(def, ticket('topic_selection'), 'engineer'), []);
+    // effectiveTransitionRole: actorRole wins over the roles map.
+    assert.equal(sm.effectiveTransitionRole(def.transitions[0], 'engineer'), 'pm');
+  });
+
+  await ok('e9b1d134: absent or null actorRole keeps legacy source-role enforcement', async () => {
+    for (const actorRole of [undefined, null]) {
+      const def = skipDefinition(actorRole);
+      const engineer = sm.validateTransitionFor(def, {
+        ticket: ticket('topic_selection', 'dev-1'), actorId: 'eng-1', actorRoles: ['engineer'],
+        toStatus: 'script', reason: 'go',
+      });
+      assert.equal(engineer.ok, true, `actorRole ${actorRole}: engineer still moves it`);
+      assert.equal(engineer.rule.role, 'engineer');
+      const pm = sm.validateTransitionFor(def, {
+        ticket: ticket('topic_selection', 'dev-1'), actorId: 'pm-1', actorRoles: ['pm'],
+        toStatus: 'script', reason: 'go',
+      });
+      assert.equal(pm.ok, false);
+      assert.equal(pm.error, 'wrong_role');
+      assert.match(pm.message, /requires role engineer/);
+    }
+    // Built-in definition carries no actorRole anywhere.
+    assert.ok(sm.BUILTIN_DEFINITION.transitions.every((t) => !('actorRole' in t)));
+  });
+
+  await ok('e9b1d134: actorRole governs a pickup transition; old snapshot unaffected', async () => {
+    const pickupDef = (actorRole) => ({
+      states: [
+        { code: 'queued', label: 'Queued', sort_order: 0, is_start: true, is_terminal: false },
+        { code: 'working', label: 'Working', sort_order: 1, is_start: false, is_terminal: false },
+        { code: 'done', label: 'Done', sort_order: 2, is_start: false, is_terminal: true },
+      ],
+      transitions: [
+        { from: 'queued', to: 'working', role: 'engineer', kind: 'pickup', requiresReason: false, requiresHandoff: false, selfCheck: false, ...(actorRole === undefined ? {} : { actorRole }) },
+        { from: 'working', to: 'done', role: 'engineer', kind: 'forward', requiresReason: false, requiresHandoff: false, selfCheck: false },
+      ],
+      roles: { queued: 'engineer', working: 'engineer', done: null },
+    });
+    const attempt = (def, roles) => sm.validateTransitionFor(def, {
+      ticket: ticket('queued', null), actorId: 'actor-1', actorRoles: roles, toStatus: 'working',
+    });
+    // A ticket pinned to the old snapshot (no actorRole) keeps the
+    // legacy pickup role even after a new version restricts it.
+    assert.equal(attempt(pickupDef(undefined), ['engineer']).ok, true, 'old snapshot: engineer picks up');
+    const restricted = pickupDef('leader');
+    const refused = attempt(restricted, ['engineer']);
+    assert.equal(refused.ok, false, 'new snapshot: engineer refused the pickup');
+    assert.equal(refused.error, 'wrong_role');
+    assert.match(refused.message, /requires role leader/);
+    assert.equal(attempt(restricted, ['leader']).ok, true, 'new snapshot: leader picks up');
+  });
+
+
   console.log(`\n${passed} state machine tests passed.`);
 }
 

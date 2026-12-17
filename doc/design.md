@@ -76,6 +76,7 @@ Tickets carry project development work through a pipeline: the PM creates a requ
 54. Non-Standard Ports Behind Nginx Paths; 443 the Single Entry
 55. Manage Key Is a Platform Operation: Session-Only Key Management
 56. Ticket Waiting Condition: waiting_on
+57. Per-Transition Actor Role: actorRole
 - Appendix A State Code Reference
 - Appendix B Ticket Lifecycle Example
 
@@ -3950,3 +3951,92 @@ refusal, and — through the real `updateTicketWaiting` path — that
 declaring or clearing a wait neither delays stall surfacing nor
 resets the reminder episode; `migrations.test.js` pins the 040
 and 046 SQL statically.
+
+## 57. Per-Transition Actor Role: actorRole (ticket e9b1d134)
+
+### Problem
+
+A transition's role is derived from its from-state's owner in the
+roles map (ch. 15), so every forward move out of a state belongs to
+that state's role. YouTube flow v2 needs skip transitions
+(`topic_selection -> script`, `script -> visual_assets`,
+`visual_assets -> video_production`) that only the PM may take —
+the source states are owned by other roles, and the deviation of
+leaving the skips to the source role was not accepted (Dylan,
+2026-12-16). Overloading the stored `role` field cannot express
+this: the editor always sends a derived role, so normalize cannot
+distinguish explicit intent from derivation, and freezing derived
+roles would silently break state-owner reassignment (the tradeoff
+already documented for return transitions, ch. 42).
+
+### Semantics (locked)
+
+- A transition may carry an optional `actorRole`. Present, it is
+  the only role that may perform that transition, ahead of both
+  the derived/stored role and the roles-map override (ch. 14).
+  Absent or `null` is the legacy behavior exactly: forward and
+  pickup moves belong to the from-state's role, backward/return
+  moves keep their designer-set role.
+- Validation: `actorRole`, when present and non-null, must be a
+  workflow role (the same list the roles map validates against,
+  `story_editor` included). An invalid value fails definition
+  validation cleanly; it is never silently dropped, or the
+  designer would believe a transition is restricted when it is
+  not. A present-but-unknown value in a hand-edited stored
+  definition fails closed at enforcement: no account holds it, so
+  the attempt is refused naming it.
+- Storage: `normalizeDefinition` preserves `actorRole`; absent or
+  `null` stays absent in the stored JSON, so legacy definitions
+  normalize byte-identically (no spurious version publish) and
+  clearing the editor selector restores the default with no
+  residue. Every transition-rebuild site was audited: normalize
+  preserves; `definitionFromRow` / `definitionFromVersionRow` /
+  `definitionSnapshotFromRow` pass transitions through;
+  create/update publish snapshots carry the normalized
+  transitions; the editor load (clone), duplicate draft (clone)
+  and submit (spread) round-trip it; quick-create and the example
+  templates author new definitions and simply carry no
+  `actorRole` (the default).
+- Enforcement reads the ticket's pinned snapshot definition, so
+  publishing a version that adds or removes an `actorRole` never
+  changes the rules under an in-flight ticket. A refused attempt
+  is `403 wrong_role` naming the required role, with no history
+  row, like every refusal (ch. 7); a successful move records the
+  actor role as the role exercised. The workflow-scoped gate
+  (ch. 46) checks the same effective role, and an `actorRole` no
+  state owner covers counts as a flow role, so provisioning still
+  creates its slot and assignment.
+- Claim behavior: a pickup performed through the transitions
+  endpoint is a transition like any other, so an `actorRole` on
+  the pickup transition governs it. The in-place claim endpoint
+  (`POST /api/tickets/:id/claim`) is an assignment, not a
+  transition, and keeps its state-owner rule unchanged — claim
+  rules were not redesigned by this ticket. Designers who
+  restrict a pickup transition should note the claim itself still
+  belongs to the state owner.
+- Cancel stays the implicit PM-only rule and carries no
+  `actorRole`. No migration; existing workflows, snapshots and
+  the built-in Default definition are unchanged, and nothing is
+  republished by this change.
+
+### Editor
+
+The Transitions table gains an "Actor role" selector beside the
+reason/handoff/waiting toggles: "Source state role (default)"
+clears `actorRole`, otherwise the workflow roles. Load and save
+round-trip the value; the derived Role column still shows the
+from-state's role. Existing themed form controls only, so dark
+mode stays dark and the mobile card layout carries the field with
+its label.
+
+### Tests
+
+`stateMachine.test.js` covers the PM-only skip shape (source owner
+refused naming `pm`, PM succeeds, history role, allowed-transitions
+offering), absent/null legacy enforcement, and a pickup transition
+under old vs new snapshots. `workflows.test.js` covers normalize
+preserve/omit, validation (valid, `story_editor`, null, invalid),
+create/publish snapshot persistence, clearing on update, flow-role
+provisioning for an actor-only role, editor selector binding, and
+an in-flight ticket resolving its v1 snapshot after v2 restricts
+the move.

@@ -147,6 +147,10 @@ export interface WorkflowTransition {
   requiresWaiting?: boolean;
   kind: string;
   selfCheck: boolean;
+  // Ticket e9b1d134: optional per-transition actor role — the only
+  // role that may perform this transition. Absent or null means the
+  // derived source-state role decides, as before.
+  actorRole?: string | null;
 }
 
 export interface Workflow {
@@ -330,6 +334,9 @@ export interface LegalTransition {
   requiresHandoff: boolean;
   selfCheck: boolean;
   kind: string;
+  // Ticket e9b1d134: present only when the transition restricts its
+  // actor to one role ahead of the derived source-state role.
+  actorRole?: string | null;
 }
 
 // A document filed in the platform (design doc ch. 17): title,
