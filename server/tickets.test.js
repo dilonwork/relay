@@ -4191,6 +4191,16 @@ async function main() {
     // and reminder episode key on the latest applied row, and a
     // waiting declaration must reset neither (migration 046).
     assert.ok(history.every((tr) => tr.from_status === 'in_dev' && tr.to_status === 'in_dev' && tr.result === 'waiting'));
+    // Attribution (ticket e599f389): a story_editor actor's waiting
+    // history row names story_editor, not a fallback role.
+    const se = db.seedTicket({ status: 'in_dev', assignee_id: 'se-1', developer_id: 'se-1' });
+    const seSet = await tickets.updateTicketWaiting(db, se.id, {
+      actorId: 'se-1', actorRoles: ['story_editor'], waitingOn: 'dylan', reason: 'Story direction decision',
+    });
+    assert.equal(seSet.ok, true, JSON.stringify(seSet));
+    const seHistory = db.transitions.filter((tr) => tr.ticket_id === se.id);
+    assert.equal(seHistory.length, 1);
+    assert.equal(seHistory[0].actor_role, 'story_editor');
     // Clearing an already-clear ticket is a no-op with no row.
     const again = await tickets.updateTicketWaiting(db, t.id, {
       actorId: 'pm-1', actorRoles: ['pm'], waitingOn: null,

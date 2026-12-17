@@ -1,4 +1,4 @@
--- Relay migration 040: add story_editor to the users roles CHECK
+-- Relay migration 043: add story_editor to the users roles CHECK
 -- (ticket e599f389): the role was added to the JS role lists
 -- (stateMachine.js ROLES, auth.js WORKFLOW_ROLES, frontend ALL_ROLES)
 -- for YouTube flow v2 story framing / narrative polish states, but
@@ -14,8 +14,8 @@
 -- a subset of the old 13, all still allowed.
 -- Story editor is a workflow role, not an account-only role: it is
 -- added to server/stateMachine.js ROLES, so a workflow may name it
--- as the role responsible for a state, migration 041 adds it to the
--- ticket_transitions actor_role CHECK, and migration 042 to the
+-- as the role responsible for a state, migration 044 adds it to the
+-- ticket_transitions actor_role CHECK, and migration 045 to the
 -- workspace_role_assignments role CHECK, for the same reason.
 -- Guard (same lesson as migrations 011/014/016/027/034): the server
 -- re-runs every migration on each startup, so the ADD must never

@@ -113,12 +113,13 @@ const WAITING_ON_VALUES = ['agent', 'dylan', 'external'];
 // so this is a sanity bound only — long enough for a real blocker
 // note, short enough for a badge tooltip and a history row.
 const WAITING_REASON_MAX_LENGTH = 500;
-// The ticket_transitions actor_role CHECK list (migration 035): a
+// The ticket_transitions actor_role CHECK list (migration 044, all
+// 12 workflow roles including story_editor, ticket e599f389): a
 // waiting history row must name one of these roles even when the
 // actor was authorized as the assignee rather than by role.
 const WAITING_HISTORY_ROLES = [
   'pm', 'leader', 'engineer', 'reviewer', 'tester', 'deployer',
-  'ui_ux', 'video_producer', 'planner', 'worker', 'reporter',
+  'ui_ux', 'video_producer', 'story_editor', 'planner', 'worker', 'reporter',
 ];
 
 // Clean a waiting payload ({ waiting_on, reason }) into the stored
