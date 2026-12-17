@@ -165,7 +165,7 @@ relay/
 │   ├── viewHash.test.js
 │   └── migrations.test.js
 ├── db/
-│   └── migrations/       # schema as SQL migrations (001-045)
+│   └── migrations/       # schema as SQL migrations (001-046)
 ├── doc/
 │   └── design.md         # design document (Traditional Chinese)
 ├── screenshots/          # README screenshots (see screenshots/README.md)
@@ -195,7 +195,7 @@ not done by the code in this repo; the server creates the `tickets`,
 `monitor_reminders`, `workflows`, `tasks`, `workspaces`,
 `workspace_members`, `workspace_role_assignments` and
 `workspace_member_removals` tables itself on startup (migrations
-`db/migrations/001-045`). The `tasks` table holds the Task sub-dimension
+`db/migrations/001-046`). The `tasks` table holds the Task sub-dimension
 under Tickets: leaders decompose a ticket into Tasks (Pending / In
 Progress / Completed), engineers update Task statuses, and the ticket
 detail and list payloads carry `task_completed` / `task_total`.
@@ -342,9 +342,9 @@ way, including the three-layer role-map fallback and the delete rules.
 Custom workflow definitions are covered too: the three example flows
 are walked end to end (including the backward move), the definition
 validator's rules are tested case by case, and the migration files
-(001-045) are checked statically, including the Workspace schema and
+(001-046) are checked statically, including the Workspace schema and
 backfill guards in 036, the removal tombstones in 038, and the
-merged/archived project columns and handoff link in 039, and the story_editor role CHECK widenings in 043-045. The document service is tested the
+merged/archived project columns and handoff link in 039, the story_editor role CHECK widenings in 043-045, and the waiting result CHECK widening in 046. The document service is tested the
 same way, including the filename slug, the project scope rules, the
 project ownership (project_id stored and returned, the list filters by
 project, unassigned documents show as Unassigned, the agent upload
@@ -364,8 +364,8 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-925 tests in total: state machine 22, tickets 125, tasks 13, projects 52, workspaces 41, onboarding 62, agent-readable operating rules 13, public base URL 5, auth 44,
-admin 10, API keys 14, monitor 22, workflows 42, quick-create builder 12, documents 42, document tickets 16, document render 18, gantt helpers 37, admin nav 5, view hash 9, migrations 65, role lists 7, title bar 11, dashboard redesign 22, ticket detail redesign 20, projects redesign 27, tickets list redesign 27, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 11, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 10, admin users redesign 11.
+927 tests in total: state machine 22, tickets 125, tasks 13, projects 52, workspaces 41, onboarding 62, agent-readable operating rules 13, public base URL 5, auth 44,
+admin 10, API keys 14, monitor 23, workflows 42, quick-create builder 12, documents 42, document tickets 16, document render 18, gantt helpers 37, admin nav 5, view hash 9, migrations 66, role lists 7, title bar 11, dashboard redesign 22, ticket detail redesign 20, projects redesign 27, tickets list redesign 27, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 11, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 10, admin users redesign 11.
 
 ## Accounts & authentication
 
@@ -579,7 +579,10 @@ admin 10, API keys 14, monitor 22, workflows 42, quick-create builder 12, docume
   atomically with the move. Any status transition clears the
   condition unless the payload sets a new one; a claim clears it; a
   terminal ticket never carries one, so the badge can never go
-  stale. Every set/change/clear writes a history row. The list
+  stale. Every set/change/clear writes a history row with
+  `result: 'waiting'` (migration 046) — audit, not a move, so the
+  stall monitor's clock ignores it; re-setting the identical
+  condition is a no-op. The list
   filters with `?waiting_on=agent|dylan|external|none`, the ticket
   list and detail show a `Waiting: Dylan/Agent/External` badge with
   duration (the status badge is unchanged), and the detail page

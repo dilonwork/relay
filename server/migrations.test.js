@@ -1154,6 +1154,28 @@ async function main() {
     assert.ok(sql.includes('8e8d615a'), '040: header must name this ticket');
   });
 
+  await ok('migration 046 widens ticket_transitions result CHECK with waiting, guarded (ticket 8e8d615a)', async () => {
+    const sql = readMigration('046_ticket_transitions_result_waiting.sql');
+    assert.ok(sql.includes('DROP CONSTRAINT IF EXISTS ticket_transitions_result_check'),
+      '046: missing DROP for ticket_transitions_result_check');
+    assert.ok(sql.includes('ADD CONSTRAINT ticket_transitions_result_check CHECK'),
+      '046: missing ADD for ticket_transitions_result_check');
+    assert.ok(sql.includes("result IN ('applied', 'rejected', 'waiting')"),
+      '046: waiting must join applied/rejected in the CHECK list');
+    assert.ok(sql.includes('DO $$'), '046: DROP+ADD must be inside a DO block guard');
+    assert.ok(sql.includes("FROM ticket_transitions WHERE result NOT IN ('applied', 'rejected', 'waiting')"),
+      '046: guard must check stored results');
+    assert.ok(sql.indexOf('DROP CONSTRAINT IF EXISTS ticket_transitions_result_check') > sql.indexOf('DO $$'),
+      '046: DROP inside guard');
+    assert.ok(sql.includes('END IF;'), '046: guard must close with END IF');
+    assert.ok(sql.includes('8e8d615a'), '046: header must name this ticket');
+    // 002 is updated in place so a fresh database starts with the
+    // full list (the 043-045 convention).
+    const base = readMigration('002_create_ticket_transitions.sql');
+    assert.ok(base.includes("CHECK (result IN ('applied', 'rejected', 'waiting'))"),
+      '002: result CHECK must carry waiting for fresh databases');
+  });
+
   console.log(`\n${passed} migration tests passed.`);
 }
 

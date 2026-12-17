@@ -13,6 +13,9 @@
 -- again for the planner, worker and reporter roles: 10 roles in
 -- total. Guest and admin are deliberately not in the
 -- list: guest is read-only and admin does not transition.
+-- The result CHECK includes 'waiting' (migration 046, ticket
+-- 8e8d615a): a waiting-condition history row is audit, not a move,
+-- so the stall monitor's applied-only clock ignores it.
 -- Idempotent: safe to run on every server startup.
 
 CREATE TABLE IF NOT EXISTS ticket_transitions (
@@ -26,7 +29,7 @@ CREATE TABLE IF NOT EXISTS ticket_transitions (
   reason TEXT NOT NULL DEFAULT '',
   artifacts JSONB NOT NULL DEFAULT '[]'::jsonb,
   result TEXT NOT NULL DEFAULT 'applied'
-    CHECK (result IN ('applied', 'rejected')),
+    CHECK (result IN ('applied', 'rejected', 'waiting')),
   created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 

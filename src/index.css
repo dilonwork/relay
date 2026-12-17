@@ -757,6 +757,10 @@ tbody tr.selected { background: var(--card-selected); }
 
 .badge.applied { background: var(--tint-green-bg); color: var(--tint-green-text); }
 .badge.rejected { background: var(--tint-red-bg); color: var(--tint-red-text); }
+/* Waiting-condition history rows (ticket 8e8d615a): result
+   'waiting' is audit, not a move — amber tint, theme variables
+   only, so dark mode stays dark. */
+.badge.waiting { background: var(--tint-amber-bg); color: var(--tint-amber-text); }
 /* One Done colour (ticket e54fb591): every non-cancelled terminal
    state (delivered, published, feedback, done, …) shares the same
    badge tint via done-terminal; the label keeps the status name.

@@ -8,6 +8,7 @@
 // tested at their boundaries without waiting.
 const assert = require('node:assert/strict');
 const monitor = require('./monitor.js');
+const tickets = require('./tickets.js');
 const workflows = require('./workflows.js');
 const sm = require('./stateMachine.js');
 const examples = require('./workflowExamples.js');
@@ -91,6 +92,12 @@ class FakeDb {
     return sql.replace(/\s+/g, ' ').trim();
   }
 
+  // updateTicketWaiting runs in a transaction; the fake is already
+  // atomic enough for the integration test below.
+  async withTransaction(fn) {
+    return fn(this);
+  }
+
   async query(text, params = []) {
     const sql = this._norm(text);
 
@@ -130,6 +137,32 @@ class FakeDb {
         .filter((tr) => tr.ticket_id === params[0])
         .sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : (a.id < b.id ? -1 : 1)));
       return { rows: rows.map((tr) => ({ ...tr })) };
+    }
+    // Waiting-condition write path (ticket 8e8d615a): the
+    // integration test PATCHes through tickets.updateTicketWaiting
+    // (applyWaiting), so the fake understands its two writes. The
+    // history row is stamped one minute before NOW — "just now"
+    // relative to the test clock — whatever the wall clock says.
+    if (sql.startsWith('UPDATE tickets SET waiting_on')) {
+      const t = this.tickets.find((x) => x.id === params[3]);
+      if (!t) return { rows: [] };
+      t.waiting_on = params[0];
+      t.waiting_reason = params[1];
+      t.waiting_since = params[2] ? iso(-1) : null;
+      return { rows: [{ ...t }] };
+    }
+    if (sql.startsWith('INSERT INTO ticket_transitions')) {
+      const tr = {
+        id: `transition-${++this.seq}`,
+        ticket_id: params[0], actor_id: params[1], actor_role: params[2],
+        from_status: params[3], to_status: params[4], reason: params[5],
+        handoff: params[6], artifacts: JSON.parse(params[7]),
+        result: sql.includes("'rejected'") ? 'rejected'
+          : sql.includes("'waiting'") ? 'waiting' : 'applied',
+        created_at: iso(-1),
+      };
+      this.transitions.push(tr);
+      return { rows: [{ ...tr }] };
     }
     if (sql.startsWith('SELECT * FROM monitor_reminders WHERE ticket_id = ANY($1)')) {
       return { rows: this.reminders.filter((r) => params[0].includes(r.ticket_id)).map((r) => ({ ...r })) };
@@ -632,6 +665,67 @@ async function main() {
       actorId: 'pm-1', actorRoles: ['pm'], now: NOW,
     });
     assert.deepEqual([ack.ok, ack.status, ack.error], [false, 400, 'not_stalled']);
+  });
+
+  // Review fix (ticket 8e8d615a): the waiting history row used to
+  // be written 'applied', so declaring a wait reset the stall
+  // clock and the reminder episode — a ticket 29 minutes into a
+  // working state surfaced at 59, and repeated re-declaring
+  // suppressed it indefinitely. This goes through the real
+  // updateTicketWaiting/applyWaiting path, not seeded rows.
+  await ok('8e8d615a: declaring/clearing a wait neither delays stall surfacing nor resets the episode', async () => {
+    const db = new FakeDb();
+    const { ticketId } = seedTicket(db, {
+      title: 'old dev', status: 'in_dev', assignee_id: 'eng-1', transitionMinutesAgo: 31,
+    });
+    const first = await monitor.acknowledgeReminder(db, ticketId, { ...PM, now: NOW });
+    assert.equal(first.ok, true, JSON.stringify(first));
+    assert.equal(first.reminder.reminder_count, 1);
+
+    const set = await tickets.updateTicketWaiting(db, ticketId, {
+      actorId: 'eng-1', actorRoles: ['engineer'],
+      waitingOn: 'agent', reason: 'needs reviewer answer',
+    });
+    assert.equal(set.ok, true, JSON.stringify(set));
+    const waitingRows = db.transitions.filter((tr) => tr.ticket_id === ticketId && tr.result === 'waiting');
+    assert.equal(waitingRows.length, 1, 'the declaration is audited as a waiting row');
+
+    // Surfaces immediately, clocked from the last applied
+    // transition, with the reminder episode intact.
+    let rows = await monitor.listStalled(db, { now: NOW });
+    assert.equal(rows.length, 1, 'still stalled right after declaring the wait');
+    assert.equal(rows[0].stalled_since, iso(-31));
+    assert.equal(rows[0].stalled_minutes, 31);
+    assert.equal(rows[0].waiting_on, 'agent');
+    assert.equal(rows[0].reminder_count, 1, 'episode not reset by the declaration');
+    assert.equal(rows[0].needs_reminder, false, 'just reminded, same episode');
+
+    // Repeated re-declaring cannot suppress it either.
+    for (const [waitingOn, reason] of [['external', 'vendor ticket'], ['agent', 'still waiting']]) {
+      const again = await tickets.updateTicketWaiting(db, ticketId, {
+        actorId: 'pm-1', actorRoles: ['pm'], waitingOn, reason,
+      });
+      assert.equal(again.ok, true, JSON.stringify(again));
+    }
+    rows = await monitor.listStalled(db, { now: at(15) });
+    assert.equal(rows.length, 1, 're-declaring does not suppress surfacing');
+    assert.equal(rows[0].stalled_since, iso(-31));
+    assert.equal(rows[0].reminder_count, 1);
+    assert.equal(rows[0].needs_reminder, true, 'next reminder due on the original episode');
+    const second = await monitor.acknowledgeReminder(db, ticketId, { ...PM, now: at(15) });
+    assert.equal(second.reminder.reminder_count, 2, 'count continues, never restarts');
+
+    // Clearing does not reset the plain stall clock.
+    const cleared = await tickets.updateTicketWaiting(db, ticketId, {
+      actorId: 'pm-1', actorRoles: ['pm'], waitingOn: null,
+    });
+    assert.equal(cleared.ok, true, JSON.stringify(cleared));
+    rows = await monitor.listStalled(db, { now: at(15) });
+    assert.equal(rows.length, 1, 'still stalled after clearing');
+    assert.equal(rows[0].stalled_since, iso(-31));
+    assert.equal(rows[0].stalled_minutes, 46);
+    assert.equal(rows[0].waiting_on, null);
+    assert.equal(rows[0].reminder_count, 2, 'episode survives the clear');
   });
 
   console.log(`\n${passed} PM stall monitor tests passed.`);
