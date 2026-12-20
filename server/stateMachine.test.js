@@ -595,6 +595,50 @@ async function main() {
     assert.equal(attempt(restricted, ['leader']).ok, true, 'new snapshot: leader picks up');
   });
 
+  await ok('443c1ca1: missingHistoryGate counts applied post-return passes only', async () => {
+    const definition = {
+      states: [
+        { code: 'working', label: 'Working', sort_order: 0, is_start: true, is_terminal: false },
+        { code: 'review', label: 'Review', sort_order: 1, is_start: false, is_terminal: false },
+        { code: 'upload', label: 'Upload', sort_order: 2, is_start: false, is_terminal: false },
+        { code: 'published', label: 'Published', sort_order: 3, is_start: false, is_terminal: true },
+      ],
+      transitions: [
+        { from: 'working', to: 'review', role: 'engineer', kind: 'forward', requiresReason: false, requiresHandoff: false, selfCheck: false },
+        { from: 'review', to: 'upload', role: 'reviewer', kind: 'forward', requiresReason: false, requiresHandoff: false, selfCheck: false },
+        { from: 'review', to: 'working', role: 'reviewer', kind: 'return', requiresReason: true, requiresHandoff: false, selfCheck: false },
+        { from: 'upload', to: 'published', role: 'deployer', kind: 'forward', requiresReason: false, requiresHandoff: false, selfCheck: false, requiresHistory: [{ from: 'review', to: 'upload' }] },
+        { from: 'upload', to: 'working', role: 'deployer', kind: 'backward', requiresReason: true, requiresHandoff: false, selfCheck: false },
+      ],
+      roles: { working: 'engineer', review: 'reviewer', upload: 'deployer', published: null },
+    };
+    const rule = definition.transitions[3];
+    const row = (from_status, to_status, result = 'applied') => ({ from_status, to_status, result });
+    // No history, or only non-applied rows: gate missing, named.
+    assert.deepEqual(sm.missingHistoryGate(definition, rule, []), { from: 'review', to: 'upload' });
+    assert.deepEqual(
+      sm.missingHistoryGate(definition, rule, [row('review', 'upload', 'waiting'), row('review', 'upload', 'rejected')]),
+      { from: 'review', to: 'upload' }, 'waiting/rejected rows are not gate passes');
+    // Applied pass satisfies.
+    assert.equal(sm.missingHistoryGate(definition, rule, [row('working', 'review'), row('review', 'upload')]), null);
+    // A later return invalidates the pass; re-passing satisfies again.
+    assert.deepEqual(
+      sm.missingHistoryGate(definition, rule, [row('review', 'upload'), row('upload', 'working')]),
+      { from: 'review', to: 'upload' }, 'backward move invalidates the earlier pass');
+    assert.equal(
+      sm.missingHistoryGate(definition, rule, [row('review', 'upload'), row('review', 'working'), row('working', 'review'), row('review', 'upload')]),
+      null, 'gate re-passed after the return');
+    // Ungated rules never report a missing gate.
+    assert.equal(sm.missingHistoryGate(definition, definition.transitions[0], []), null);
+    assert.equal(sm.missingHistoryGate(definition, { ...rule, requiresHistory: [] }, []), null);
+    // Offerings carry the gate list only when declared.
+    const offered = sm.allowedTransitionsFor(definition, ticket('upload', null), 'deployer');
+    assert.deepEqual(offered.find((x) => x.to === 'published').requiresHistory, [{ from: 'review', to: 'upload' }]);
+    assert.ok(!('requiresHistory' in offered.find((x) => x.to === 'working')), 'legacy offering unchanged');
+    // Built-in definition carries no requiresHistory anywhere.
+    assert.ok(sm.BUILTIN_DEFINITION.transitions.every((t) => !('requiresHistory' in t)));
+  });
+
 
   console.log(`\n${passed} state machine tests passed.`);
 }

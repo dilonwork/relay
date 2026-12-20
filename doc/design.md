@@ -77,6 +77,7 @@ Tickets carry project development work through a pipeline: the PM creates a requ
 55. Manage Key Is a Platform Operation: Session-Only Key Management
 56. Ticket Waiting Condition: waiting_on
 57. Per-Transition Actor Role: actorRole
+58. Required Prior Gate History: requiresHistory
 - Appendix A State Code Reference
 - Appendix B Ticket Lifecycle Example
 
@@ -4040,3 +4041,111 @@ create/publish snapshot persistence, clearing on update, flow-role
 provisioning for an actor-only role, editor selector binding, and
 an in-flight ticket resolving its v1 snapshot after v2 restricts
 the move.
+
+## 58. Required Prior Gate History: requiresHistory (ticket 443c1ca1)
+
+### Problem
+
+Dylan directive 2026-12-19: no video publishes without passing
+review. Videos had gone public first with ticket state backfilled
+afterwards, bypassing review off-system. The workflow graph forces
+sequential states, but nothing enforces that the review gate was
+actually passed before a ticket reaches its terminal state, and a
+skip transition could silently bypass it. The platform needs a
+guard a definition can attach to a (typically terminal) transition:
+this move may execute only when named earlier moves are in the
+ticket's history.
+
+### Semantics (locked)
+
+- A transition may carry an optional `requiresHistory`: a list of
+  `{from, to}` state-code gate pairs. Absent or empty is today's
+  behavior byte-identical. Present, every listed gate must appear
+  in the ticket's applied transition history before the move may
+  execute.
+- Satisfaction: an applied (`result='applied'`) history row
+  matching `{from, to}` counts; waiting and rejected rows never
+  do. A later return/backward transition invalidates earlier gate
+  passes — the gate must occur again after the most recent
+  return/backward row. This is the whole point of the guard:
+  review passed, then work sent back and changed, must be
+  re-reviewed before publish; a stale pre-return review does not
+  satisfy the gate. History rows carry no kind, so a past row's
+  kind is read from the pinned definition transition matching its
+  `{from, to}`; a pair the definition does not list (claim rows,
+  waiting rows, moves from an older definition) is never a return.
+- Enforcement sits in the transition endpoint after the existing
+  role/reason/handoff/waiting checks pass, so an unauthorized
+  caller learns nothing about gates. A missing gate is
+  `409 gate_not_passed`, naming the first missing `{from, to}`
+  pair in the message and in the structured `missingGate` field;
+  no history row is written for the rejection (ch. 7 posture) and
+  the ticket state is unchanged.
+- Validation at definition authoring: entries must reference
+  states defined in the workflow, `from != to`, duplicates are
+  deduplicated, and the deduplicated list is capped at 10.
+  Invalid entries fail validation cleanly, never silently
+  dropped, or the designer would believe a publish is gated when
+  it is not. A gate pair need not itself be a defined transition;
+  the editor offers the defined transitions as the pick list.
+- Storage: `normalizeDefinition` preserves `requiresHistory`
+  (deduplicated, `{from, to}` pairs only); absent, `null` or empty
+  stays absent in the stored JSON, so legacy definitions
+  normalize byte-identically and clearing every gate restores the
+  ungated move with no residue. Every transition-rebuild site was
+  audited: normalize preserves; `definitionFromRow` /
+  `definitionFromVersionRow` / `definitionSnapshotFromRow` pass
+  transitions through; create/update publish snapshots carry the
+  normalized transitions; the editor load (clone), duplicate
+  draft (clone) and submit (spread) round-trip it, and state
+  rename/remove re-point or strip gate pairs so they never
+  dangle; quick-create and the example templates author new
+  definitions and simply carry no `requiresHistory` (ungated).
+- Enforcement reads the ticket's pinned snapshot definition, so
+  publishing a version that adds or removes a gate never changes
+  the rules under an in-flight ticket; existing workflows and
+  in-flight tickets are unaffected, and nothing is republished by
+  this change. Claim/pickup transitions may carry
+  `requiresHistory` like any transition, with no special case: a
+  pickup through the transitions endpoint is gated, while the
+  in-place claim endpoint is an assignment, not a transition, and
+  keeps its state-owner rule (the ch. 57 posture). Cancel stays
+  the implicit PM-only rule and carries no gate. No migration;
+  the built-in Default definition is unchanged.
+- Platform capability only: this ticket does not edit the live
+  YouTube definition. PM follow-up after delivery, via the admin
+  editor: confirm the exact state codes against the live flow
+  definition, set `upload -> published` to require the review
+  gate history (per the decomposition: `review -> thumbnail_title`
+  and `final_design_review -> review`), publish the new version,
+  and upgrade the default Workspace pin. Partner Workspaces stay
+  on their pinned version until separately upgraded.
+
+### Editor
+
+The Transitions table gains a "Gate history required" column
+beside Actor role and the reason/handoff/waiting toggles: current
+gates render as removable chips, and a dropdown of the workflow's
+defined transitions (excluding the transition itself and gates
+already listed, capped at 10) adds a pair. Load and save
+round-trip the list; removing the last gate sends an empty list,
+which normalize omits. Existing themed form controls only, so
+dark mode stays dark and the mobile card layout carries the field
+with its label.
+
+### Tests
+
+`stateMachine.test.js` covers `missingHistoryGate` directly:
+applied-only counting, return/backward invalidation and
+re-passing, ungated rules, allowed-transitions offering carrying
+the gate list only when declared. `workflows.test.js` covers
+normalize preserve/dedupe/omit, validation (defined states,
+unknown state, loop, non-list, over-cap), create/publish snapshot
+persistence, clearing on update, and editor binding.
+`tickets.test.js` covers the endpoint: wrong-role caller learns
+nothing, `409 gate_not_passed` naming the first missing gate with
+the structured field, no history row and unchanged state,
+multiple gates all required, return invalidation end to end,
+publish after both gates pass post-return, legacy ungated
+definition unchanged, and snapshot enforcement with an in-flight
+ticket on the old snapshot unaffected.

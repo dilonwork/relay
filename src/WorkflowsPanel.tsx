@@ -428,6 +428,16 @@ export default function WorkflowsPanel({ projects, createRequest, onFormOpenChan
           ...t,
           from: t.from === old.code ? (patch.code as string) : t.from,
           to: t.to === old.code ? (patch.code as string) : t.to,
+          // Gate pairs re-point with the rename too (ticket
+          // 443c1ca1), so a requiresHistory entry never dangles.
+          ...(t.requiresHistory
+            ? {
+                requiresHistory: t.requiresHistory.map((g) => ({
+                  from: g.from === old.code ? (patch.code as string) : g.from,
+                  to: g.to === old.code ? (patch.code as string) : g.to,
+                })),
+              }
+            : {}),
         }))
       );
       const { [old.code]: entry, ...rest } = formRoles;
@@ -470,7 +480,14 @@ export default function WorkflowsPanel({ projects, createRequest, onFormOpenChan
     const code = formStates[index]?.code;
     setFormStates((prev) => prev.filter((_, i) => i !== index));
     if (code) {
-      setFormTransitions((prev) => prev.filter((t) => t.from !== code && t.to !== code));
+      // Transitions using the state go, and gate pairs naming it are
+      // stripped from the survivors (ticket 443c1ca1) — a dangling
+      // gate would fail server validation on save.
+      setFormTransitions((prev) => prev
+        .filter((t) => t.from !== code && t.to !== code)
+        .map((t) => (t.requiresHistory
+          ? { ...t, requiresHistory: t.requiresHistory.filter((g) => g.from !== code && g.to !== code) }
+          : t)));
       setFormRoles((prev) => {
         const next = { ...prev };
         delete next[code];
@@ -500,6 +517,25 @@ export default function WorkflowsPanel({ projects, createRequest, onFormOpenChan
 
   function removeTransition(index: number) {
     setFormTransitions((prev) => prev.filter((_, i) => i !== index));
+  }
+
+  // Gate history editor (ticket 443c1ca1): add/remove the {from, to}
+  // pairs a transition requires in the ticket's applied history.
+  // Removing the last gate sends an empty list, which the server
+  // normalizes away — the move is ungated again.
+  function addGate(index: number, value: string) {
+    if (!value) return;
+    const [from, to] = value.split('->');
+    const current = formTransitions[index]?.requiresHistory || [];
+    if (current.some((g) => g.from === from && g.to === to)) return;
+    setTransitionField(index, { requiresHistory: [...current, { from, to }] });
+  }
+
+  function removeGate(index: number, gateIndex: number) {
+    const current = formTransitions[index]?.requiresHistory || [];
+    setTransitionField(index, {
+      requiresHistory: current.filter((_, gi) => gi !== gateIndex),
+    });
   }
 
   // --- Roles editing (driven by the form's own states) ---
@@ -1102,6 +1138,10 @@ export default function WorkflowsPanel({ projects, createRequest, onFormOpenChan
             The Actor role selector optionally restricts one transition to
             a single role instead (for example a PM-only skip); leave it on
             &quot;Source state role (default)&quot; for the derived role.
+            Gate history optionally requires earlier transitions to appear
+            in the ticket&apos;s history before this move may run — for
+            example, publishing requires the review gate to have passed,
+            and a return sends the ticket through the gate again.
             Backward and Return transitions must require a reason; Cancel
             is built in for every workflow (PM, any non-terminal state,
             reason required) and is not listed here.
@@ -1117,6 +1157,7 @@ export default function WorkflowsPanel({ projects, createRequest, onFormOpenChan
                 <th>Reason required</th>
                 <th>Handoff required</th>
                 <th>Waiting required</th>
+                <th>Gate history required</th>
                 <th />
               </tr>
             </thead>
@@ -1209,6 +1250,42 @@ export default function WorkflowsPanel({ projects, createRequest, onFormOpenChan
                       />
                       <span>Waiting required</span>
                     </label>
+                  </td>
+                  <td data-label="Gate history required">
+                    {(t.requiresHistory || []).map((g, gi) => (
+                      <span key={`${g.from}->${g.to}`} className="chip">
+                        {stateLabelFor({ states: formStates } as Workflow, g.from)}
+                        {' → '}
+                        {stateLabelFor({ states: formStates } as Workflow, g.to)}
+                        {' '}
+                        <button
+                          className="link"
+                          type="button"
+                          onClick={() => removeGate(i, gi)}
+                          aria-label={`Transition ${i + 1} remove gate ${g.from} to ${g.to}`}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))}
+                    <select
+                      value=""
+                      onChange={(e) => addGate(i, e.target.value)}
+                      aria-label={`Transition ${i + 1} add gate history`}
+                      disabled={(t.requiresHistory || []).length >= 10}
+                    >
+                      <option value="">+ Add gate…</option>
+                      {formTransitions
+                        .filter((g) => !(g.from === t.from && g.to === t.to)
+                          && !(t.requiresHistory || []).some((x) => x.from === g.from && x.to === g.to))
+                        .map((g) => (
+                          <option key={`${g.from}->${g.to}`} value={`${g.from}->${g.to}`}>
+                            {stateLabelFor({ states: formStates } as Workflow, g.from)}
+                            {' → '}
+                            {stateLabelFor({ states: formStates } as Workflow, g.to)}
+                          </option>
+                        ))}
+                    </select>
                   </td>
                   <td>
                     <button className="link" type="button" onClick={() => removeTransition(i)}>
