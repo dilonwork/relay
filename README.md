@@ -366,8 +366,8 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-935 tests in total: state machine 25, tickets 126, tasks 13, projects 52, workspaces 41, onboarding 62, agent-readable operating rules 13, public base URL 5, auth 44,
-admin 10, API keys 14, monitor 23, workflows 46, quick-create builder 12, documents 42, document tickets 16, document render 18, gantt helpers 37, admin nav 5, view hash 9, migrations 66, role lists 7, title bar 11, dashboard redesign 22, ticket detail redesign 20, projects redesign 27, tickets list redesign 27, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 11, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 10, admin users redesign 11.
+939 tests in total: state machine 26, tickets 128, tasks 13, projects 52, workspaces 41, onboarding 62, agent-readable operating rules 13, public base URL 5, auth 44,
+admin 10, API keys 14, monitor 23, workflows 47, quick-create builder 12, documents 42, document tickets 16, document render 18, gantt helpers 37, admin nav 5, view hash 9, migrations 66, role lists 7, title bar 11, dashboard redesign 22, ticket detail redesign 20, projects redesign 27, tickets list redesign 27, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 11, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 10, admin users redesign 11.
 
 ## Accounts & authentication
 
@@ -614,6 +614,31 @@ admin 10, API keys 14, monitor 23, workflows 46, quick-create builder 12, docume
   `actorRole` no state owner covers still gets a provisioned slot.
   No migration; existing workflows and snapshots are unchanged
   (design doc ch. 57).
+- **Gate history:** a workflow transition may carry
+  `requiresHistory` — a list of `{from, to}` gate pairs that must
+  appear in the ticket's applied transition history before the
+  move may execute, so a publish cannot skip review even through
+  a skip transition. A gate pass counts only after the most
+  recent return/backward move: work sent back and changed must
+  pass the gate again, a stale pre-return pass does not satisfy
+  it. A refused move is `409 gate_not_passed` naming the first
+  missing gate (also as the structured `missingGate` field), with
+  no history row and the state unchanged; the check runs after
+  the role/reason/handoff/waiting checks, so an unauthorized
+  caller learns nothing about gates. The workflow editor sets
+  gates with the "Gate history required" column beside the
+  Actor role selector and the toggles (pick gate pairs from the
+  defined transitions, add/remove chips); validation rejects a
+  pair naming an undefined state, a loop, or more than 10 gates
+  instead of dropping it, and the field survives create, update,
+  publish and version snapshots, so a ticket enforces the gates
+  of the version it was created under and in-flight tickets on
+  older snapshots are unaffected. Absent or empty is ungated,
+  exactly as before; Cancel stays the implicit PM-only rule.
+  Applying it to the live YouTube definition (publish + pin
+  upgrade, `upload -> published` gated on the review passes) is
+  a PM admin-editor step after delivery, not part of this change.
+  No migration (ticket 443c1ca1, design doc ch. 58).
 - **PM monitor:** the PM duty agent polls `GET /api/monitor/stalled`
   every 15 minutes for tickets stuck in a working state (or
   `needs_clarification`) with no transition for over 30 minutes. The
@@ -1299,7 +1324,7 @@ log records the role actually exercised.
 | `PATCH` | `/api/tickets/:id/waiting` | Set or clear a ticket's waiting condition (`{ waiting_on, reason }` with `waiting_on` one of `agent`/`dylan`/`external` and a required reason, or `waiting_on: null` to clear; ticket 8e8d615a); authorized for the assignee, the role owning the current state, the PM and the Leader, with the Workspace 404 for tickets the caller cannot see; every set/change/clear writes a history row with `result: 'waiting'` (audit, not a move — the stall monitor's clock ignores it); re-setting the identical condition is a no-op |
 | `GET` | `/api/tickets/:id` | One ticket with its full transition history; reading another project's ticket is rejected 403 `out_of_scope` for an assigned caller |
 | `GET` | `/api/tickets/:id/transitions` | Transition history of one ticket; same scope check as the detail |
-| `POST` | `/api/tickets/:id/transitions` | Transition a ticket (`to_status`, `reason`, `handoff`, `artifacts`); a transition on another project's ticket is rejected 403 `out_of_scope` for an assigned caller; a move into a terminal state is rejected 409 `tasks_incomplete` while any Task of the ticket is still open (the message names the open Tasks; moving to `cancelled` stays allowed) |
+| `POST` | `/api/tickets/:id/transitions` | Transition a ticket (`to_status`, `reason`, `handoff`, `artifacts`); a transition on another project's ticket is rejected 403 `out_of_scope` for an assigned caller; a move into a terminal state is rejected 409 `tasks_incomplete` while any Task of the ticket is still open (the message names the open Tasks; moving to `cancelled` stays allowed); a transition carrying `requiresHistory` gates is rejected 409 `gate_not_passed` naming the first missing gate (structured `missingGate`) until every gate appears in applied history after the last return (ticket 443c1ca1) |
 | `GET` | `/api/tickets/:id/tasks` | List the Tasks of a ticket, in list order; anyone who can read the ticket may read them |
 | `POST` | `/api/tickets/:id/tasks` | Create a Task on a ticket (leader only; `title`, non-empty; status starts Pending, `sort_order` is server-assigned) |
 | `PATCH` | `/api/tasks/:taskId` | Update a Task (`title` and/or `status`); title is leader-only, status is leader or engineer; invalid status or empty title answers 400 |

@@ -4460,6 +4460,100 @@ async function main() {
     assert.ok(detail.ticket.waiting_since);
   });
 
+  // Gate-history flow (ticket 443c1ca1): publishing requires the
+  // working -> review and review -> upload gates in applied
+  // history; a skip working -> upload exists so a ticket can reach
+  // upload without passing review, which is what the guard stops.
+  const gateFlow = (gated) => ({
+    name: 'Gated publish flow',
+    states: [
+      { code: 'working', label: 'Working', sort_order: 0, is_start: true, is_terminal: false },
+      { code: 'review', label: 'Review', sort_order: 1, is_start: false, is_terminal: false },
+      { code: 'upload', label: 'Upload', sort_order: 2, is_start: false, is_terminal: false },
+      { code: 'published', label: 'Published', sort_order: 3, is_start: false, is_terminal: true },
+    ],
+    transitions: [
+      { from: 'working', to: 'review', role: 'engineer', kind: 'forward', requiresReason: false, requiresHandoff: false },
+      { from: 'working', to: 'upload', role: 'engineer', kind: 'forward', requiresReason: false, requiresHandoff: false },
+      { from: 'review', to: 'upload', role: 'reviewer', kind: 'forward', requiresReason: false, requiresHandoff: false },
+      { from: 'review', to: 'working', role: 'reviewer', kind: 'return', requiresReason: true, requiresHandoff: false },
+      { from: 'upload', to: 'working', role: 'deployer', kind: 'backward', requiresReason: true, requiresHandoff: false },
+      { from: 'upload', to: 'published', role: 'deployer', kind: 'forward', requiresReason: false, requiresHandoff: false, ...(gated ? { requiresHistory: [{ from: 'working', to: 'review' }, { from: 'review', to: 'upload' }] } : {}) },
+    ],
+    roles: {
+      working: { role: 'engineer', responsibilities: 'Work' },
+      review: { role: 'reviewer', responsibilities: 'Review' },
+      upload: { role: 'deployer', responsibilities: 'Upload' },
+      published: { role: null, responsibilities: 'Published' },
+    },
+  });
+  const move = (db, id, actorId, role, toStatus, reason) => tickets.transitionTicket(db, id, {
+    actorId, actorRoles: [role], toStatus, reason: reason || '',
+  });
+
+  await ok('443c1ca1: gated publish refused 409 naming first missing gate; passes after gates; return invalidates', async () => {
+    const db = new FakeDb();
+    const wf = db.seedCustomWorkflow(gateFlow(true), 'proj-1');
+    const t = db.seedTicket({ status: 'upload', workflow_id: wf.id, project_id: 'proj-1', assignee_id: 'dep-1' });
+    // Unauthorized caller learns nothing about gates.
+    const wrongRole = await move(db, t.id, 'eng-1', 'engineer', 'published');
+    assert.deepEqual([wrongRole.ok, wrongRole.status, wrongRole.error], [false, 403, 'wrong_role']);
+    assert.ok(!('missingGate' in wrongRole), 'no gate detail for a wrong-role caller');
+    // Both gates missing: the first is named, structured, no
+    // history row, state unchanged.
+    const refused = await move(db, t.id, 'dep-1', 'deployer', 'published');
+    assert.deepEqual([refused.ok, refused.status, refused.error], [false, 409, 'gate_not_passed']);
+    assert.deepEqual(refused.missingGate, { from: 'working', to: 'review' }, 'first missing gate named');
+    assert.match(refused.message, /working -> review/);
+    assert.equal(db.tickets.find((x) => x.id === t.id).status, 'upload', 'refused move does not move');
+    assert.equal(db.transitions.filter((tr) => tr.ticket_id === t.id).length, 0, 'refusal writes no history row');
+    // Pass only the first gate, skip to upload: second gate named.
+    assert.equal((await move(db, t.id, 'dep-1', 'deployer', 'working', 'redo')).ok, true);
+    assert.equal((await move(db, t.id, 'eng-1', 'engineer', 'review')).ok, true);
+    assert.equal((await move(db, t.id, 'rev-1', 'reviewer', 'working', 'changes')).ok, true);
+    assert.equal((await move(db, t.id, 'eng-1', 'engineer', 'upload')).ok, true);
+    const refused2 = await move(db, t.id, 'dep-1', 'deployer', 'published');
+    assert.deepEqual([refused2.ok, refused2.status, refused2.error], [false, 409, 'gate_not_passed']);
+    assert.deepEqual(refused2.missingGate, { from: 'working', to: 'review' },
+      'the return invalidated the earlier working -> review pass');
+    // Pass both gates after the last return: publish applies.
+    assert.equal((await move(db, t.id, 'dep-1', 'deployer', 'working', 'redo again')).ok, true);
+    assert.equal((await move(db, t.id, 'eng-1', 'engineer', 'review')).ok, true);
+    assert.equal((await move(db, t.id, 'rev-1', 'reviewer', 'upload')).ok, true);
+    const published = await move(db, t.id, 'dep-1', 'deployer', 'published');
+    assert.equal(published.ok, true, JSON.stringify(published));
+    assert.equal(published.ticket.status, 'published');
+    // Legacy definition without requiresHistory: publish is ungated.
+    const legacyWf = db.seedCustomWorkflow(gateFlow(false), 'proj-1');
+    const legacy = db.seedTicket({ status: 'upload', workflow_id: legacyWf.id, project_id: 'proj-1', assignee_id: 'dep-1' });
+    const legacyMove = await move(db, legacy.id, 'dep-1', 'deployer', 'published');
+    assert.equal(legacyMove.ok, true, JSON.stringify(legacyMove));
+  });
+
+  await ok('443c1ca1: snapshot carries the gate; in-flight ticket on old snapshot unaffected', async () => {
+    const db = new FakeDb();
+    const wf = db.seedCustomWorkflow(gateFlow(true), 'proj-1');
+    const snapshot = (id, gated) => {
+      const def = gateFlow(gated);
+      db.workflowVersions.push({
+        id, workflow_id: wf.id, version: gated ? 2 : 1,
+        definition: JSON.parse(JSON.stringify({ states: def.states, transitions: def.transitions, roles: def.roles })),
+        published_at: new Date().toISOString(), published_by: 'admin-1',
+      });
+    };
+    snapshot('wv-gate-old', false);
+    snapshot('wv-gate-new', true);
+    // Ticket created under the gated snapshot is refused.
+    const gatedTicket = db.seedTicket({ status: 'upload', workflow_id: wf.id, workflow_version_id: 'wv-gate-new', project_id: 'proj-1', assignee_id: 'dep-1' });
+    const refused = await move(db, gatedTicket.id, 'dep-1', 'deployer', 'published');
+    assert.deepEqual([refused.ok, refused.status, refused.error], [false, 409, 'gate_not_passed']);
+    // In-flight ticket on the old (ungated) snapshot still publishes,
+    // even though the live definition now carries the gate.
+    const oldTicket = db.seedTicket({ status: 'upload', workflow_id: wf.id, workflow_version_id: 'wv-gate-old', project_id: 'proj-1', assignee_id: 'dep-1' });
+    const published = await move(db, oldTicket.id, 'dep-1', 'deployer', 'published');
+    assert.equal(published.ok, true, JSON.stringify(published));
+  });
+
   console.log(`\n${passed} ticket service tests passed.`);
 }
 

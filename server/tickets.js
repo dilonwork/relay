@@ -1141,6 +1141,34 @@ async function transitionTicket(db, ticketId, { actorId, actorRoles, toStatus, r
       };
     }
 
+    // Required prior gate history (ticket 443c1ca1, design doc
+    // ch. 58): a definition may mark a transition requiresHistory,
+    // meaning every listed {from, to} gate must appear in the
+    // ticket's applied history — after the most recent
+    // return/backward move, so a stale pre-return review does not
+    // satisfy the gate — before this move may execute. Runs after
+    // the role/reason/handoff/waiting checks, so an unauthorized
+    // caller learns nothing about gates; reads the ticket's pinned
+    // snapshot definition (resolved above), so in-flight tickets
+    // keep the rules they were created under. A refused move is
+    // 409 gate_not_passed naming the first missing gate, writes no
+    // history row and leaves the state unchanged, like every
+    // refusal. Absent/empty requiresHistory never reaches here.
+    if (Array.isArray(check.rule.requiresHistory) && check.rule.requiresHistory.length > 0) {
+      const { rows: historyRows } = await client.query(
+        'SELECT * FROM ticket_transitions WHERE ticket_id = $1 ORDER BY created_at ASC, id ASC',
+        [ticket.id]
+      );
+      const missingGate = sm.missingHistoryGate(resolved.definition, check.rule, historyRows);
+      if (missingGate) {
+        return {
+          ok: false, status: 409, error: 'gate_not_passed',
+          message: `Moving ${ticket.status} -> ${toStatus} requires gate ${missingGate.from} -> ${missingGate.to} in the ticket's history first; it has not passed since the last return.`,
+          missingGate,
+        };
+      }
+    }
+
     // Closure guard (ticket 0ae37c3b, design doc ch. 38): a ticket
     // cannot move into a terminal state while any of its Tasks is
     // still open. The guard runs after validation passes and before

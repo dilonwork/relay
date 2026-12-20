@@ -1500,6 +1500,77 @@ async function main() {
     assert.equal(refused.error, 'wrong_role');
   });
 
+  await ok('443c1ca1: requiresHistory survives normalize, create, update and publish snapshot; editor bound', async () => {
+    const definition = (gates) => ({
+      roles: {
+        working: { role: 'engineer', responsibilities: 'Work' },
+        review: { role: 'reviewer', responsibilities: 'Review' },
+        upload: { role: 'deployer', responsibilities: 'Upload' },
+        published: { role: null, responsibilities: 'Published' },
+      },
+      states: [
+        { code: 'working', label: 'Working', sort_order: 0, is_start: true, is_terminal: false },
+        { code: 'review', label: 'Review', sort_order: 1, is_start: false, is_terminal: false },
+        { code: 'upload', label: 'Upload', sort_order: 2, is_start: false, is_terminal: false },
+        { code: 'published', label: 'Published', sort_order: 3, is_start: false, is_terminal: true },
+      ],
+      transitions: [
+        { from: 'working', to: 'review', role: 'engineer', kind: 'forward', requiresReason: false, requiresHandoff: false },
+        { from: 'review', to: 'upload', role: 'reviewer', kind: 'forward', requiresReason: false, requiresHandoff: false },
+        { from: 'review', to: 'working', role: 'reviewer', kind: 'return', requiresReason: true, requiresHandoff: false },
+        { from: 'upload', to: 'published', role: 'deployer', kind: 'forward', requiresReason: false, requiresHandoff: false, ...(gates === undefined ? {} : { requiresHistory: gates }) },
+      ],
+    });
+    const gate = [{ from: 'review', to: 'upload' }];
+    // Normalize: gates preserved and deduplicated; absent/null/empty
+    // stay absent in storage so legacy definitions are unchanged.
+    assert.deepEqual(
+      workflows.normalizeDefinition(definition([...gate, ...gate])).transitions[3].requiresHistory,
+      gate, 'duplicates deduplicated');
+    for (const cleared of [undefined, null, []]) {
+      const clean = workflows.normalizeDefinition(definition(cleared));
+      assert.ok(!('requiresHistory' in clean.transitions[3]), `requiresHistory ${JSON.stringify(cleared)} omitted from storage`);
+    }
+    // Validation: defined states pass; unknown state, loop,
+    // non-list and over-cap fail cleanly, never silently dropped.
+    assert.equal(workflows.validateWorkflowDefinition(definition(gate)).ok, true);
+    assert.equal(workflows.validateWorkflowDefinition(definition(null)).ok, true);
+    for (const bad of [
+      [{ from: 'review', to: 'nowhere' }],
+      [{ from: 'review', to: 'review' }],
+      'review->upload',
+      [{ from: 'review' }],
+      Array.from({ length: 11 }, (_, i) => ({ from: 'working', to: ['review', 'upload', 'published'][i % 3] }))
+        .concat([{ from: 'review', to: 'published' }, { from: 'upload', to: 'review' },
+          { from: 'upload', to: 'working' }, { from: 'published', to: 'working' },
+          { from: 'published', to: 'review' }, { from: 'published', to: 'upload' },
+          { from: 'review', to: 'working' }, { from: 'upload', to: 'published' }]),
+    ]) {
+      const check = workflows.validateWorkflowDefinition(definition(bad));
+      assert.equal(check.ok, false, `requiresHistory ${JSON.stringify(bad)} rejected`);
+      assert.match(check.message, /requiresHistory/);
+    }
+    // Create persists the gate and publishes it in version 1.
+    const db = new FakeDb();
+    const created = await workflows.createWorkflow(db, { ...ADMIN, name: 'Gated publish', ...definition(gate) });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    assert.deepEqual(created.workflow.transitions[3].requiresHistory, gate, 'create persists requiresHistory');
+    assert.deepEqual(db.workflowVersions[0].definition.transitions[3].requiresHistory, gate,
+      'publish snapshot carries requiresHistory');
+    // Clearing every gate on update removes it from storage and v2.
+    const updated = await workflows.updateWorkflow(db, created.workflow.id, { ...ADMIN, ...definition([]) });
+    assert.equal(updated.ok, true, JSON.stringify(updated));
+    assert.ok(!('requiresHistory' in updated.workflow.transitions[3]), 'clearing removes requiresHistory');
+    const v2 = db.workflowVersions.find((v) => v.version === 2);
+    assert.ok(!('requiresHistory' in v2.definition.transitions[3]), 'v2 snapshot carries the clear');
+    // Editor gate editor present and bound (source assertion).
+    const panel = fs.readFileSync(path.join(__dirname, '..', 'src', 'WorkflowsPanel.tsx'), 'utf8');
+    assert.ok(panel.includes('<th>Gate history required</th>'), 'gate column beside the toggles');
+    assert.ok(panel.includes('onChange={(e) => addGate(i, e.target.value)}'), 'dropdown adds a gate pair');
+    assert.ok(panel.includes('onClick={() => removeGate(i, gi)}'), 'chip removes a gate pair');
+    assert.ok(panel.includes('data-label="Gate history required"'), 'mobile card carries the label');
+  });
+
 
   console.log(`\n${passed} workflow service tests passed.`);
 }

@@ -41,7 +41,10 @@
 // an explicit actorRole (ticket e9b1d134, ch. 57): the only role that
 // may perform that one transition, ahead of the derived role — a skip
 // transition out of an engineer-owned state can be PM-only. Absent or
-// null actorRole keeps the derived-role behavior exactly. A backward transition
+// null actorRole keeps the derived-role behavior exactly. A transition
+// may also carry requiresHistory (ticket 443c1ca1, ch. 58): gate
+// {from, to} pairs that must appear in the ticket's applied history
+// (after the most recent return) before the move may execute. A backward transition
 // (kind 'backward' or 'return') must require a reason. 'cancelled' is
 // the universal cancel target: it is terminal in every workflow even
 // when it is not listed among the workflow's states, and a listed
@@ -72,6 +75,11 @@ const STATE_CODE_RE = /^[a-z][a-z0-9_]{0,63}$/;
 // transitions. 'return' is the built-in flow's backward kind; the
 // editor offers forward / backward / pickup / clarify.
 const EDITABLE_KINDS = ['forward', 'backward', 'pickup', 'clarify', 'return'];
+
+// Cap on requiresHistory gate pairs per transition (ticket
+// 443c1ca1): enough for every review gate in a flow, small enough
+// that a definition cannot demand an unbounded history scan.
+const MAX_REQUIRES_HISTORY = 10;
 
 // Responsibilities text for the built-in flow. These sentences were
 // written for ticket 3269ec1c (2026-11-12): no existing document or
@@ -301,7 +309,9 @@ function validateRolesMap(roles, states) {
 //   - transitions is a non-empty array; from/to are existing states;
 //     from != to; kind is one of the editable kinds; requiresReason
 //     and requiresHandoff are booleans; actorRole, when present and
-//     non-null, is a valid workflow role (ticket e9b1d134); a backward/return transition
+//     non-null, is a valid workflow role (ticket e9b1d134);
+//     requiresHistory, when present, is a capped list of {from, to}
+//     gate pairs naming defined states (ticket 443c1ca1); a backward/return transition
 //     must require a reason; the role is a valid workflow role and
 //     equals the from-state's role in the roles map; no duplicate
 //     (from, to) pair.
@@ -371,6 +381,32 @@ function validateWorkflowDefinition({ states, transitions, roles }) {
     if (t.actorRole !== undefined && t.actorRole !== null && !WORKFLOW_ROLES.includes(t.actorRole)) {
       return fail(`transitions[${i}].actorRole must be one of ${WORKFLOW_ROLES.join(', ')}.`);
     }
+    // Required prior gate history (ticket 443c1ca1): optional, and
+    // null/empty clears it. When present it must be a list of
+    // {from, to} pairs naming states this workflow defines, with
+    // from != to; duplicates are deduplicated by normalize, and
+    // the deduplicated list is capped. An invalid entry fails
+    // here, never silently dropped, or the designer would believe
+    // a publish is gated when it is not.
+    if (t.requiresHistory !== undefined && t.requiresHistory !== null) {
+      if (!Array.isArray(t.requiresHistory)) {
+        return fail(`transitions[${i}].requiresHistory must be a list of {from, to} gate pairs.`);
+      }
+      const gateKeys = new Set();
+      for (const [j, gate] of t.requiresHistory.entries()) {
+        if (!gate || typeof gate !== 'object' || Array.isArray(gate)
+          || !codes.includes(gate.from) || !codes.includes(gate.to)) {
+          return fail(`transitions[${i}].requiresHistory[${j}] must name states in this workflow: ${gate && gate.from} -> ${gate && gate.to}.`);
+        }
+        if (gate.from === gate.to) {
+          return fail(`transitions[${i}].requiresHistory[${j}] must not loop back to the same state.`);
+        }
+        gateKeys.add(`${gate.from}->${gate.to}`);
+      }
+      if (gateKeys.size > MAX_REQUIRES_HISTORY) {
+        return fail(`transitions[${i}].requiresHistory lists ${gateKeys.size} gates; at most ${MAX_REQUIRES_HISTORY} are allowed.`);
+      }
+    }
     // The transition's role is the role the flow was designed with.
     // It need not equal the roles map's role for the from-state: the
     // roles map is the per-workflow assignment and overrides the
@@ -433,6 +469,23 @@ function validateWorkflowDefinition({ states, transitions, roles }) {
 // it from the roles map would silently change who may send work back on
 // every save. Tradeoff: reassigning a state's owner no longer changes
 // who may return work from that state.
+// Clean a requiresHistory list for storage (ticket 443c1ca1):
+// {from, to} pairs only, duplicates removed, authoring order kept.
+// Absent, null or empty cleans to null, which normalize omits from
+// storage entirely — legacy definitions stay byte-identical.
+function cleanRequiresHistory(value) {
+  if (!Array.isArray(value) || value.length === 0) return null;
+  const seen = new Set();
+  const gates = [];
+  for (const gate of value) {
+    const key = `${gate.from}->${gate.to}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    gates.push({ from: gate.from, to: gate.to });
+  }
+  return gates.length > 0 ? gates : null;
+}
+
 function normalizeDefinition({ states, transitions, roles }) {
   const cleanStates = states.map((s, i) => ({
     code: s.code,
@@ -458,6 +511,13 @@ function normalizeDefinition({ states, transitions, roles }) {
     // byte-identically and clearing the selector restores the
     // derived source-state role with no residue.
     ...(t.actorRole ? { actorRole: t.actorRole } : {}),
+    // Ticket 443c1ca1: preserve the gate history requirement,
+    // deduplicated; absent/null/empty stays absent in storage so
+    // legacy definitions normalize byte-identically and clearing
+    // every gate in the editor restores the ungated move.
+    ...(cleanRequiresHistory(t.requiresHistory)
+      ? { requiresHistory: cleanRequiresHistory(t.requiresHistory) }
+      : {}),
   }));
   return { states: cleanStates, transitions: cleanTransitions };
 }

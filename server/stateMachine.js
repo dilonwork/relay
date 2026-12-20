@@ -358,6 +358,42 @@ function validateTransition(opts) {
   return validateTransitionFor(BUILTIN_DEFINITION, opts);
 }
 
+// Required prior gate history (ticket 443c1ca1, design doc ch. 58):
+// a transition may carry requiresHistory — a list of {from, to}
+// gate pairs that must appear in the ticket's applied transition
+// history before this transition may execute (no publish without
+// passing review). Absent or empty is the legacy behavior exactly.
+// A gate is satisfied by an applied (result='applied') history row
+// matching {from, to} — but a later return/backward transition
+// invalidates earlier gate passes: the gate must occur again after
+// the most recent return/backward row, because work sent back and
+// changed must pass the gate again; a stale pre-return pass does
+// not count. History rows carry no kind, so a row's kind is read
+// from the definition transition matching its {from, to}; a pair
+// the pinned definition does not list (claim rows, waiting rows,
+// moves from an older definition) is never a return and never a
+// gate pass unless it matches a listed gate. `history` is the
+// ticket's rows in chronological order. Returns the first missing
+// gate {from, to}, or null when every gate is satisfied.
+function missingHistoryGate(definition, rule, history) {
+  const gates = rule && Array.isArray(rule.requiresHistory) ? rule.requiresHistory : [];
+  if (gates.length === 0) return null;
+  const rows = Array.isArray(history) ? history : [];
+  let lastReturn = -1;
+  rows.forEach((row, i) => {
+    if (!row || row.result !== 'applied') return;
+    const past = findRuleFor(definition, row.from_status, row.to_status);
+    if (past && (past.kind === 'return' || past.kind === 'backward')) lastReturn = i;
+  });
+  for (const gate of gates) {
+    const passed = rows.some((row, i) => i > lastReturn
+      && row && row.result === 'applied'
+      && row.from_status === gate.from && row.to_status === gate.to);
+    if (!passed) return { from: gate.from, to: gate.to };
+  }
+  return null;
+}
+
 // Transitions the given role may take from the ticket's current state,
 // under a workflow definition. Used by the UI to offer only legal
 // targets; the server re-validates.
@@ -373,7 +409,14 @@ function allowedTransitionsFor(definition, ticket, actorRole, roleOverrides) {
   const out = [];
   for (const rule of definition.transitions || []) {
     if (rule.from === ticket.status && effectiveTransitionRole(rule, mapRole) === actorRole) {
-      out.push({ to: rule.to, requiresReason: rule.requiresReason, requiresHandoff: rule.requiresHandoff, kind: rule.kind });
+      out.push({
+        to: rule.to, requiresReason: rule.requiresReason, requiresHandoff: rule.requiresHandoff, kind: rule.kind,
+        // Gate history (ticket 443c1ca1) rides along only when the
+        // transition declares it, so legacy offerings are unchanged.
+        ...(Array.isArray(rule.requiresHistory) && rule.requiresHistory.length > 0
+          ? { requiresHistory: rule.requiresHistory.map((g) => ({ from: g.from, to: g.to })) }
+          : {}),
+      });
     }
   }
   if (actorRole === 'pm' && !isTerminalFor(definition, ticket.status)) {
@@ -408,6 +451,7 @@ module.exports = {
   legalTransitionsFor,
   validateTransition,
   validateTransitionFor,
+  missingHistoryGate,
   allowedTransitions,
   allowedTransitionsFor,
   effectiveTransitionRole,

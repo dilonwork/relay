@@ -151,6 +151,11 @@ export interface WorkflowTransition {
   // role that may perform this transition. Absent or null means the
   // derived source-state role decides, as before.
   actorRole?: string | null;
+  // Ticket 443c1ca1: optional gate history — {from, to} pairs that
+  // must appear in the ticket's applied history (after the most
+  // recent return) before this transition may execute. Absent or
+  // empty means ungated, as before.
+  requiresHistory?: { from: string; to: string }[];
 }
 
 export interface Workflow {
@@ -337,6 +342,9 @@ export interface LegalTransition {
   // Ticket e9b1d134: present only when the transition restricts its
   // actor to one role ahead of the derived source-state role.
   actorRole?: string | null;
+  // Ticket 443c1ca1: present only when the transition is gated on
+  // prior history pairs.
+  requiresHistory?: { from: string; to: string }[];
 }
 
 // A document filed in the platform (design doc ch. 17): title,

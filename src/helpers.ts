@@ -1069,6 +1069,30 @@ export function validateWorkflowForm(form: {
       problems.push({ section: 'transitions', message: `Duplicate transition: ${t.from} → ${t.to}.` });
     }
     seen.add(key);
+    // Gate history (ticket 443c1ca1) mirrors the server rules: pairs
+    // name defined states, never loop, at most 10 after dedupe.
+    const gates = t.requiresHistory || [];
+    const gateKeys = new Set<string>();
+    for (const g of gates) {
+      if (!codes.has(g.from) || !codes.has(g.to)) {
+        problems.push({
+          section: 'transitions',
+          message: `A gate on ${t.from} → ${t.to} must use states from the list above.`,
+        });
+      } else if (g.from === g.to) {
+        problems.push({
+          section: 'transitions',
+          message: `A gate on ${t.from} → ${t.to} must not loop back to the same state.`,
+        });
+      }
+      gateKeys.add(`${g.from}->${g.to}`);
+    }
+    if (gateKeys.size > 10) {
+      problems.push({
+        section: 'transitions',
+        message: `Transition ${t.from} → ${t.to} lists more than 10 gates.`,
+      });
+    }
   }
   for (const s of states) {
     if (s.is_terminal) continue;
