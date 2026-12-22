@@ -874,7 +874,8 @@ async function buildProjectPromptBundle(db, { projectId, baseUrl, origin, worksp
 // Workspace enforcement (ticket fdc8d948, S2): the admin
 // onboarding package and key rotation act on a Project's default
 // Workspace (its agents, their keys), so they require membership
-// in it — no admin break-glass (locked decision 3). Human admins
+// in it — no admin break-glass (locked decision 3; read-only
+// oversight, ticket 26fed9ef, does not apply). Human admins
 // are members of every default Workspace, so Dylan's flow is
 // unchanged; a non-member admin gets the same 404 as a nonexistent
 // Project. No actor (internal callers, pre-S2 tests) skips the gate.
@@ -898,7 +899,7 @@ async function requireWorkspaceMembership(db, actor, projectId, workspaceId) {
     : await workspaces.defaultWorkspaceForProject(db, projectId);
   if (!actor) return { ok: true, workspace };
   if (!workspace || workspace.project_id !== projectId
-    || !workspaces.visibleWorkspaceIds(actor).has(workspace.id)) {
+    || !workspaces.memberWorkspaceIds(actor).has(workspace.id)) {
     return { ok: false, status: 404, error: 'project_not_found', message: 'Project not found.' };
   }
   return { ok: true, workspace };
@@ -1120,7 +1121,7 @@ async function getOwnOnboardingPackage(db, { actor, actorContext, projectId, rol
   // into the Project joined its default Workspace (S1), so duty
   // agents are unaffected; an assigned account with no membership
   // (or a key scoped elsewhere) is out of scope.
-  if (actorContext && !workspaces.actorProjectIds(actorContext).has(projectId)) {
+  if (actorContext && !workspaces.memberActorProjectIds(actorContext).has(projectId)) {
     return { ok: false, status: 403, error: 'out_of_scope', message: 'You can only read your own onboarding package: your assigned project and a role you hold.' };
   }
   // A scoped key reads its own Workspace's pins (ticket 0dec4b81,

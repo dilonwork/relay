@@ -249,7 +249,7 @@ async function loadTicketForAck(db, ticketId, { actorId, actorRoles, assignedPro
   // Workspace visibility (ticket fdc8d948, S2): acknowledging a
   // ticket in a Workspace the PM cannot see answers exactly like a
   // nonexistent ticket — 404, never 403.
-  if (!ticket || !workspaces.rowVisibleTo(actor, ticket)) {
+  if (!ticket || !workspaces.memberRowVisibleTo(actor, ticket)) {
     return { ok: false, status: 404, error: 'ticket_not_found', message: 'Ticket not found.' };
   }
   const scope = sm.checkProjectScope(ticket, roles, assignedProjectId);

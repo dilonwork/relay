@@ -94,7 +94,13 @@ export default function NewTicketForm(props: NewTicketFormProps) {
   // form exactly as before. Empty selection means the Project's
   // default Workspace (or the caller's only Workspace, resolved in
   // App at submit).
-  const projectWorkspaces = workspaces.filter((w) => w.project_id === projectId);
+  // Creation targets membership Workspaces only: a Workspace an
+  // admin session lists under read-only oversight (is_member
+  // false, ticket 26fed9ef) is never offered here — the server
+  // would refuse the filing exactly like a nonexistent Workspace.
+  const projectWorkspaces = workspaces.filter(
+    (w) => w.project_id === projectId && w.is_member !== false
+  );
   const showWorkspaceSelector = projectWorkspaces.length > 1
     || projectWorkspaces.some((w) => !w.is_default);
 

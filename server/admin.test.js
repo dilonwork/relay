@@ -394,6 +394,30 @@ async function main() {
     assert.equal(full.transitions.total, 17);
   });
 
+  await ok('26fed9ef: admin-session overview aggregates cover every Workspace (read oversight)', async () => {
+    const db = seedDb();
+    db.tickets[0].workspace_id = 'ws-a';
+    db.tickets[1].workspace_id = 'ws-a';
+    db.tickets[2].workspace_id = 'ws-b';
+    db.tickets[3].workspace_id = 'ws-b';
+    const adminSession = {
+      user_id: 'u-1',
+      memberships: [{ workspace_id: 'ws-a', project_id: 'proj-1', name: 'Default', is_default: true }],
+      role_assignments: [], key_workspace_id: null, auth_type: 'session',
+      admin_session: true,
+      all_workspaces: [
+        { workspace_id: 'ws-a', project_id: 'proj-1', name: 'Default', is_default: true },
+        { workspace_id: 'ws-b', project_id: 'proj-2', name: 'youtube-james', is_default: false },
+      ],
+    };
+    const overview = await admin.getOverview(db, adminSession);
+    assert.equal(overview.tickets.total, 4, 'partner tickets counted for oversight');
+    assert.deepEqual(
+      overview.onboarding_sync.projects.map((p) => p.project.id).sort(),
+      ['proj-1', 'proj-2'],
+    );
+  });
+
   await ok('9d47da27: overview names terminal statuses from pinned definitions, so published groups as Done', async () => {
     const db = seedDb();
     db.workflows = [{

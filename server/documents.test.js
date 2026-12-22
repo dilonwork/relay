@@ -1001,12 +1001,14 @@ async function main() {
 
 
   // ---- S2 Workspace enforcement (ticket fdc8d948) ----------------
-  const s2Actor = ({ userId = 'user-1', memberOf = [], keyWorkspaceId = null, authType = 'session' } = {}) => ({
+  const s2Actor = ({ userId = 'user-1', memberOf = [], keyWorkspaceId = null, authType = 'session', adminSession = false, allWorkspaces = [] } = {}) => ({
     user_id: userId,
     memberships: memberOf.map((id) => ({ workspace_id: id, project_id: 'proj-1', name: 'Default', is_default: true })),
     role_assignments: [],
     key_workspace_id: keyWorkspaceId,
     auth_type: authType,
+    admin_session: adminSession,
+    all_workspaces: allWorkspaces,
   });
   const s2Docs = () => {
     const db = new FakeDb();
@@ -1040,6 +1042,46 @@ async function main() {
     const maintainer = s2Actor({ userId: 'maintainer-1', memberOf: [] });
     assert.equal((await documents.getDocument(db, inA.id, { actor: maintainer })).status, 404);
     assert.deepEqual(ids(await documents.listDocuments(db, { actor: maintainer })), ['doc-legacy']);
+  });
+
+  await ok('26fed9ef: admin session reads partner documents; delete/create/parent/upload refusals unchanged', async () => {
+    const { db, inB } = s2Docs();
+    const admin = s2Actor({
+      userId: 'dylan', memberOf: ['ws-a'], adminSession: true,
+      allWorkspaces: [
+        { workspace_id: 'ws-a', project_id: 'proj-1', name: 'Default', is_default: true },
+        { workspace_id: 'ws-b', project_id: 'proj-2', name: 'youtube-james', is_default: false },
+      ],
+    });
+    const ids = (rows) => rows.map((r) => r.id).sort();
+    assert.deepEqual(ids(await documents.listDocuments(db, { actor: admin })), ['doc-a', 'doc-b', 'doc-legacy']);
+    assert.equal((await documents.getDocument(db, inB.id, { actor: admin })).ok, true);
+    assert.equal((await documents.downloadDocument(db, inB.id, { actor: admin })).ok, true);
+    // Writes stay member-gated with today's refusals.
+    const del = await documents.deleteDocument(db, inB.id, { actorId: 'dylan', actorRoles: PM, actor: admin });
+    assert.deepEqual([del.ok, del.status, del.error], [false, 404, 'document_not_found']);
+    assert.ok(db.documents.some((d) => d.id === inB.id), 'partner document not deleted');
+    const created = await documents.createDocument(db, {
+      actorId: 'dylan', actorRoles: PM, title: 'Nope', categoryId: 'cat-proto',
+      projectId: 'proj-2', content: 'body', actor: admin,
+    });
+    assert.deepEqual([created.ok, created.status, created.error], [false, 404, 'workspace_not_found']);
+    const orphan = await documents.createDocument(db, {
+      actorId: 'dylan', actorRoles: PM, title: 'Child', categoryId: 'cat-proto',
+      projectId: 'proj-1', content: 'body', parentDocumentId: 'doc-b', actor: admin,
+    });
+    assert.equal(orphan.ok, false);
+    assert.equal(orphan.error, 'unknown_parent_document');
+    // Upload anchor: an in-progress partner ticket does not anchor
+    // an oversight upload.
+    db.seedTicket({ id: 't-b-dev', status: 'in_dev', assignee_id: 'dylan', project_id: 'proj-2', workspace_id: 'ws-b' });
+    const upload = await documents.uploadDocument(db, {
+      actorId: 'dylan', actorRoles: ENGINEER, title: 'Upload', categoryId: 'cat-proto',
+      projectId: 'proj-2',
+      contentBase64: Buffer.from('spec body', 'utf8').toString('base64'),
+      actor: admin,
+    });
+    assert.equal(upload.ok, false);
   });
 
   await ok('S2: document creation resolves the Workspace; foreign or missing Workspace is the same 404', async () => {

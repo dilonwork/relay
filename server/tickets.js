@@ -633,8 +633,9 @@ async function auditRejectedRead(db, ticket, actorId, scope) {
 // checked first and answers the same 404 as a nonexistent ticket —
 // never 403, and no audit row: an audit row would tell the
 // Workspace's members that someone probed their ticket (locked
-// decision 4). A maintainer/admin who is not a member gets the
-// same 404 (decision 3, no break-glass).
+// decision 4). A maintainer who is not a member gets the same
+// 404 (decision 3, no break-glass); a human admin session reads
+// under oversight (ticket 26fed9ef) but still cannot act.
 async function getTicketDetail(db, id, { actorId, actorRoles, assignedProjectId, actor }) {
   if (!actorId || !String(actorId).trim() || !Array.isArray(actorRoles)) {
     return { ok: false, status: 400, error: 'bad_request', message: 'actor_id and actor roles are required.' };
@@ -845,7 +846,7 @@ async function createTicket(db, { actorId, actorRoles, title, description, sourc
   if (cleanHandoffId) {
     const { rows: sourceRows } = await db.query('SELECT * FROM tickets WHERE id = $1', [cleanHandoffId]);
     handoffSource = sourceRows[0] || null;
-    if (!handoffSource || !workspaces.rowVisibleTo(actor, handoffSource)) {
+    if (!handoffSource || !workspaces.memberRowVisibleTo(actor, handoffSource)) {
       return { ok: false, status: 400, error: 'unknown_handoff_ticket', message: `Unknown handoff ticket: ${cleanHandoffId}.` };
     }
     if (!resolvedWorkspace.workspaceId || handoffSource.workspace_id !== resolvedWorkspace.workspaceId) {
@@ -918,13 +919,13 @@ async function createTicket(db, { actorId, actorRoles, title, description, sourc
     // A prototype in a Workspace the actor cannot see answers
     // exactly like a document that does not exist (ticket
     // fdc8d948, S2, locked decision 4).
-    if (!documentRow || !workspaces.rowVisibleTo(actor, documentRow)) {
+    if (!documentRow || !workspaces.memberRowVisibleTo(actor, documentRow)) {
       return { ok: false, status: 400, error: 'unknown_document', message: `Unknown document: ${cleanDocumentId}.` };
     }
     if (documentRow.parent_document_id) {
       const { rows: parentRows } = await db.query('SELECT * FROM documents WHERE id = $1', [documentRow.parent_document_id]);
       const parentRow = parentRows[0] || null;
-      if (!parentRow || !workspaces.rowVisibleTo(actor, parentRow)) {
+      if (!parentRow || !workspaces.memberRowVisibleTo(actor, parentRow)) {
         return { ok: false, status: 400, error: 'unknown_document', message: `Unknown parent document: ${documentRow.parent_document_id}.` };
       }
       documentRow = parentRow;
@@ -1053,7 +1054,7 @@ async function transitionTicket(db, ticketId, { actorId, actorRoles, toStatus, r
     // a Workspace the actor cannot see answers exactly like a
     // nonexistent ticket — 404, never 403, no history row (locked
     // decision 4). Nothing else about the attempt is evaluated.
-    if (!ticket || !workspaces.rowVisibleTo(actor, ticket)) {
+    if (!ticket || !workspaces.memberRowVisibleTo(actor, ticket)) {
       return { ok: false, status: 404, error: 'ticket_not_found', message: 'Ticket not found.' };
     }
 
@@ -1370,7 +1371,12 @@ async function listClaimable(db, actorRoles, projectFilter, assignedProjectId, a
   // Workspace visibility (ticket fdc8d948, S2) filters inside
   // listTickets: the queue never shows a ticket from a Workspace
   // the actor cannot see.
-  const rows = await listTickets(db, null, projectFilter, assignedProjectId, actor);
+  const listed = await listTickets(db, null, projectFilter, assignedProjectId, actor);
+  // The queue offers claims, so it is membership-gated even though
+  // the list read widens for an admin session (ticket 26fed9ef):
+  // a partner Workspace ticket under read-only oversight is never
+  // offered as claimable, because the claim would answer 404.
+  const rows = listed.filter((t) => workspaces.memberRowVisibleTo(actor, t));
   // One role-map lookup per project: tickets of the same project share
   // their chosen workflow (design doc ch. 19). One definition lookup
   // per workflow: tickets on the same workflow share it (ch. 15).
@@ -1472,6 +1478,14 @@ async function attachNextTransitions(db, rows, actorRoles, actor) {
   }
   const out = [];
   for (const t of rows) {
+    // Read-only oversight rows (ticket 26fed9ef): a ticket in a
+    // Workspace the actor does not belong to carries no next step
+    // — the transition would be refused, so the list must not
+    // offer it as if it would succeed.
+    if (!workspaces.memberRowVisibleTo(actor, t)) {
+      out.push({ ...t, next_transition: null });
+      continue;
+    }
     const definition = await definitionFor(t);
     if (!definition) {
       out.push({ ...t, next_transition: null });
@@ -1540,7 +1554,7 @@ async function claimTicket(db, ticketId, { actorId, actorRoles, assignedProjectI
     // Workspace visibility first (ticket fdc8d948, S2): a ticket in
     // a Workspace the actor cannot see answers exactly like a
     // nonexistent ticket — 404, never 403 (locked decision 4).
-    if (!ticket || !workspaces.rowVisibleTo(actor, ticket)) {
+    if (!ticket || !workspaces.memberRowVisibleTo(actor, ticket)) {
       return { ok: false, status: 404, error: 'ticket_not_found', message: 'Ticket not found.' };
     }
     const scope = sm.checkProjectScope(ticket, actorRoles, assignedProjectId);
@@ -1667,7 +1681,7 @@ async function updateTicketPlan(db, ticketId, { actorId, actorRoles, dependsOn, 
   // Workspace visibility (ticket fdc8d948, S2): a ticket in a
   // Workspace the actor cannot see answers exactly like a
   // nonexistent ticket — 404, never 403 (locked decision 4).
-  if (!ticket || !workspaces.rowVisibleTo(actor, ticket)) {
+  if (!ticket || !workspaces.memberRowVisibleTo(actor, ticket)) {
     return { ok: false, status: 404, error: 'ticket_not_found', message: 'Ticket not found.' };
   }
   const scope = sm.checkProjectScope(ticket, actorRoles, assignedProjectId);
@@ -1728,7 +1742,7 @@ async function updateTicketWaiting(db, ticketId, { actorId, actorRoles, waitingO
       [ticketId]
     );
     const ticket = rows[0];
-    if (!ticket || !workspaces.rowVisibleTo(actor, ticket)) {
+    if (!ticket || !workspaces.memberRowVisibleTo(actor, ticket)) {
       return { ok: false, status: 404, error: 'ticket_not_found', message: 'Ticket not found.' };
     }
     const scope = sm.checkProjectScope(ticket, actorRoles, assignedProjectId);

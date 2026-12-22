@@ -366,8 +366,8 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-939 tests in total: state machine 26, tickets 128, tasks 13, projects 52, workspaces 41, onboarding 62, agent-readable operating rules 13, public base URL 5, auth 44,
-admin 10, API keys 14, monitor 23, workflows 47, quick-create builder 12, documents 42, document tickets 16, document render 18, gantt helpers 37, admin nav 5, view hash 9, migrations 66, role lists 7, title bar 11, dashboard redesign 22, ticket detail redesign 20, projects redesign 27, tickets list redesign 27, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 11, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 10, admin users redesign 11.
+949 tests in total: state machine 26, tickets 131, tasks 13, projects 53, workspaces 44, onboarding 62, agent-readable operating rules 13, public base URL 5, auth 44,
+admin 11, API keys 14, monitor 23, workflows 47, quick-create builder 12, documents 43, document tickets 16, document render 18, gantt helpers 37, admin nav 5, view hash 9, migrations 66, role lists 7, title bar 11, dashboard redesign 22, ticket detail redesign 20, projects redesign 27, tickets list redesign 28, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 11, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 10, admin users redesign 11.
 
 ## Accounts & authentication
 
@@ -860,8 +860,19 @@ each sub-page owns its own form state and handlers.
   data and admin aggregates only ever include Workspaces the actor
   belongs to — cross-Workspace direct-ID access answers the same 404
   as a nonexistent row, never 403, with no existence or count
-  leakage; a non-member maintainer/admin gets the same 404 (no
-  break-glass). Claim, transition, plan and creation additionally
+  leakage; a non-member maintainer gets the same 404 (no
+  break-glass). One read-only exception (ticket 26fed9ef, Dylan
+  directive 2026-12-22): a human admin *session* has oversight
+  read access to every Workspace without joining it — All Tickets
+  lists and filters partner Workspaces (the dropdown reads "All
+  Workspaces" instead of "All my Workspaces", non-member options
+  marked read-only), and list rows, counts, ticket detail with
+  history and attached documents agree. Oversight is read-only:
+  claim, transition, plan, waiting, creation into, membership /
+  role / key management and pin upgrades keep today's member-gated
+  refusals, API keys (scoped or legacy, admin-owned or not) get
+  no widening, and a degraded actor context fails closed.
+  Claim, transition, plan and creation additionally
   require the workflow-scoped role assignment for the ticket's
   workflow, so the Topic Selection PM cannot act as the Video
   Production PM or vice versa. A scoped API key reaches only its
@@ -913,7 +924,10 @@ each sub-page owns its own form state and handlers.
   The ticket list has a Workspace filter and the New ticket
   form a Workspace selector, both shown only when the caller
   belongs to more than one Workspace or a non-default one, so
-  the single-default-Workspace experience is unchanged. The
+  the single-default-Workspace experience is unchanged; for an
+  admin session under read-only oversight (ticket 26fed9ef) the
+  filter also lists non-member Workspaces, while the creation
+  selector never offers them. The
   YouTube merge (ticket b7afdef4, S5) makes Topic Selection and
   Video Production one multi-workflow Project (canonical Video
   Production renamed YouTube; nine role slots, two separate PM

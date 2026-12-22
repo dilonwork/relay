@@ -450,17 +450,45 @@ async function hasWorkflowRole(db, { userId, workspaceId, workflowId, role }) {
 // reaches every Workspace the user is a member of). A scoped key
 // restricts its actor to that Workspace even when the user is a
 // member of several (locked decision 6, enforced in S2).
+// Every Workspace in the system, for the admin-session read-only
+// oversight set (ticket 26fed9ef). Only resolved into the actor
+// context of a human admin session — never for an API key, never
+// for a non-admin — so no other actor's context even carries the
+// list a widening bug could leak through.
+async function allWorkspaces(db) {
+  const { rows } = await db.query(
+    `SELECT id AS workspace_id, project_id, name, is_default
+     FROM workspaces
+     ORDER BY created_at ASC, id ASC`
+  );
+  return rows;
+}
+
 async function resolveActorContext(db, user, keyWorkspaceId, authType) {
   const [memberships, roleAssignments] = await Promise.all([
     actorWorkspaces(db, user.id),
     actorRoleAssignments(db, user.id),
   ]);
+  // Read-only oversight (ticket 26fed9ef, Dylan directive
+  // 2026-12-22 option B): a human session holding the admin
+  // account role may READ every Workspace (partner Workspaces
+  // included) without joining it. The flag and the full Workspace
+  // list ride only on that context; an API key — scoped or
+  // legacy, admin-owned or not — never carries either, and a
+  // degraded context (auth.js fallback) carries neither, so both
+  // fail closed to membership visibility exactly as before.
+  const adminSession = authType === 'session'
+    && (user.kind || 'human') === 'human'
+    && Array.isArray(user.roles)
+    && user.roles.includes('admin');
   return {
     user_id: user.id,
     memberships,
     role_assignments: roleAssignments,
     key_workspace_id: keyWorkspaceId || null,
     auth_type: authType || null,
+    admin_session: adminSession,
+    all_workspaces: adminSession ? await allWorkspaces(db) : [],
   };
 }
 
@@ -487,7 +515,8 @@ function contextHasWorkflowRole(context, { workspaceId, workflowId, role }) {
 // created their own Workspace manages it through the pm slot they
 // were staffed with, without seeing the default Workspace. A
 // maintainer/admin who is not a member manages nothing here
-// (decision 3, no break-glass). Pure over the resolved context;
+// (decision 3, no break-glass; read-only oversight, ticket
+// 26fed9ef, grants no management). Pure over the resolved context;
 // the management mutations additionally require a session (an API
 // key never mints keys or changes membership), which the service
 // in server/projects.js enforces.
@@ -509,7 +538,12 @@ function isWorkspaceManager(actor, actorRoles, workspaceId) {
 // assignedProjectId skips the project-scope check. The HTTP layer
 // always passes the context, so every endpoint enforces.
 //
-// The visible Workspace set for an actor:
+// Two visibility sets (ticket 26fed9ef split the S2 set in two):
+//
+// memberWorkspaceIds — the membership set, semantics unchanged
+// from S2. EVERY mutation/management gate uses this set (through
+// memberRowVisibleTo / memberActorProjectIds below), so read
+// oversight can never widen a write path by accident:
 // - session: every Workspace the user is a member of;
 // - scoped API key: its one Workspace, and only while the owner is
 //   still a member of it (removing the membership kills the key's
@@ -519,16 +553,31 @@ function isWorkspaceManager(actor, actorRoles, workspaceId) {
 //   through the migration window S1 made safe;
 // - legacy-unscoped API key (NULL scope): no Workspace at all —
 //   legacy-unscoped data only, until explicitly scoped (decision 6).
+//
+// readVisibleWorkspaceIds — the read set: the member set, widened
+// to every Workspace ONLY for a human admin session (the
+// admin_session flag + all_workspaces list resolveActorContext
+// attaches; Dylan directive 2026-12-22, option B — read-only
+// oversight of partner Workspaces instead of joining them). This
+// partially supersedes decision 3 (no admin break-glass) for
+// reads only: claim, transition, creation, membership/role/key
+// management and pin upgrades stay member/manager-gated, and an
+// API key — scoped or legacy, admin-owned or not — gets no
+// widening at all. A degraded context carries neither the flag
+// nor the list, so it fails closed to the member set. The
+// read helpers rowVisibleTo / filterVisible / actorProjectIds
+// use this set; classify a call site by what the endpoint does,
+// not by which helper it called before the split.
+//
 // A row with workspace_id NULL is legacy-unscoped and stays visible
 // to every authenticated actor (decision 1: today's visibility, no
 // regression — duty agents keep seeing pre-Workspace tickets). A
 // row in a Workspace is visible only when that Workspace is in the
-// actor's visible set; anything else is indistinguishable from
+// applicable set; anything else is indistinguishable from
 // nonexistent (404, decision 4) — including for a Project
-// maintainer or admin who is not a member (decision 3, no
-// break-glass; human admins are members of every default Workspace,
-// so Dylan's access is unchanged).
-function visibleWorkspaceIds(actor) {
+// maintainer or a non-admin who is not a member, and for an admin
+// session on every mutation path.
+function memberWorkspaceIds(actor) {
   if (!actor) return null;
   if (actor.key_workspace_id) {
     if (actor.degraded || contextIsMember(actor, actor.key_workspace_id)) {
@@ -540,16 +589,35 @@ function visibleWorkspaceIds(actor) {
   return new Set((actor.memberships || []).map((m) => m.workspace_id));
 }
 
+function readVisibleWorkspaceIds(actor) {
+  if (!actor) return null;
+  const visible = memberWorkspaceIds(actor);
+  if (actor.admin_session && !actor.degraded && Array.isArray(actor.all_workspaces)) {
+    for (const w of actor.all_workspaces) visible.add(w.workspace_id);
+  }
+  return visible;
+}
+
+// Read visibility (admin-session oversight included).
 function rowVisibleTo(actor, row) {
   if (!actor) return true;
   if (!row || !row.workspace_id) return true;
-  return visibleWorkspaceIds(actor).has(row.workspace_id);
+  return readVisibleWorkspaceIds(actor).has(row.workspace_id);
 }
 
 function filterVisible(actor, rows) {
   if (!actor) return rows;
-  const visible = visibleWorkspaceIds(actor);
+  const visible = readVisibleWorkspaceIds(actor);
   return (rows || []).filter((row) => !row.workspace_id || visible.has(row.workspace_id));
+}
+
+// Mutation/management visibility: membership only, never the
+// admin-session read widening. Every write path that used to
+// check rowVisibleTo checks this instead (ticket 26fed9ef audit).
+function memberRowVisibleTo(actor, row) {
+  if (!actor) return true;
+  if (!row || !row.workspace_id) return true;
+  return memberWorkspaceIds(actor).has(row.workspace_id);
 }
 
 // Projects in which the actor can see Workspace data (a visible
@@ -558,10 +626,26 @@ function filterVisible(actor, rows) {
 // workflow definitions) stay visible to everyone — template editing
 // rights are separate from data access (decision 3) — but counts
 // and project-scoped template rows use this set so nothing about a
-// Workspace the actor cannot see leaks through an aggregate.
+// Workspace the actor cannot see leaks through an aggregate. The
+// read variant widens for an admin session like the other read
+// helpers; memberActorProjectIds is the mutation/management gate
+// (creating/moving/setting workflows, onboarding packages).
 function actorProjectIds(actor) {
   if (!actor) return null;
-  const visible = visibleWorkspaceIds(actor);
+  const visible = readVisibleWorkspaceIds(actor);
+  const projects = new Set();
+  for (const m of actor.memberships || []) {
+    if (visible.has(m.workspace_id)) projects.add(m.project_id);
+  }
+  if (actor.admin_session && !actor.degraded && Array.isArray(actor.all_workspaces)) {
+    for (const w of actor.all_workspaces) projects.add(w.project_id);
+  }
+  return projects;
+}
+
+function memberActorProjectIds(actor) {
+  if (!actor) return null;
+  const visible = memberWorkspaceIds(actor);
   const projects = new Set();
   for (const m of actor.memberships || []) {
     if (visible.has(m.workspace_id)) projects.add(m.project_id);
@@ -605,7 +689,7 @@ async function hasAnyRoleAssignment(db, workspaceId, workflowId) {
 //   migration window): assignments are unknown, not known-empty,
 //   and hasAnyRoleAssignment would throw on the missing table.
 //   The gate degrades to pass — visibility is already governed by
-//   the key's preserved scope (visibleWorkspaceIds), so a duty key
+//   the key's preserved scope (memberWorkspaceIds), so a duty key
 //   keeps claiming/transitioning/creating through the window
 //   instead of 500ing (design doc ch. 46).
 async function checkScopedRole(db, actor, { workspaceId, workflowId, role }) {
@@ -675,7 +759,7 @@ async function resolveCreationWorkspace(db, actor, { projectId, workspaceId }) {
     const workspace = await getWorkspace(db, cleanWorkspaceId);
     if (!workspace) return notFound;
     if (cleanProjectId && workspace.project_id !== cleanProjectId) return notFound;
-    if (actor && !visibleWorkspaceIds(actor).has(workspace.id)) return notFound;
+    if (actor && !memberWorkspaceIds(actor).has(workspace.id)) return notFound;
     return { ok: true, workspaceId: workspace.id, projectId: workspace.project_id };
   }
   if (!cleanProjectId) {
@@ -686,7 +770,7 @@ async function resolveCreationWorkspace(db, actor, { projectId, workspaceId }) {
     if (!actor) return { ok: true, workspaceId: null, projectId: cleanProjectId };
     return notFound;
   }
-  if (actor && !visibleWorkspaceIds(actor).has(workspace.id)) return notFound;
+  if (actor && !memberWorkspaceIds(actor).has(workspace.id)) return notFound;
   return { ok: true, workspaceId: workspace.id, projectId: cleanProjectId };
 }
 
@@ -697,7 +781,9 @@ async function resolveCreationWorkspace(db, actor, { projectId, workspaceId }) {
 // tickets only — in-flight tickets keep their snapshot. The
 // Workspace gate is S2's: a Workspace the actor cannot see (or
 // that belongs to another Project) answers the same 404 as a
-// nonexistent one, no admin break-glass (decision 3). Upgrading
+// nonexistent one, no admin break-glass (decision 3; pin
+// listing/upgrade stay member-gated under ticket 26fed9ef
+// read-only oversight). Upgrading
 // is Workspace management (ticket 119cbdf3, S4): a manager —
 // admin member, or member holding a pm assignment in the
 // Workspace — may move the pin, so a joiner can upgrade their own
@@ -710,7 +796,7 @@ async function resolvePinWorkspace(db, actor, projectId, workspaceId) {
   if (actor && actor.degraded) return notFound;
   const workspace = await getWorkspace(db, workspaceId);
   if (!workspace || workspace.project_id !== projectId) return notFound;
-  if (actor && !visibleWorkspaceIds(actor).has(workspace.id)) return notFound;
+  if (actor && !memberWorkspaceIds(actor).has(workspace.id)) return notFound;
   return { ok: true, workspace };
 }
 
@@ -932,10 +1018,13 @@ module.exports = {
   contextIsMember,
   contextHasWorkflowRole,
   isWorkspaceManager,
-  visibleWorkspaceIds,
+  memberWorkspaceIds,
+  readVisibleWorkspaceIds,
   rowVisibleTo,
   filterVisible,
+  memberRowVisibleTo,
   actorProjectIds,
+  memberActorProjectIds,
   hasAnyRoleAssignment,
   checkScopedRole,
   resolveCreationWorkspace,

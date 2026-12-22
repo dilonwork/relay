@@ -356,6 +356,14 @@ class FakeDb {
     if (sql.startsWith('SELECT workspace_id, workflow_id, role FROM workspace_role_assignments')) {
       return { rows: this.workspaceRoleAssignments.filter((a) => a.user_id === params[0]).map((a) => ({ ...a })) };
     }
+    // Admin-session read-only oversight list (ticket 26fed9ef).
+    if (sql.startsWith('SELECT id AS workspace_id')) {
+      return {
+        rows: this.workspaces.map((w) => ({
+          workspace_id: w.id, project_id: w.project_id, name: w.name, is_default: w.is_default,
+        })),
+      };
+    }
     if (sql.startsWith('SELECT role FROM workspace_role_assignments WHERE workspace_id = $1')) {
       const rows = this.workspaceRoleAssignments
         .filter((a) => a.workspace_id === params[0] && a.workflow_id === params[1])
@@ -1568,12 +1576,14 @@ async function main() {
 
 
   // ---- S2 Workspace enforcement (ticket fdc8d948) ----------------
-  const s2Actor = ({ userId = 'user-1', memberOf = [], assignments = [], keyWorkspaceId = null, authType = 'session' } = {}) => ({
+  const s2Actor = ({ userId = 'user-1', memberOf = [], assignments = [], keyWorkspaceId = null, authType = 'session', adminSession = false, allWorkspaces = [] } = {}) => ({
     user_id: userId,
     memberships: memberOf.map((id) => ({ workspace_id: id, project_id: 'proj-x', name: 'Default', is_default: true })),
     role_assignments: assignments,
     key_workspace_id: keyWorkspaceId,
     auth_type: authType,
+    admin_session: adminSession,
+    all_workspaces: allWorkspaces,
   });
 
   await ok('S2: project list ticket_count counts only tickets the actor can see — no count leakage', async () => {
@@ -1627,6 +1637,51 @@ async function main() {
     });
     assert.equal(filed.ok, true, JSON.stringify(filed));
     assert.equal(filed.ticket.workspace_id, wsA.id);
+  });
+
+  await ok('26fed9ef: admin-session counts include partner Workspaces; assign/manage refusals unchanged', async () => {
+    const db = new FakeDb();
+    const a = await projects.createProject(db, { actorId: 'pm-1', actorRoles: ['pm'], name: 'Alpha', description: '' });
+    const b = await projects.createProject(db, { actorId: 'pm-1', actorRoles: ['pm'], name: 'Beta', description: '' });
+    const wsA = db.workspaces.find((w) => w.project_id === a.project.id && w.is_default);
+    const wsB = db.workspaces.find((w) => w.project_id === b.project.id && w.is_default);
+    db.seedTicket('t-a1', a.project.id, wsA.id);
+    db.seedTicket('t-b1', b.project.id, wsB.id);
+    db.seedTicket('t-b2', b.project.id, wsB.id);
+    const admin = s2Actor({
+      userId: 'dylan', memberOf: [wsA.id], adminSession: true,
+      allWorkspaces: db.workspaces.map((w) => ({
+        workspace_id: w.id, project_id: w.project_id, name: w.name, is_default: w.is_default,
+      })),
+    });
+    // Counts agree with the widened read list.
+    const listed = await projects.listProjects(db, admin);
+    assert.equal(listed.find((p) => p.id === a.project.id).ticket_count, 1);
+    assert.equal(listed.find((p) => p.id === b.project.id).ticket_count, 2);
+    // Moving the partner ticket (session-admin exception included)
+    // and filing into the partner Workspace stay 404.
+    const moveOut = await projects.assignTicketProject(db, {
+      actorId: 'dylan', actorRoles: ['admin', 'pm'], ticketId: 't-b1', projectId: a.project.id, actor: admin,
+    });
+    assert.deepEqual([moveOut.ok, moveOut.status, moveOut.error], [false, 404, 'ticket_not_found']);
+    db.seedTicket('t-legacy', null, null);
+    const moveIn = await projects.assignTicketProject(db, {
+      actorId: 'dylan', actorRoles: ['admin', 'pm'], ticketId: 't-legacy', projectId: b.project.id, actor: admin,
+    });
+    assert.deepEqual([moveIn.ok, moveIn.status, moveIn.error], [false, 404, 'workspace_not_found']);
+    // Membership management in the partner Workspace: same 404.
+    const addMember = await projects.addWorkspaceMember(db, {
+      actorId: 'dylan', actorRoles: ['admin', 'pm'], projectId: b.project.id,
+      workspaceId: wsB.id, userId: 'dylan', actor: admin,
+    });
+    assert.equal(addMember.ok, false);
+    assert.equal(addMember.status, 404);
+    const issueKey = await projects.issueWorkspaceKey(db, {
+      actorId: 'dylan', actorRoles: ['admin', 'pm'], projectId: b.project.id,
+      workspaceId: wsB.id, userId: 'dylan', actor: admin,
+    });
+    assert.equal(issueKey.ok, false);
+    assert.equal(issueKey.status, 404);
   });
 
   await ok('S2: API-key actors cannot create projects — scoped or NULL-scope, internal or external; session unchanged', async () => {

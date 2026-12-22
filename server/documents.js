@@ -181,7 +181,7 @@ async function findInProgressTicketInProject(db, actorId, actorRoles, projectId,
   const cleanActor = String(actorId).trim();
   const roles = Array.isArray(actorRoles) ? actorRoles : [];
   for (const ticket of rows) {
-    if (!workspaces.rowVisibleTo(actor, ticket)) continue;
+    if (!workspaces.memberRowVisibleTo(actor, ticket)) continue;
     const key = ticket.workflow_version_id || ticket.workflow_id || '';
     if (!definitions.has(key)) {
       const resolved = await workflows.definitionForTicket(db, ticket);
@@ -464,7 +464,7 @@ async function validateParentDocument(db, parentDocumentId, projectId, actor) {
   const parent = await getDocumentRow(db, clean);
   // A parent in a Workspace the actor cannot see answers exactly
   // like a parent that does not exist (ticket fdc8d948, S2).
-  if (!parent || !workspaces.rowVisibleTo(actor, parent)) {
+  if (!parent || !workspaces.memberRowVisibleTo(actor, parent)) {
     return { error: { ok: false, status: 400, error: 'unknown_parent_document', message: `Unknown parent document: ${clean}.` } };
   }
   if ((parent.project_id || null) !== (projectId || null)) {
@@ -652,7 +652,7 @@ async function deleteDocument(db, id, { actorId, actorRoles, assignedProjectId, 
   // Workspace visibility first (ticket fdc8d948, S2): deleting a
   // document in a Workspace the actor cannot see answers exactly
   // like a nonexistent document — 404, never 403.
-  if (!row || !workspaces.rowVisibleTo(actor, row)) {
+  if (!row || !workspaces.memberRowVisibleTo(actor, row)) {
     return { ok: false, status: 404, error: 'document_not_found', message: 'Document not found.' };
   }
   if (!documentVisibleTo(row, assignedProjectId)) {

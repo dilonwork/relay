@@ -605,5 +605,22 @@ const queue = [
     assert.ok(src.includes('{labelFor(t, t.status)}'), 'badge label keeps the status name');
   });
 
+  await ok('26fed9ef: All Tickets dropdown labels oversight scope; creation/detail offer no refused actions', () => {
+    const list = fs.readFileSync(path.join(__dirname, '../src/TicketList.tsx'), 'utf8');
+    assert.ok(list.includes("workspaces.some((w) => w.is_member === false) ? 'All Workspaces' : 'All my Workspaces'"),
+      'dropdown label reflects admin-session oversight scope');
+    assert.ok(list.includes('w.is_member === false'), 'non-member Workspaces detected from the API flag');
+    assert.ok(list.includes('(read-only)'), 'partner options are marked read-only');
+    const form = fs.readFileSync(path.join(__dirname, '../src/NewTicketForm.tsx'), 'utf8');
+    assert.ok(form.includes('w.is_member !== false'),
+      'creation picker never offers a non-member Workspace');
+    const app = fs.readFileSync(path.join(__dirname, '../src/App.tsx'), 'utf8');
+    assert.ok(app.includes('detailReadOnly'), 'detail view computes read-only oversight state');
+    assert.ok(app.includes('isPm={isPm && !detailReadOnly}'),
+      'assign-project section hidden for non-member detail');
+    assert.ok(app.includes('w.is_member !== false'),
+      'creation Workspace resolution ignores oversight rows');
+  });
+
   console.log(`\n${passed} tickets list redesign tests passed.`);
 })();

@@ -821,6 +821,12 @@ async function resolveActorContextOrDegraded(db, user, keyWorkspaceId, authType)
       key_workspace_id: keyWorkspaceId || null,
       auth_type: authType || null,
       degraded: true,
+      // No admin-session read oversight in the degraded context
+      // (ticket 26fed9ef): memberships are unknown, so the widened
+      // read set fails closed to the member set like every other
+      // enforcement here.
+      admin_session: false,
+      all_workspaces: [],
     };
   }
 }
