@@ -202,6 +202,14 @@ class FakeDb {
     if (sql.startsWith('SELECT workspace_id, workflow_id, role FROM workspace_role_assignments')) {
       return { rows: this.workspaceRoleAssignments.filter((a) => a.user_id === params[0]).map((a) => ({ ...a })) };
     }
+    // Admin-session read-only oversight list (ticket 26fed9ef).
+    if (sql.startsWith('SELECT id AS workspace_id')) {
+      return {
+        rows: this.workspaces.map((w) => ({
+          workspace_id: w.id, project_id: w.project_id, name: w.name, is_default: w.is_default,
+        })),
+      };
+    }
     if (sql.startsWith('SELECT workspace_id FROM workspace_members')) {
       return {
         rows: this.workspaceMembers
@@ -651,22 +659,22 @@ async function main() {
     ...(degraded ? { degraded: true } : {}),
   });
 
-  await ok('S2: visibleWorkspaceIds — session sees its memberships, no actor means no enforcement', () => {
-    assert.equal(workspaces.visibleWorkspaceIds(null), null);
-    assert.equal(workspaces.visibleWorkspaceIds(undefined), null);
-    assert.deepEqual([...workspaces.visibleWorkspaceIds(actorCtx({ memberOf: ['ws-a', 'ws-b'] }))].sort(), ['ws-a', 'ws-b']);
-    assert.deepEqual([...workspaces.visibleWorkspaceIds(actorCtx({ memberOf: [] }))], []);
+  await ok('S2: memberWorkspaceIds — session sees its memberships, no actor means no enforcement', () => {
+    assert.equal(workspaces.memberWorkspaceIds(null), null);
+    assert.equal(workspaces.memberWorkspaceIds(undefined), null);
+    assert.deepEqual([...workspaces.memberWorkspaceIds(actorCtx({ memberOf: ['ws-a', 'ws-b'] }))].sort(), ['ws-a', 'ws-b']);
+    assert.deepEqual([...workspaces.memberWorkspaceIds(actorCtx({ memberOf: [] }))], []);
   });
 
   await ok('S2: a scoped key reaches only its Workspace, even when its user belongs to both (decision 6)', () => {
     const both = actorCtx({ memberOf: ['ws-a', 'ws-b'], keyWorkspaceId: 'ws-a', authType: 'api_key' });
-    assert.deepEqual([...workspaces.visibleWorkspaceIds(both)], ['ws-a']);
+    assert.deepEqual([...workspaces.memberWorkspaceIds(both)], ['ws-a']);
     // Membership revoked after issue: the scope alone grants nothing.
     const revoked = actorCtx({ memberOf: ['ws-b'], keyWorkspaceId: 'ws-a', authType: 'api_key' });
-    assert.deepEqual([...workspaces.visibleWorkspaceIds(revoked)], []);
+    assert.deepEqual([...workspaces.memberWorkspaceIds(revoked)], []);
     // Legacy NULL-scope key: no Workspace data at all.
     const legacyKey = actorCtx({ memberOf: ['ws-a'], keyWorkspaceId: null, authType: 'api_key' });
-    assert.deepEqual([...workspaces.visibleWorkspaceIds(legacyKey)], []);
+    assert.deepEqual([...workspaces.memberWorkspaceIds(legacyKey)], []);
   });
 
   await ok('S2: degraded actor context — scoped key keeps its scope, session fails closed to legacy', () => {
@@ -674,9 +682,9 @@ async function main() {
     // unknown, not known-empty. The key row itself names the scope,
     // so duty keys keep working; a session has no such anchor.
     const key = actorCtx({ memberOf: [], keyWorkspaceId: 'ws-a', authType: 'api_key', degraded: true });
-    assert.deepEqual([...workspaces.visibleWorkspaceIds(key)], ['ws-a']);
+    assert.deepEqual([...workspaces.memberWorkspaceIds(key)], ['ws-a']);
     const session = actorCtx({ memberOf: [], authType: 'session', degraded: true });
-    assert.deepEqual([...workspaces.visibleWorkspaceIds(session)], []);
+    assert.deepEqual([...workspaces.memberWorkspaceIds(session)], []);
   });
 
   await ok('S2: legacy NULL-workspace rows stay visible to every authenticated actor (decision 1)', () => {
@@ -1383,6 +1391,101 @@ async function main() {
     assert.deepEqual(legacyMine.workspaces, [], 'legacy-unscoped key belongs to no Workspace');
   });
 
+  // ---- Admin-session read-only oversight (ticket 26fed9ef) ------
+  await ok('26fed9ef: resolveActorContext carries oversight only for a human admin session', async () => {
+    const db = new FakeDb();
+    db.seedProject('proj-1');
+    db.seedProject('proj-2');
+    db.seedWorkspace('ws-1', 'proj-1');
+    db.seedWorkspace('ws-partner', 'proj-2');
+    db.workspaceMembers.push({ workspace_id: 'ws-1', user_id: 'dylan' });
+    const admin = { id: 'dylan', kind: 'human', roles: ['admin', 'pm'] };
+    const session = await workspaces.resolveActorContext(db, admin, null, 'session');
+    assert.equal(session.admin_session, true);
+    assert.deepEqual(session.all_workspaces.map((w) => w.workspace_id).sort(), ['ws-1', 'ws-partner']);
+    // Admin-owned API keys (scoped or legacy) never carry it.
+    for (const keyScope of ['ws-1', null]) {
+      const key = await workspaces.resolveActorContext(db, admin, keyScope, 'api_key');
+      assert.equal(key.admin_session, false);
+      assert.deepEqual(key.all_workspaces, []);
+    }
+    // Non-admin session and agent-kind admin session: no widening.
+    const pm = await workspaces.resolveActorContext(db, { id: 'pm-1', kind: 'human', roles: ['pm'] }, null, 'session');
+    assert.equal(pm.admin_session, false);
+    assert.deepEqual(pm.all_workspaces, []);
+    const agentAdmin = await workspaces.resolveActorContext(db, { id: 'agent-admin', kind: 'agent', roles: ['admin'] }, null, 'session');
+    assert.equal(agentAdmin.admin_session, false);
+    assert.deepEqual(agentAdmin.all_workspaces, []);
+  });
+
+  await ok('26fed9ef: read set widens for admin session only; member set and member helpers never do', () => {
+    const admin = {
+      user_id: 'dylan',
+      memberships: [{ workspace_id: 'ws-a', project_id: 'proj-a', name: 'Default', is_default: true }],
+      role_assignments: [],
+      key_workspace_id: null,
+      auth_type: 'session',
+      admin_session: true,
+      all_workspaces: [
+        { workspace_id: 'ws-a', project_id: 'proj-a', name: 'Default', is_default: true },
+        { workspace_id: 'ws-b', project_id: 'proj-b', name: 'youtube-james', is_default: false },
+      ],
+    };
+    assert.deepEqual([...workspaces.memberWorkspaceIds(admin)], ['ws-a']);
+    assert.deepEqual([...workspaces.readVisibleWorkspaceIds(admin)].sort(), ['ws-a', 'ws-b']);
+    assert.equal(workspaces.rowVisibleTo(admin, { workspace_id: 'ws-b' }), true, 'read oversight');
+    assert.equal(workspaces.memberRowVisibleTo(admin, { workspace_id: 'ws-b' }), false, 'mutation gate stays member-only');
+    assert.deepEqual([...workspaces.actorProjectIds(admin)].sort(), ['proj-a', 'proj-b']);
+    assert.deepEqual([...workspaces.memberActorProjectIds(admin)], ['proj-a']);
+    // Degraded fails closed even with the flag/list present.
+    const degraded = { ...admin, degraded: true };
+    assert.deepEqual([...workspaces.readVisibleWorkspaceIds(degraded)], ['ws-a']);
+    assert.deepEqual([...workspaces.actorProjectIds(degraded)], ['proj-a']);
+  });
+
+  await ok('26fed9ef: listMyWorkspaces lists partner Workspaces for admin session, marked non-member and unmanageable', async () => {
+    const { db, defaultWs } = await s4Seed();
+    const created = await projects.createWorkspace(db, {
+      actorId: 'joiner', actorRoles: ['pm'], projectId: 'proj-1', name: 'youtube-james',
+      actor: s4Actor(db, 'joiner'),
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    const adminActor = await workspaces.resolveActorContext(
+      db, { id: 'dylan', kind: 'human', roles: ['admin', 'pm'] }, null, 'session'
+    );
+    const mine = await projects.listMyWorkspaces(db, { actor: adminActor, actorRoles: ['admin', 'pm'] });
+    const byId = new Map(mine.workspaces.map((w) => [w.id, w]));
+    assert.deepEqual([...byId.keys()].sort(), [created.workspace.id, defaultWs.id].sort());
+    assert.equal(byId.get(defaultWs.id).is_member, true);
+    assert.equal(byId.get(created.workspace.id).is_member, false, 'membership marked, never faked');
+    assert.equal(byId.get(created.workspace.id).can_manage, false);
+    // Pin list/upgrade and workspace detail stay membership-gated:
+    // the same 404 as a nonexistent Workspace.
+    const pins = await workspaces.listWorkspacePins(db, {
+      projectId: 'proj-1', workspaceId: created.workspace.id, actor: adminActor,
+    });
+    assert.deepEqual([pins.ok, pins.status, pins.error], [false, 404, 'workspace_not_found']);
+    const upgrade = await workspaces.upgradeWorkspacePin(db, {
+      actorId: 'dylan', actorRoles: ['admin', 'pm'], projectId: 'proj-1',
+      workspaceId: created.workspace.id, workflowId: 'wf-topic', actor: adminActor,
+    });
+    assert.deepEqual([upgrade.ok, upgrade.status, upgrade.error], [false, 404, 'workspace_not_found']);
+    const detail = await projects.getWorkspaceDetail(db, {
+      projectId: 'proj-1', workspaceId: created.workspace.id,
+      actor: adminActor, actorRoles: ['admin', 'pm'],
+    });
+    assert.equal(detail.ok, false);
+    assert.equal(detail.status, 404);
+    // Project workspace list is a read: partner row listed, marked.
+    const listed = await projects.listProjectWorkspaces(db, {
+      projectId: 'proj-1', actor: adminActor, actorRoles: ['admin', 'pm'],
+    });
+    const partner = listed.workspaces.find((w) => w.id === created.workspace.id);
+    assert.ok(partner, 'admin session lists the partner Workspace');
+    assert.equal(partner.is_member, false);
+    assert.equal(partner.can_manage, false);
+  });
+
   // ---- One-click slot provisioning (ticket 9f8086c9) -----------
   // An external two-workflow Project shaped like YouTube after the
   // S5 merge: Topic Selection (worker/planner/pm) + Video
@@ -1527,7 +1630,7 @@ async function main() {
       // Isolation as promised: the partner key sees its Workspace
       // only, never the default Workspace of the same Project.
       const actor = await workspaces.resolveActorContext(db, record.user, record.keyWorkspaceId, 'api_key');
-      const visible = workspaces.visibleWorkspaceIds(actor);
+      const visible = workspaces.memberWorkspaceIds(actor);
       assert.ok(visible.has(ws.id), 'partner Workspace visible');
       assert.ok(!visible.has(defaultWs.id), 'default Workspace invisible to the partner key');
     }
@@ -1716,7 +1819,7 @@ async function main() {
     const pm = result.provisioned.find((s) => s.workflow_id === 'wf-topic' && s.role === 'pm');
     const keyActor = s4Actor(db, pm.user_id, { authType: 'api_key', keyWorkspaceId: ws.id });
     assert.deepEqual(
-      [...workspaces.visibleWorkspaceIds(keyActor)], [ws.id],
+      [...workspaces.memberWorkspaceIds(keyActor)], [ws.id],
       'scoped key sees its one Workspace, never the default',
     );
     assert.equal(workspaces.rowVisibleTo(keyActor, { workspace_id: ws.id }), true);

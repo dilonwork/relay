@@ -78,6 +78,7 @@ Tickets carry project development work through a pipeline: the PM creates a requ
 56. Ticket Waiting Condition: waiting_on
 57. Per-Transition Actor Role: actorRole
 58. Required Prior Gate History: requiresHistory
+59. Admin-Session Read-Only Workspace Oversight (ticket 26fed9ef)
 - Appendix A State Code Reference
 - Appendix B Ticket Lifecycle Example
 
@@ -2282,7 +2283,12 @@ current behavior; this chapter is the S1 record.
    Workspace; the maintainer restriction applies to non-members from
    S2.
 3. No admin break-glass: a non-member admin/maintainer gets the same
-   404 as anyone else.
+   404 as anyone else. Amended by ticket 26fed9ef (Dylan directive
+   2026-12-22, option B) for reads only: a human admin *session*
+   has read-only oversight of every Workspace without joining it
+   (ch. 59). Every mutation and management gate stays
+   member/manager-gated exactly as before, and API keys are
+   unchanged.
 4. Cross-Workspace direct-ID access is 404, never 403; lists/counts
    exclude other Workspaces with no leakage.
 5. Workflow versioning: `workflow_versions` snapshots, a Workspace
@@ -2519,9 +2525,12 @@ List, queue, search, count, Gantt and aggregate responses exclude
 other Workspaces entirely, with no existence or count leakage.
 Search and Gantt are frontend views over `GET /api/tickets`; the
 server list filter is the enforcement point. A non-member
-maintainer/admin gets the same 404 as anyone else — no break-glass
-(decision 3). Human admins are backfilled into every default
-Workspace (S1), so Dylan's session is unaffected.
+maintainer gets the same 404 as anyone else — no break-glass
+(decision 3). The one exception is read-only oversight for a
+human admin session (ticket 26fed9ef, ch. 59): reads widen to
+every Workspace, mutations do not. Human admins are backfilled
+into every default Workspace (S1), so Dylan's session is
+unaffected for default Workspaces.
 
 ### Workflow-scoped role gate
 
@@ -2629,7 +2638,8 @@ the first 10 visible so foreign activity cannot push visible rows
 out).
 
 Templates stay templates (decision 3 separates template rights
-from data access): Project list/detail remain visible with
+from data access; ticket 26fed9ef widens only admin-session
+reads, ch. 59): Project list/detail remain visible with
 filtered counts (`agent_count` is provisioning metadata and stays
 unfiltered); global workflows are visible to everyone, Project
 workflows only to members of a Workspace of that Project, and
@@ -2787,7 +2797,8 @@ workflow's slot.
   Project requires membership in one of its Workspaces, like
   creating one there: a non-member admin gets the same 404
   `project_not_found` as a nonexistent Project, before any pin,
-  assignment or key is provisioned (no break-glass key mint).
+  assignment or key is provisioned (no break-glass key mint;
+  read-only oversight, ticket 26fed9ef, does not apply).
   Moving a workflow out leaves inert pins behind; ticket
   snapshots are untouched.
 - External Project creation: agents hold the chosen workflow's
@@ -2912,7 +2923,8 @@ the admin account role or a `pm` assignment in that Workspace
 (any included workflow). Dylan manages every default Workspace
 as a backfilled human-admin member; a joiner manages their own
 Workspace through its `pm` slot. A non-member maintainer/admin
-manages nothing (locked decision 3 — no break-glass), and a
+manages nothing (locked decision 3 — no break-glass; the
+ticket 26fed9ef read-only oversight grants no management), and a
 plain member without `pm` reads but does not manage.
 
 Management *mutations* are session-only: an API key answers 403
@@ -3041,7 +3053,9 @@ light blocks — and rows wrap, so the panel stays usable at
 ~390px.
 
 The ticket list gains a Workspace selector (All my Workspaces /
-one Workspace / Legacy unscoped) shown only when the caller
+one Workspace / Legacy unscoped; "All Workspaces" with read-only
+non-member options for an admin session under ticket 26fed9ef
+oversight, ch. 59) shown only when the caller
 belongs to more than one Workspace or a non-default one, so the
 default experience is unchanged; the filter composes client-side
 with search, status chips, tabs and grouping, and the claimable
@@ -4149,3 +4163,92 @@ multiple gates all required, return invalidation end to end,
 publish after both gates pass post-return, legacy ungated
 definition unchanged, and snapshot enforcement with an in-flight
 ticket on the old snapshot unaffected.
+
+## 59. Admin-Session Read-Only Workspace Oversight (ticket 26fed9ef)
+
+Dylan directive 2026-12-22, option B: the human admin session
+can filter All Tickets by any Workspace — including partner
+Workspaces (youtube-james, youtube-dory) Dylan never joined —
+for read-only oversight, without being added as a member. This
+partially supersedes Workspace decision 3 (no admin break-glass)
+for reads only.
+
+### Visibility split
+
+Visibility is two named sets in `server/workspaces.js`, so the
+audit is greppable and a mutation caller cannot inherit the
+widening by accident:
+
+- `memberWorkspaceIds` — today's set, semantics unchanged:
+  session memberships, a scoped key's one Workspace (while its
+  owner remains a member), legacy NULL-scope key empty, degraded
+  scoped key keeps its scope. Every mutation and management gate
+  uses it (directly or via `memberRowVisibleTo` /
+  `memberActorProjectIds`): create-target resolution, pin
+  listing/upgrade, onboarding package gate, project/Workspace
+  management, document create/upload/delete, claim, transition,
+  plan, waiting, task writes, monitor ack, workflow
+  create/move/set-active/update/delete.
+- `readVisibleWorkspaceIds` — the member set, widened to every
+  Workspace only when the actor context is a human admin session
+  (`admin_session`, set in `resolveActorContext` only for
+  `auth_type` session + human kind + `admin` role; the context
+  then also carries `all_workspaces`). Read paths use it (via
+  `rowVisibleTo` / `filterVisible` / `actorProjectIds`): ticket
+  and document lists, detail, history, downloads, counts and
+  aggregates (project `ticket_count`, admin overview), workflow
+  list/detail/versions and active-workflow reads, task lists,
+  the stalled list. Action offerings stay member-gated: the
+  claimable queue excludes non-member rows and a non-member
+  row's `next_transition` is null.
+
+API-key actors — scoped or legacy, admin-owned or not — never
+carry `admin_session` or the Workspace list, so their behavior
+is byte-identical. A degraded actor context fails closed: the
+widening is ignored even if a flag were present. Non-admin
+non-members are unchanged (hidden everywhere, direct access
+404); members are unchanged.
+
+### Surfaces
+
+`GET /api/workspaces` (`listMyWorkspaces`) returns every
+Workspace for an admin session, each row marked `is_member`
+(true membership, never faked) and `can_manage` (the real
+manager gate, false for non-members). The All Tickets dropdown
+labels the unfiltered option "All Workspaces" when any listed
+Workspace is non-member, else "All my Workspaces"; non-member
+options carry a "(read-only)" suffix. The legacy-unscoped
+option and the group-by/status/waiting filter composition are
+unchanged, and a filtered partner row always opens: detail,
+history/transitions and attached documents read under the same
+widened set. The creation picker and creation Workspace
+resolution exclude non-member rows, and a non-member detail
+renders without transition/claim/waiting/assign controls — the
+UI hides only what the server already refuses, reusing the
+existing capability flags. The project Workspace list is a read
+and shows partner rows marked non-member/unmanageable; detail
+and every management mutation remain member-gated 404s.
+
+Read-only means read-only: an admin non-member's claim,
+transition (including PM cancel), plan, waiting, create-into,
+membership/role/key management, pin upgrade and ticket move
+refusals are identical to decision 3 (same 404s, no history
+row). No write path and no oversight audit log were added.
+
+### Tests
+
+`tickets.test.js`: admin session lists/opens/reads history of a
+partner ticket with an empty claimable queue and null
+next-step; claim/transition/cancel/plan/waiting/create refusals
+unchanged; admin-owned scoped/legacy keys, degraded context and
+non-admin unchanged. `workspaces.test.js`: context carries
+oversight only for a human admin session; read/member set split
+and member helpers never widen; `listMyWorkspaces` marks
+non-members, pin/detail refusals unchanged, project list marks
+the partner row. `projects.test.js`: counts include partner
+Workspaces; assign/manage refusals unchanged.
+`documents.test.js`: partner documents readable/downloadable,
+delete/create/parent/upload refusals unchanged.
+`admin.test.js`: overview aggregates cover every Workspace.
+`ticketsList.test.js`: dropdown label, read-only suffix,
+creation/detail gates in source.

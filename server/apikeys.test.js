@@ -210,6 +210,14 @@ class FakeDb {
           .map((w) => ({ workspace_id: w.id, project_id: w.project_id, name: w.name, is_default: w.is_default })),
       };
     }
+    // Admin-session read-only oversight list (ticket 26fed9ef).
+    if (sql.startsWith('SELECT id AS workspace_id')) {
+      return {
+        rows: (this.workspaces || []).map((w) => ({
+          workspace_id: w.id, project_id: w.project_id, name: w.name, is_default: w.is_default,
+        })),
+      };
+    }
     if (sql.startsWith('SELECT workspace_id, workflow_id, role FROM workspace_role_assignments')) {
       return { rows: this.workspaceRoleAssignments.filter((a) => a.user_id === params[0]).map((a) => ({ ...a })) };
     }

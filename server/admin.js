@@ -7,10 +7,10 @@
 // the transition total, recent audit rows and the onboarding-sync
 // section cover only Workspaces the admin belongs to (plus legacy
 // rows) — no admin break-glass into a Workspace's private data
-// (locked decision 3). Human admins are members of every default
-// Workspace, so Dylan's overview is unchanged; a non-default
-// Workspace he has not joined contributes nothing, not even a
-// count. The user list is account management, not Workspace data,
+// (locked decision 3), except read-only oversight: a human admin
+// session's aggregates cover every Workspace (ticket 26fed9ef,
+// design doc ch. 59), matching the widened read list. Human
+// admins are members of every default Workspace. The user list is account management, not Workspace data,
 // and stays complete. Without an actor (internal callers, pre-S2
 // tests) the overview is the full one, as before.
 const { publicUser } = require('./auth');

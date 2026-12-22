@@ -421,9 +421,12 @@ export default function TicketList(props: TicketListProps) {
             detail below.
           </span>
         )}
-        {/* Workspace selector (ticket 119cbdf3, S4): only the
-            caller's own Workspaces, plus legacy-unscoped. Hidden
-            for the single-default-Workspace default experience. */}
+        {/* Workspace selector (ticket 119cbdf3, S4): the caller's
+            own Workspaces, plus legacy-unscoped — and, for an
+            admin session, every Workspace under read-only
+            oversight (ticket 26fed9ef), non-member ones labelled
+            read-only. Hidden for the single-default-Workspace
+            default experience. */}
         {showWorkspaceFilter && (
           <label className="tickets-workspace-filter">
             Workspace
@@ -432,10 +435,12 @@ export default function TicketList(props: TicketListProps) {
               onChange={(e) => onWorkspaceFilterChange(e.target.value)}
               aria-label="Filter by Workspace"
             >
-              <option value="all">All my Workspaces</option>
+              <option value="all">
+                {workspaces.some((w) => w.is_member === false) ? 'All Workspaces' : 'All my Workspaces'}
+              </option>
               {workspaces.map((w) => (
                 <option key={w.id} value={w.id}>
-                  {w.project_name ? `${w.project_name} · ` : ''}{w.name}{w.is_default ? ' (Default)' : ''}
+                  {w.project_name ? `${w.project_name} · ` : ''}{w.name}{w.is_default ? ' (Default)' : ''}{w.is_member === false ? ' (read-only)' : ''}
                 </option>
               ))}
               <option value="legacy">Legacy unscoped</option>

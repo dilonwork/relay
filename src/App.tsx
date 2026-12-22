@@ -643,7 +643,9 @@ export default function App() {
       // Workspace of the Project files there (a joiner who is not
       // in the default Workspace would otherwise 404); with
       // several, the server default applies as before.
-      const projectWorkspaces = myWorkspaces.filter((w) => w.project_id === newProjectId);
+      const projectWorkspaces = myWorkspaces.filter(
+        (w) => w.project_id === newProjectId && w.is_member !== false
+      );
       const workspaceId = newWorkspaceId
         || (projectWorkspaces.length === 1 ? projectWorkspaces[0].id : null);
       const created = await api.createTicket({
@@ -1060,7 +1062,15 @@ export default function App() {
     );
   }
 
-  const targets = detail && detailMeta.length
+  // Read-only oversight (ticket 26fed9ef): a ticket in a
+  // Workspace the admin session does not belong to (marked
+  // is_member false in the Workspace list) renders read-only —
+  // no transition targets, claim, waiting control or project
+  // assignment is offered, because the server refuses each of
+  // them exactly as it did before oversight existed.
+  const detailReadOnly = !!detail?.workspace_id
+    && myWorkspaces.some((w) => w.id === detail.workspace_id && w.is_member === false);
+  const targets = detail && detailMeta.length && !detailReadOnly
     ? targetsForUser(detailMeta, detail.status, user, (s) => isTerminalFor(detailWorkflow, s))
     : [];
   // Claim in place (ticket c1ff08e3): an unassigned ticket in a
@@ -1079,7 +1089,7 @@ export default function App() {
     && user.roles.includes(claimRole)
     && !isTerminalFor(detailWorkflow, detail.status)
     && !isClarificationState(detailMeta, detail.status);
-  const canClaim = couldClaim && !detail.claim_blocked;
+  const canClaim = couldClaim && !detail.claim_blocked && !detailReadOnly;
   // Who may set/clear waiting_on (ticket 8e8d615a), mirroring the
   // server: the assignee, the role owning the current state, the
   // PM, or the Leader. Terminal tickets never wait.
@@ -1087,6 +1097,7 @@ export default function App() {
     ? (detailWorkflow?.roles?.[detail.status]?.role || claimRole)
     : null;
   const canSetWaiting = !!detail
+    && !detailReadOnly
     && !isTerminalFor(detailWorkflow, detail.status)
     && (detail.assignee_id === user.id
       || user.roles.includes('pm')
@@ -1640,7 +1651,7 @@ export default function App() {
           targetsLoading={detailMetaLoading}
           latestHandoff={latestHandoff}
           selectedTarget={selectedTarget}
-          isPm={isPm}
+          isPm={isPm && !detailReadOnly}
           projects={projects}
           assignProjectId={assignProjectId}
           targetStatus={targetStatus}

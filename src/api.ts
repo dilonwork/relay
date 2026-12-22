@@ -213,6 +213,10 @@ export interface WorkspaceSummary {
   created_at?: string;
   updated_at?: string;
   can_manage: boolean;
+  // False only for a Workspace an admin session lists under
+  // read-only oversight without belonging to it (ticket
+  // 26fed9ef); absent on older payloads, treat as member.
+  is_member?: boolean;
 }
 
 export interface WorkspaceMember {

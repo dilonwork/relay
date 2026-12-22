@@ -3246,12 +3246,15 @@ async function main() {
   // ---- S2 Workspace enforcement (ticket fdc8d948) ----------------
   // Actor contexts are built by hand (the shape resolveActorContext
   // returns); HTTP routes pass req.actor into every call below.
-  const s2Actor = ({ userId = 'user-1', memberOf = [], assignments = [], keyWorkspaceId = null, authType = 'session' } = {}) => ({
+  const s2Actor = ({ userId = 'user-1', memberOf = [], assignments = [], keyWorkspaceId = null, authType = 'session', adminSession = false, allWorkspaces = [], degraded = false } = {}) => ({
     user_id: userId,
     memberships: memberOf.map((id) => ({ workspace_id: id, project_id: 'proj-1', name: 'Default', is_default: true })),
     role_assignments: assignments,
     key_workspace_id: keyWorkspaceId,
     auth_type: authType,
+    admin_session: adminSession,
+    all_workspaces: allWorkspaces,
+    ...(degraded ? { degraded: true } : {}),
   });
   // Two Workspaces in two Projects, one ticket each, plus a legacy
   // NULL-workspace ticket (decision 1: visible to everyone).
@@ -3335,7 +3338,7 @@ async function main() {
     assert.equal(legacyClaim.ok, true, JSON.stringify(legacyClaim));
   });
 
-  await ok('S2: a non-member maintainer/admin gets the same 404 as anyone else — no break-glass (decision 3)', async () => {
+  await ok('S2: a non-member maintainer (no admin-session oversight context) gets the same 404 as anyone else (decision 3)', async () => {
     const { db, inA } = s2TwoWorkspaces();
     // Admin account role, member of nothing: Workspace-private data
     // is invisible. (Dylan's human admin is backfilled into every
@@ -3348,6 +3351,98 @@ async function main() {
       actorId: 'maintainer-1', actorRoles: ['admin'], toStatus: 'cancelled', reason: 'cleanup', actor: maintainer,
     });
     assert.equal(move.status, 404);
+  });
+
+  // ---- Admin-session read-only oversight (ticket 26fed9ef) ------
+  // Dylan directive 2026-12-22 option B: a human admin session
+  // reads every Workspace (partner ws-b here) without joining it;
+  // every mutation refusal is byte-identical to decision 3.
+  const oversightActor = () => s2Actor({
+    userId: 'dylan-admin', memberOf: ['ws-a'], adminSession: true,
+    allWorkspaces: [
+      { workspace_id: 'ws-a', project_id: 'proj-1', name: 'Default', is_default: true },
+      { workspace_id: 'ws-b', project_id: 'proj-2', name: 'youtube-james', is_default: false },
+    ],
+  });
+
+  await ok('26fed9ef: admin session lists, opens and reads history of a partner Workspace ticket; queue/next-step offer nothing', async () => {
+    const { db, inB } = s2TwoWorkspaces();
+    db.transitions.push({
+      id: 'tr-b', ticket_id: 't-b', actor_id: 'eng-b', actor_role: 'engineer',
+      from_status: 'requirement', to_status: 'pending_dev', reason: '', handoff: '', result: 'applied',
+    });
+    const admin = oversightActor();
+    const ids = (rows) => rows.map((r) => r.id).sort();
+    assert.deepEqual(ids(await tickets.listTickets(db, null, null, null, admin)), ['t-a', 't-b', 't-legacy']);
+    const detail = await tickets.getTicketDetail(db, inB.id, { actorId: 'dylan-admin', actorRoles: ['admin', 'pm'], actor: admin });
+    assert.equal(detail.ok, true, JSON.stringify(detail));
+    assert.equal(detail.ticket.transitions.length, 1, 'history rides along');
+    const history = await tickets.getTicketTransitions(db, inB.id, { actorId: 'dylan-admin', actorRoles: ['admin', 'pm'], actor: admin });
+    assert.equal(history.ok, true);
+    assert.equal(history.transitions.length, 1);
+    // The claimable queue and the list next-step are action
+    // offerings: membership-gated, so the partner row is absent /
+    // null even though the read list carries it.
+    assert.deepEqual(ids(await tickets.listClaimable(db, ['engineer'], null, null, admin)), ['t-a', 't-legacy']);
+    const rows = await tickets.attachNextTransitions(
+      db, await tickets.listTickets(db, null, null, null, admin), ['admin', 'pm', 'engineer'], admin
+    );
+    assert.equal(rows.find((r) => r.id === 't-b').next_transition, null);
+    assert.ok(rows.find((r) => r.id === 't-a').next_transition, 'member row keeps its next step');
+  });
+
+  await ok('26fed9ef: admin non-member claim/transition/plan/waiting/create refusals are unchanged 404s, no history written', async () => {
+    const { db, inB } = s2TwoWorkspaces();
+    const admin = oversightActor();
+    const roles = ['admin', 'pm', 'leader', 'engineer'];
+    const claim = await tickets.claimTicket(db, inB.id, { actorId: 'dylan-admin', actorRoles: roles, actor: admin });
+    assert.deepEqual([claim.ok, claim.status, claim.error], [false, 404, 'ticket_not_found']);
+    const move = await tickets.transitionTicket(db, inB.id, {
+      actorId: 'dylan-admin', actorRoles: roles, toStatus: 'in_dev', reason: 'pickup', actor: admin,
+    });
+    assert.deepEqual([move.ok, move.status, move.error], [false, 404, 'ticket_not_found']);
+    const cancel = await tickets.transitionTicket(db, inB.id, {
+      actorId: 'dylan-admin', actorRoles: roles, toStatus: 'cancelled', reason: 'cleanup', actor: admin,
+    });
+    assert.equal(cancel.status, 404, 'even PM cancel does not break glass');
+    const plan = await tickets.updateTicketPlan(db, inB.id, {
+      actorId: 'dylan-admin', actorRoles: roles, dependsOn: [], files: [], actor: admin,
+    });
+    assert.deepEqual([plan.ok, plan.status, plan.error], [false, 404, 'ticket_not_found']);
+    const waiting = await tickets.updateTicketWaiting(db, inB.id, {
+      actorId: 'dylan-admin', actorRoles: roles, waitingOn: 'dylan', reason: 'decision', actor: admin,
+    });
+    assert.deepEqual([waiting.ok, waiting.status, waiting.error], [false, 404, 'ticket_not_found']);
+    const created = await tickets.createTicket(db, {
+      actorId: 'dylan-admin', actorRoles: roles, title: 'Into partner', description: 'x',
+      projectId: 'proj-2', workspaceId: 'ws-b', actor: admin,
+    });
+    assert.deepEqual([created.ok, created.status, created.error], [false, 404, 'workspace_not_found']);
+    assert.equal(db.transitions.length, 0, 'no history row for any refused oversight act');
+    assert.equal(db.tickets.find((t) => t.id === inB.id).assignee_id, null);
+  });
+
+  await ok('26fed9ef: admin-owned API keys and a degraded admin context get no widening; non-admin unchanged', async () => {
+    const { db, inB } = s2TwoWorkspaces();
+    const ids = (rows) => rows.map((r) => r.id).sort();
+    // Scoped key owned by the admin: its one Workspace only.
+    const scopedKey = s2Actor({ userId: 'dylan-admin', memberOf: ['ws-a', 'ws-b'], keyWorkspaceId: 'ws-a', authType: 'api_key' });
+    assert.deepEqual(ids(await tickets.listTickets(db, null, null, null, scopedKey)), ['t-a', 't-legacy']);
+    assert.equal((await tickets.getTicketDetail(db, inB.id, { actorId: 'dylan-admin', actorRoles: ['admin'], actor: scopedKey })).status, 404);
+    // Legacy NULL-scope key owned by the admin: legacy data only.
+    const legacyKey = s2Actor({ userId: 'dylan-admin', memberOf: ['ws-a', 'ws-b'], keyWorkspaceId: null, authType: 'api_key' });
+    assert.deepEqual(ids(await tickets.listTickets(db, null, null, null, legacyKey)), ['t-legacy']);
+    // Degraded context fails closed even if a flag were present:
+    // memberships unknown, no oversight list is trusted.
+    const degraded = s2Actor({
+      userId: 'dylan-admin', memberOf: [], adminSession: true, degraded: true,
+      allWorkspaces: [{ workspace_id: 'ws-b', project_id: 'proj-2', name: 'youtube-james', is_default: false }],
+    });
+    assert.deepEqual(ids(await tickets.listTickets(db, null, null, null, degraded)), ['t-legacy']);
+    assert.equal((await tickets.getTicketDetail(db, inB.id, { actorId: 'dylan-admin', actorRoles: ['admin'], actor: degraded })).status, 404);
+    // Non-admin session member of ws-a: exactly S2.
+    const memberA = s2Actor({ userId: 'eng-a', memberOf: ['ws-a'] });
+    assert.deepEqual(ids(await tickets.listTickets(db, null, null, null, memberA)), ['t-a', 't-legacy']);
   });
 
   await ok('S2: Topic Selection PM cannot act as Video Production PM and vice versa — claim, transition, create', async () => {

@@ -63,6 +63,14 @@ function ticketVisible(ticket, actor) {
   return !!ticket && workspaces.rowVisibleTo(actor, ticket);
 }
 
+// Mutation variant (ticket 26fed9ef): creating/updating/deleting a
+// Task is a write on the parent ticket, so it stays membership-
+// gated even when an admin session may read the ticket under
+// read-only oversight.
+function ticketMemberVisible(ticket, actor) {
+  return !!ticket && workspaces.memberRowVisibleTo(actor, ticket);
+}
+
 // List the Tasks of one ticket, in list order. Anyone who can read
 // the ticket may read its Tasks.
 async function listTasks(db, ticketId, { actorId, actorRoles, assignedProjectId, actor }) {
@@ -92,7 +100,7 @@ async function createTask(db, ticketId, { actorId, actorRoles, title, assignedPr
     return { ok: false, status: 403, error: 'wrong_role', message: 'Only the leader may create Tasks.' };
   }
   const ticket = await getTicket(db, ticketId);
-  if (!ticketVisible(ticket, actor)) {
+  if (!ticketMemberVisible(ticket, actor)) {
     return { ok: false, status: 404, error: 'ticket_not_found', message: 'Ticket not found.' };
   }
   const scope = scopeError(ticket, actorRoles, assignedProjectId);
@@ -150,7 +158,7 @@ async function updateTask(db, taskId, { actorId, actorRoles, title, status, assi
   // assigned caller may only touch Tasks of their own project's
   // tickets.
   const ticket = await getTicket(db, task.ticket_id);
-  if (ticket && !ticketVisible(ticket, actor)) {
+  if (ticket && !ticketMemberVisible(ticket, actor)) {
     return { ok: false, status: 404, error: 'task_not_found', message: 'Task not found.' };
   }
   if (ticket) {
@@ -198,7 +206,7 @@ async function deleteTask(db, taskId, { actorId, actorRoles, assignedProjectId, 
     return { ok: false, status: 404, error: 'task_not_found', message: 'Task not found.' };
   }
   const ticket = await getTicket(db, task.ticket_id);
-  if (ticket && !ticketVisible(ticket, actor)) {
+  if (ticket && !ticketMemberVisible(ticket, actor)) {
     return { ok: false, status: 404, error: 'task_not_found', message: 'Task not found.' };
   }
   if (ticket) {

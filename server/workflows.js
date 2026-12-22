@@ -616,10 +616,11 @@ async function createWorkflow(db, { actorId, actorRoles, name, projectId, roles,
   }
   // Workspace enforcement (ticket fdc8d948, S2): creating a
   // workflow inside a Project requires membership in one of its
-  // Workspaces — no admin break-glass (locked decision 3). Global
+  // Workspaces — no admin break-glass (locked decision 3;
+  // read-only oversight, ticket 26fed9ef, does not apply). Global
   // workflows stay creatable by any admin; human admins are
   // members of every default Workspace.
-  if (target && actor && !workspaces.actorProjectIds(actor).has(target)) {
+  if (target && actor && !workspaces.memberActorProjectIds(actor).has(target)) {
     return { ok: false, status: 404, error: 'project_not_found', message: 'Project not found.' };
   }
   try {
@@ -705,10 +706,19 @@ function workflowVisibleTo(workflow, assignedProjectId) {
 // workflows are shared templates, visible to every authenticated
 // actor; a project workflow is visible only to actors who belong
 // to a Workspace of that Project (a scoped key reaches only its
-// own Workspace's Project). No actor means no enforcement.
+// own Workspace's Project). No actor means no enforcement. The
+// read variant (list/get/versions, ticket 26fed9ef) widens for a
+// human admin session's read-only oversight; the member variant
+// gates update/delete, so oversight never becomes edit rights
+// over a partner Project's workflow.
 function workflowVisibleToActor(workflow, actor) {
   if (!actor || !workflow.project_id) return true;
   return workspaces.actorProjectIds(actor).has(workflow.project_id);
+}
+
+function workflowMemberVisibleToActor(workflow, actor) {
+  if (!actor || !workflow.project_id) return true;
+  return workspaces.memberActorProjectIds(actor).has(workflow.project_id);
 }
 
 async function getWorkflow(db, id, { assignedProjectId, actor } = {}) {
@@ -749,7 +759,7 @@ async function updateWorkflow(db, id, { actorId, actorRoles, name, projectId, ro
   // Workspace visibility (ticket fdc8d948, S2): mutating a
   // workflow of a Project whose Workspaces the actor does not
   // belong to answers exactly like a nonexistent workflow.
-  if (!row || !workflowVisibleToActor(row, actor)) {
+  if (!row || !workflowMemberVisibleToActor(row, actor)) {
     return { ok: false, status: 404, error: 'workflow_not_found', message: 'Workflow not found.' };
   }
   if (!workflowVisibleTo(row, assignedProjectId)) {
@@ -765,13 +775,14 @@ async function updateWorkflow(db, id, { actorId, actorRoles, name, projectId, ro
     // in the S3 fix, ticket 0dec4b81): moving a workflow into a
     // Project requires membership in one of its Workspaces, like
     // creating one there or setting its chosen workflow — no admin
-    // break-glass (locked decision 3). Without this, a non-member
+    // break-glass (locked decision 3; read-only oversight,
+    // ticket 26fed9ef, does not apply). Without this, a non-member
     // admin could move a Global workflow into a foreign external
     // Project and collect the freshly provisioned role-agent keys.
     // A foreign target answers exactly like a nonexistent Project,
     // before any pin, assignment or key is provisioned. Moving to
     // Global (null) stays open to any admin.
-    if (moveTo && actor && !workspaces.actorProjectIds(actor).has(moveTo)) {
+    if (moveTo && actor && !workspaces.memberActorProjectIds(actor).has(moveTo)) {
       return { ok: false, status: 404, error: 'project_not_found', message: 'Project not found.' };
     }
     const { rows: chosenBy } = await db.query(
@@ -914,7 +925,7 @@ async function deleteWorkflow(db, id, { actorId, actorRoles, assignedProjectId, 
   // Workspace visibility (ticket fdc8d948, S2): mutating a
   // workflow of a Project whose Workspaces the actor does not
   // belong to answers exactly like a nonexistent workflow.
-  if (!row || !workflowVisibleToActor(row, actor)) {
+  if (!row || !workflowMemberVisibleToActor(row, actor)) {
     return { ok: false, status: 404, error: 'workflow_not_found', message: 'Workflow not found.' };
   }
   if (!workflowVisibleTo(row, assignedProjectId)) {
@@ -1050,8 +1061,9 @@ async function setActiveWorkflow(db, { actorId, actorRoles, projectId, workflowI
   }
   // Workspace enforcement (ticket fdc8d948, S2): changing the
   // chosen workflow requires membership in a Workspace of the
-  // Project — no admin break-glass (locked decision 3).
-  if (actor && !workspaces.actorProjectIds(actor).has(target)) {
+  // Project — no admin break-glass (locked decision 3;
+  // read-only oversight, ticket 26fed9ef, does not apply).
+  if (actor && !workspaces.memberActorProjectIds(actor).has(target)) {
     return { ok: false, status: 404, error: 'project_not_found', message: 'Project not found.' };
   }
   if (!(await projectExists(db, target))) {

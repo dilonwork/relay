@@ -538,13 +538,14 @@ async function preprovisionProjectAgent(db, { actorId, actorRoles, projectId, ro
     }
     // Workspace enforcement (ticket fdc8d948, S2): provisioning an
     // agent into a Project's default Workspace requires membership
-    // in it — no admin break-glass (locked decision 3). Human
+    // in it — no admin break-glass (locked decision 3; read-only
+    // oversight, ticket 26fed9ef, does not apply). Human
     // admins are members of every default Workspace, so Dylan's
     // flow is unchanged; a non-member admin gets the same 404 as a
     // nonexistent Project.
     if (actor) {
       const workspace = await workspaces.defaultWorkspaceForProject(client, project.id);
-      if (!workspace || !workspaces.visibleWorkspaceIds(actor).has(workspace.id)) {
+      if (!workspace || !workspaces.memberWorkspaceIds(actor).has(workspace.id)) {
         return { ok: false, status: 404, error: 'project_not_found', message: 'Project not found.' };
       }
     }
@@ -816,7 +817,7 @@ async function assignTicketProject(db, { actorId, actorRoles, ticketId, projectI
     // ticket — 404, never 403 (locked decision 4). For a scoped
     // ticket, visibility already proves membership (or, degraded,
     // the key's preserved scope).
-    if (!ticket || !workspaces.rowVisibleTo(actor, ticket)) {
+    if (!ticket || !workspaces.memberRowVisibleTo(actor, ticket)) {
       return { ok: false, status: 404, error: 'ticket_not_found', message: 'Ticket not found.' };
     }
     // Source gate: membership (above) plus the workflow's pm
@@ -882,7 +883,7 @@ async function assignTicketProject(db, { actorId, actorRoles, ticketId, projectI
         return { ok: false, status: 404, error: 'workspace_not_found', message: 'Workspace not found.' };
       }
       const workspace = await workspaces.defaultWorkspaceForProject(client, target);
-      if (actor && (!workspace || !workspaces.visibleWorkspaceIds(actor).has(workspace.id))) {
+      if (actor && (!workspace || !workspaces.memberWorkspaceIds(actor).has(workspace.id))) {
         return { ok: false, status: 404, error: 'workspace_not_found', message: 'Workspace not found.' };
       }
       workspaceId = workspace ? workspace.id : null;
@@ -937,9 +938,12 @@ async function assignTicketProject(db, { actorId, actorRoles, ticketId, projectI
 //
 // Rules, all inherited from S1-S3 locked decisions:
 // - A Workspace the actor cannot see answers the same 404 as a
-//   nonexistent one (decision 4), including for a maintainer/admin
-//   who is not a member (decision 3, no break-glass). Listing a
-//   Project's Workspaces therefore lists only the actor's own.
+//   nonexistent one (decision 4), including for a maintainer who
+//   is not a member (decision 3, no break-glass). Listing a
+//   Project's Workspaces is a read: members see their own, and a
+//   human admin session additionally sees non-member rows marked
+//   is_member false / can_manage false (ticket 26fed9ef); detail
+//   and management stay member-gated.
 // - Creating a Workspace is a session PM/Admin action, like
 //   creating a Project: an API key is scoped to one Workspace and
 //   must not mint a new tenant outside its scope. The creator
@@ -989,6 +993,11 @@ function publicWorkspace(row, actor, actorRoles) {
     created_at: row.created_at,
     updated_at: row.updated_at,
     can_manage: workspaces.isWorkspaceManager(actor, actorRoles, row.id),
+    // Membership is marked, never faked (ticket 26fed9ef): an
+    // admin session listing a partner Workspace under read-only
+    // oversight gets is_member false and can_manage false, and
+    // every gate still reads the real membership set.
+    is_member: workspaces.memberWorkspaceIds(actor)?.has(row.id) ?? true,
   };
 }
 
@@ -999,7 +1008,7 @@ async function resolveManagedWorkspace(db, { projectId, workspaceId, actor }) {
   if (actor && actor.degraded) return null;
   const workspace = await workspaces.getWorkspace(db, workspaceId);
   if (!workspace || workspace.project_id !== projectId) return null;
-  if (actor && !workspaces.visibleWorkspaceIds(actor).has(workspace.id)) return null;
+  if (actor && !workspaces.memberWorkspaceIds(actor).has(workspace.id)) return null;
   return workspace;
 }
 
@@ -1022,16 +1031,32 @@ function requireWorkspaceManager(actor, actorRoles, workspaceId) {
   return null;
 }
 
-// Every Workspace the actor belongs to (the selector / ticket
-// filter source), with its Project name. A scoped key sees its one
+// The Workspaces the actor may filter by (the selector / ticket
+// filter source), with Project names. Normally that is every
+// Workspace the actor belongs to: a scoped key sees its one
 // Workspace while its owner is still a member; a legacy-unscoped
-// key and a degraded actor see none — never an error.
+// key and a degraded actor see none — never an error. A human
+// admin session additionally lists every Workspace under
+// read-only oversight (ticket 26fed9ef), each marked is_member
+// so the UI can label non-member Workspaces and keep them out of
+// creation pickers; can_manage stays the real manager gate.
 async function listMyWorkspaces(db, { actor, actorRoles }) {
   if (!actor || actor.degraded) return { ok: true, status: 200, workspaces: [] };
-  const visible = workspaces.visibleWorkspaceIds(actor);
-  const mine = (actor.memberships || []).filter((m) => visible.has(m.workspace_id));
+  const member = workspaces.memberWorkspaceIds(actor);
+  const readable = workspaces.readVisibleWorkspaceIds(actor);
+  const byId = new Map();
+  for (const m of actor.memberships || []) {
+    if (member.has(m.workspace_id)) byId.set(m.workspace_id, m);
+  }
+  if (actor.admin_session && Array.isArray(actor.all_workspaces)) {
+    for (const w of actor.all_workspaces) {
+      if (readable.has(w.workspace_id) && !byId.has(w.workspace_id)) {
+        byId.set(w.workspace_id, w);
+      }
+    }
+  }
   const out = [];
-  for (const m of mine) {
+  for (const m of byId.values()) {
     const project = await getProject(db, m.project_id);
     out.push({
       id: m.workspace_id,
@@ -1040,15 +1065,20 @@ async function listMyWorkspaces(db, { actor, actorRoles }) {
       name: m.name,
       is_default: Boolean(m.is_default),
       can_manage: workspaces.isWorkspaceManager(actor, actorRoles, m.workspace_id),
+      is_member: member.has(m.workspace_id),
     });
   }
   return { ok: true, status: 200, workspaces: out };
 }
 
-// The actor's Workspaces under one Project (decision 4: only their
-// own — a maintainer who is not a member of a Workspace does not
-// learn that it exists). A missing Project is the template-level
-// 404 every Project read answers.
+// The Workspaces under one Project the actor may read (decision
+// 4: only their own — a maintainer who is not a member of a
+// Workspace does not learn that it exists; the one exception is a
+// human admin session's read-only oversight, ticket 26fed9ef,
+// which lists them marked is_member false / can_manage false —
+// the detail and every management mutation behind
+// resolveManagedWorkspace stay membership-gated). A missing
+// Project is the template-level 404 every Project read answers.
 async function listProjectWorkspaces(db, { projectId, actor, actorRoles }) {
   const project = await getProject(db, projectId);
   if (!project) {
@@ -1059,7 +1089,7 @@ async function listProjectWorkspaces(db, { projectId, actor, actorRoles }) {
     'SELECT * FROM workspaces WHERE project_id = $1 ORDER BY is_default DESC, created_at ASC, id ASC',
     [projectId]
   );
-  const visible = actor ? workspaces.visibleWorkspaceIds(actor) : null;
+  const visible = actor ? workspaces.readVisibleWorkspaceIds(actor) : null;
   const mine = visible ? rows.filter((w) => visible.has(w.id)) : rows;
   return {
     ok: true, status: 200,
