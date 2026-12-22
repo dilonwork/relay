@@ -1652,6 +1652,7 @@ export default function App() {
           latestHandoff={latestHandoff}
           selectedTarget={selectedTarget}
           isPm={isPm && !detailReadOnly}
+          detailReadOnly={detailReadOnly}
           projects={projects}
           assignProjectId={assignProjectId}
           targetStatus={targetStatus}

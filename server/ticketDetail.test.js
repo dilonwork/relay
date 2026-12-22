@@ -266,9 +266,10 @@ async function main() {
   await ok('Tasks gating (ticket 0ae37c3b): leader controls hidden for others, status for leader/engineer', async () => {
     const detail = readSrc('TicketDetail.tsx');
     assert.match(detail, /const isLeader = user\.roles\.includes\('leader'\)/, 'leader gating must read user.roles');
-    assert.match(detail, /const canChangeTaskStatus = isLeader \|\| user\.roles\.includes\('engineer'\)/, 'the status control must be leader or engineer');
-    assert.match(detail, /\{isLeader && \(\s*<form className="task-add"/, 'the add-task row must be leader-only');
-    assert.match(detail, /\{isLeader && \([\s\S]*?Edit\s*<\/button>/, 'the edit control must be leader-only');
+    assert.match(detail, /const canEditTasks = isLeader && !detailReadOnly/, 'task editing must be leader-only and hidden in read-only oversight');
+    assert.match(detail, /const canChangeTaskStatus = !detailReadOnly && \(isLeader \|\| user\.roles\.includes\('engineer'\)\)/, 'the status control must be leader or engineer and hidden in read-only oversight');
+    assert.match(detail, /\{canEditTasks && \(\s*<form className="task-add"/, 'the add-task row must be leader-only and hidden in read-only oversight');
+    assert.match(detail, /\{canEditTasks && \([\s\S]*?Edit\s*<\/button>/, 'the edit control must be leader-only and hidden in read-only oversight');
     // Read-only status text for roles that cannot change it.
     assert.match(detail, /<span className="muted">\{task\.status\}<\/span>/, 'other roles must see the status as read-only text');
   });

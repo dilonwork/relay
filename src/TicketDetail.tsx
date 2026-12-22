@@ -25,6 +25,11 @@ interface TicketDetailProps {
   latestHandoff: Transition | undefined;
   selectedTarget: LegalTransition | undefined;
   isPm: boolean;
+  // Read-only oversight (tickets 26fed9ef, cddf3316): the ticket sits
+  // in a Workspace the admin session does not belong to. Computed in
+  // App (single source of truth); here it only hides write controls
+  // the server would refuse — the task list stays readable.
+  detailReadOnly: boolean;
   projects: Project[];
   assignProjectId: string;
   targetStatus: string;
@@ -72,6 +77,7 @@ export default function TicketDetail(props: TicketDetailProps) {
     latestHandoff,
     selectedTarget,
     isPm,
+    detailReadOnly,
     projects,
     assignProjectId,
     targetStatus,
@@ -104,7 +110,8 @@ export default function TicketDetail(props: TicketDetailProps) {
   // sub-dimension, fetched here so the section owns its own list and
   // refreshes without a page reload. Leaders see the create / edit /
   // delete controls; leaders and engineers see the status control;
-  // everyone else reads the titles, statuses and progress.
+  // everyone else reads the titles, statuses and progress. In
+  // read-only oversight (ticket cddf3316) no write control renders.
   const [tasks, setTasks] = useState<Task[]>([]);
   const [tasksError, setTasksError] = useState<string | null>(null);
   const [newTaskTitle, setNewTaskTitle] = useState('');
@@ -112,7 +119,10 @@ export default function TicketDetail(props: TicketDetailProps) {
   const [editingTitle, setEditingTitle] = useState('');
   const [taskBusy, setTaskBusy] = useState(false);
   const isLeader = user.roles.includes('leader');
-  const canChangeTaskStatus = isLeader || user.roles.includes('engineer');
+  // Read-only oversight hides every task write control (ticket
+  // cddf3316); members keep exactly the controls they had.
+  const canEditTasks = isLeader && !detailReadOnly;
+  const canChangeTaskStatus = !detailReadOnly && (isLeader || user.roles.includes('engineer'));
 
   useEffect(() => {
     if (!detail) return;
@@ -452,7 +462,7 @@ export default function TicketDetail(props: TicketDetailProps) {
               <ul className="task-list">
                 {tasks.map((task) => (
                   <li key={task.id} className="task-row">
-                    {editingId === task.id ? (
+                    {editingId === task.id && canEditTasks ? (
                       <>
                         <input
                           value={editingTitle}
@@ -492,7 +502,7 @@ export default function TicketDetail(props: TicketDetailProps) {
                         ) : (
                           <span className="muted">{task.status}</span>
                         )}
-                        {isLeader && (
+                        {canEditTasks && (
                           <>
                             <button
                               type="button"
@@ -519,7 +529,7 @@ export default function TicketDetail(props: TicketDetailProps) {
                 ))}
               </ul>
             )}
-            {isLeader && (
+            {canEditTasks && (
               <form className="task-add" onSubmit={handleAddTask}>
                 <input
                   value={newTaskTitle}
