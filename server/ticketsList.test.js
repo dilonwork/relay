@@ -622,5 +622,32 @@ const queue = [
       'creation Workspace resolution ignores oversight rows');
   });
 
+  await ok('cddf3316: read-only oversight detail hides task write controls, list stays readable', () => {
+    const app = fs.readFileSync(path.join(__dirname, '../src/App.tsx'), 'utf8');
+    assert.ok(app.includes('detailReadOnly={detailReadOnly}'),
+      'App passes detailReadOnly into TicketDetail (single source of truth)');
+    const detail = fs.readFileSync(path.join(__dirname, '../src/TicketDetail.tsx'), 'utf8');
+    assert.ok(detail.includes('detailReadOnly: boolean;'), 'TicketDetail declares the prop');
+    assert.ok(detail.includes('const canEditTasks = isLeader && !detailReadOnly;'),
+      'task create/edit/delete require membership, not just leader role');
+    assert.ok(detail.includes("const canChangeTaskStatus = !detailReadOnly && (isLeader || user.roles.includes('engineer'));"),
+      'task status dropdown hidden in read-only oversight');
+    // Every task write control renders behind canEditTasks: the edit
+    // form, Edit/Delete buttons and the Add task form.
+    assert.equal(detail.split('{canEditTasks && (').length - 1, 2,
+      'Edit/Delete and Add task form gated on canEditTasks');
+    assert.ok(detail.includes('{editingId === task.id && canEditTasks ? ('),
+      'title edit form gated on canEditTasks');
+    assert.ok(!detail.includes('{isLeader && ('), 'no ungated leader-only task control remains');
+    // The list itself is ungated: heading, empty state, titles and
+    // plain status text render for oversight readers too.
+    assert.ok(detail.includes('<h3 className="section">Tasks</h3>'), 'tasks heading always renders');
+    assert.ok(detail.includes('No tasks yet.'), 'empty state always renders');
+    assert.ok(detail.includes('<span className="task-title">{task.title}</span>'),
+      'task titles readable without write controls');
+    assert.ok(detail.includes('<span className="muted">{task.status}</span>'),
+      'task status readable as text when the dropdown is hidden');
+  });
+
   console.log(`\n${passed} tickets list redesign tests passed.`);
 })();
