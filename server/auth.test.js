@@ -4,6 +4,7 @@
 // { query, withTransaction } interface as server/database.js.
 const assert = require('node:assert/strict');
 const auth = require('./auth.js');
+const { setLogSink } = require('./logger.js');
 
 let passed = 0;
 function ok(name, fn) {
@@ -838,9 +839,9 @@ async function main() {
   });
 
   await ok('requireAdminSession refusals log one secret-free line: error, path, actor (ticket 1640fa7e)', async () => {
+    // Structured JSON line via server/logger.js (ticket a61209b4).
     const lines = [];
-    const originalWarn = console.warn;
-    console.warn = (...args) => lines.push(args.join(' '));
+    setLogSink((text) => lines.push(text));
     try {
       const res = fakeRes();
       auth.requireAdminSession(
@@ -863,17 +864,20 @@ async function main() {
         () => {}
       );
     } finally {
-      console.warn = originalWarn;
+      setLogSink(null);
     }
     assert.equal(lines.length, 2, 'one log line per refusal, none on pass');
-    assert.equal(
-      lines[0],
-      'requireAdminSession refused: error=session_required path=/api/admin/users actor=admin-agent-1'
-    );
-    assert.equal(
-      lines[1],
-      'requireAdminSession refused: error=unauthorized path=/api/admin/users actor=none'
-    );
+    const [first, second] = lines.map((line) => JSON.parse(line));
+    assert.equal(first.level, 'warn');
+    assert.equal(first.source, 'auth');
+    assert.equal(first.msg, 'requireAdminSession refused');
+    assert.equal(first.error, 'session_required');
+    assert.equal(first.path, '/api/admin/users');
+    assert.equal(first.actor_id, 'admin-agent-1');
+    assert.equal(second.msg, 'requireAdminSession refused');
+    assert.equal(second.error, 'unauthorized');
+    assert.equal(second.path, '/api/admin/users');
+    assert.equal(second.actor_id, null);
     for (const line of lines) {
       assert.ok(!line.includes('rl_'), 'log line carries no key material or prefix');
     }
@@ -1227,8 +1231,7 @@ async function main() {
       return realQuery(text, params);
     };
     const loggedErrors = [];
-    const realConsoleError = console.error;
-    console.error = (...args) => { loggedErrors.push(args.join(' ')); };
+    setLogSink((text) => { loggedErrors.push(text); });
     try {
       const middleware = auth.requireAuth(db);
 
@@ -1257,10 +1260,14 @@ async function main() {
       assert.deepEqual(keyReq.actor.role_assignments, []);
       assert.equal(keyReq.actor.key_workspace_id, scopedWorkspaceId, 'key scope survives degradation');
     } finally {
-      console.error = realConsoleError;
+      setLogSink(null);
     }
     assert.equal(loggedErrors.length, 2, 'each degraded resolution is logged');
-    assert.ok(loggedErrors.every((line) => line.includes('Actor context resolution failed')));
+    assert.ok(loggedErrors.every((line) => {
+      const parsed = JSON.parse(line);
+      return parsed.level === 'error'
+        && parsed.msg.includes('actor context resolution failed');
+    }));
   });
 
   await ok('S1: createApiKey validates an explicit Workspace scope (ticket f9f34724)', async () => {

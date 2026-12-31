@@ -16,9 +16,12 @@
 // server/database.js (db.query / db.withTransaction); tests inject an
 // in-memory fake, so no live database is needed.
 const crypto = require('crypto');
+const { createLogger, errorFields } = require('./logger');
 const sm = require('./stateMachine');
 const workflows = require('./workflows');
 const workspaces = require('./workspaces');
+
+const log = createLogger('auth');
 
 const WORKFLOW_ROLES = ['pm', 'leader', 'engineer', 'reviewer', 'tester', 'deployer', 'ui_ux', 'video_producer', 'story_editor', 'planner', 'worker', 'reporter'];
 // Account kinds (ticket 0f26169c): 'human' accounts sign in with a
@@ -813,7 +816,10 @@ async function resolveActorContextOrDegraded(db, user, keyWorkspaceId, authType)
   try {
     return await workspaces.resolveActorContext(db, user, keyWorkspaceId, authType);
   } catch (err) {
-    console.error('Actor context resolution failed; continuing with an empty Workspace context:', err.message);
+    log.error(
+      'actor context resolution failed; continuing with an empty Workspace context',
+      errorFields(err)
+    );
     return {
       user_id: user.id,
       memberships: [],
@@ -912,9 +918,11 @@ function requireAdmin(req, res, next) {
 // review return).
 function requireAdminSession(req, res, next) {
   const refuse = (status, error, message) => {
-    console.warn(
-      `requireAdminSession refused: error=${error} path=${req.path || req.url || ''} actor=${req.user ? req.user.id : 'none'}`
-    );
+    log.warn('requireAdminSession refused', {
+      error,
+      path: req.path || String(req.url || '').split('?')[0],
+      actor_id: req.user ? req.user.id : null,
+    });
     return res.status(status).json({ error, message });
   };
   if (!req.user) {
