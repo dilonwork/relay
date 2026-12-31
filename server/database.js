@@ -1,8 +1,13 @@
-require('dotenv').config();
+// quiet: dotenv's tip lines are not JSON and would break the
+// one-JSON-object-per-line log contract (ticket a61209b4).
+require('dotenv').config({ quiet: true });
 process.env.TZ = process.env.TZ || 'America/Phoenix';
 const fs = require('fs');
 const path = require('path');
 const { Pool } = require('pg');
+const { createLogger, errorFields } = require('./logger');
+
+const log = createLogger('database');
 
 const pool = new Pool({
   host: process.env.DB_HOST,
@@ -10,6 +15,10 @@ const pool = new Pool({
   password: process.env.DB_PASSWORD,
   database: process.env.DB_NAME || 'relay',
   port: 5432,
+  // Visible in pg_stat_activity so Relay's connections are
+  // identifiable next to the other services sharing the cluster
+  // (ticket a61209b4).
+  application_name: 'relay-api',
 });
 
 const MIGRATIONS_DIR = path.join(__dirname, '..', 'db', 'migrations');
@@ -26,9 +35,9 @@ const initDb = async () => {
       const sql = fs.readFileSync(path.join(MIGRATIONS_DIR, file), 'utf8');
       await pool.query(sql);
     }
-    console.log('Relay database tables initialized.');
+    log.info('database tables initialized');
   } catch (err) {
-    console.error('Error initializing Relay database tables:', err.message);
+    log.error('database initialization failed', errorFields(err));
   }
 };
 

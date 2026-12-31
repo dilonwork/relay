@@ -145,6 +145,7 @@ relay/
 │   ├── onboarding.js     # onboarding packages: live doc from the project's chosen workflow + role definitions, project prompt bundle; agent-readable operating rules and own onboarding
 │   ├── operatingRules.js # standing operating rules: the single source for the onboarding doc and the prompt bundle
 │   ├── publicUrl.js      # public base URL resolution (explicit > PUBLIC_URL env > request origin > localhost default)
+│   ├── logger.js         # structured JSON logging + request-id context (ticket a61209b4)
 │   ├── workflows.js      # workflow service: CRUD, chosen workflow, role maps
 │   ├── monitor.js        # PM stall monitor: detect stalled tickets, reminder state
 │   ├── auth.js           # users, scrypt passwords, sessions, API keys, auth middleware
@@ -156,6 +157,7 @@ relay/
 │   ├── onboarding.test.js
 │   ├── operatingRules.test.js
 │   ├── publicUrl.test.js
+│   ├── logger.test.js
 │   ├── auth.test.js
 │   ├── admin.test.js
 │   ├── apikeys.test.js
@@ -265,6 +267,48 @@ account or password anywhere in the code.
   (ticket ff355427; Docker-published ports `3001`/`5050`/`8000`
   are bound to `127.0.0.1` in their compose files).
 
+## Logging
+
+Structured JSON logging (ticket a61209b4, P1; design doc ch. 60).
+The backend writes one JSON object per line to stdout (`info`) /
+stderr (`warn`, `error`) via `server/logger.js`; journald stays
+the sink (`journalctl -u relay.service`), with no log shipping or
+extra infrastructure. Every line carries `ts` (ISO 8601 UTC),
+`level`, `source` (module name), `service` (`relay-api`),
+`request_id` (the current request's id, or `null` outside a
+request) and `msg`, plus allowlisted extras only — callers pass
+explicit fields, there is no free-form object dumping, and keys
+matching secret patterns (`key`, `token`, `password`,
+`authorization`, `cookie`, `secret`) are dropped as defense in
+depth. `console.*` is banned in server code outside `logger.js`
+and tests (a test asserts it).
+
+- **Request id:** nginx generates `$request_id` and passes it to
+  the backend as `X-Request-Id` on the `/api/` location
+  (`deploy/nginx/relay.conf`); the backend honors a well-formed
+  incoming id (bounded length/charset, otherwise it generates a
+  UUID — direct-to-API requests included), echoes it in the
+  `X-Request-Id` response header, and carries it through
+  `AsyncLocalStorage` so every log line in the request includes
+  it. The nginx `/api/` access log
+  (`/var/log/nginx/relay-api.access.log`, format
+  `relay_api_combined`) ends each line with the same
+  `request_id=...`, so one request traces across the nginx and
+  API logs by that id. Other proxied services keep their default
+  logging.
+- **Access line:** one per API request — `method`, `path` (path
+  only, never the query string), `status`, `duration_ms`,
+  `request_id`.
+- **Never logged:** query strings, headers, request bodies, SQL
+  text or parameters, row data, API keys, passwords or session
+  tokens. Error lines carry the error name/code and, only when
+  it cannot embed values, the message: coded (pg) errors log
+  name + SQLSTATE code with a generic `msg`, because pg messages
+  and details can embed row values.
+- **Database:** the pg pool sets `application_name` to
+  `relay-api`, so Relay's connections are identifiable in
+  `pg_stat_activity`.
+
 ## Layout
 
 - **Left sidebar:** a sidebar holds the module navigation —
@@ -366,7 +410,7 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-950 tests in total: state machine 26, tickets 131, tasks 13, projects 53, workspaces 44, onboarding 62, agent-readable operating rules 13, public base URL 5, auth 44,
+959 tests in total: state machine 26, tickets 131, tasks 13, projects 53, workspaces 44, onboarding 62, agent-readable operating rules 13, public base URL 5, logger 9, auth 44,
 admin 11, API keys 14, monitor 23, workflows 47, quick-create builder 12, documents 43, document tickets 16, document render 18, gantt helpers 37, admin nav 5, view hash 9, migrations 66, role lists 7, title bar 11, dashboard redesign 22, ticket detail redesign 20, projects redesign 27, tickets list redesign 29, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 11, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 10, admin users redesign 11.
 
 ## Accounts & authentication

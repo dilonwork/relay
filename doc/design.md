@@ -79,6 +79,7 @@ Tickets carry project development work through a pipeline: the PM creates a requ
 57. Per-Transition Actor Role: actorRole
 58. Required Prior Gate History: requiresHistory
 59. Admin-Session Read-Only Workspace Oversight (ticket 26fed9ef)
+60. Structured JSON Logging with Request Id (ticket a61209b4)
 - Appendix A State Code Reference
 - Appendix B Ticket Lifecycle Example
 
@@ -4252,3 +4253,102 @@ delete/create/parent/upload refusals unchanged.
 `admin.test.js`: overview aggregates cover every Workspace.
 `ticketsList.test.js`: dropdown label, read-only suffix,
 creation/detail gates in source.
+
+## 60. Structured JSON Logging with Request Id (ticket a61209b4)
+
+P1 only (Dylan approved 2026-12-31): structured logs and a
+request id, zero new infrastructure, journald stays the sink.
+A logs API/CLI (P2) and cross-service aggregation (P3) are out
+of scope; only the shared field names are chosen with them in
+mind. Before this ticket the backend had five ad-hoc
+`console.*` sites (auth x2, database x2, the listen line), no
+request correlation, and the DB pool had no `application_name`.
+
+### Format
+
+`server/logger.js` writes one JSON object per line to stdout
+(`info`) / stderr (`warn`, `error`). Fields: `ts` (ISO 8601
+UTC), `level` (`info`/`warn`/`error`), `source` (module name),
+`service` (`relay-api`), `request_id` (current request, else
+`null`), `msg`, plus allowlisted extras only (`method`, `path`,
+`status`, `duration_ms`, `error`, `error_code`, `error_message`,
+`actor_id`, `port`). Callers pass explicit fields; there is no
+free-form object dumping — non-allowlisted keys and
+non-primitive values are dropped, and keys matching secret
+patterns (`key`, `token`, `password`, `authorization`,
+`cookie`, `secret`) are dropped even if allowlisted later, as
+defense in depth. `console.*` is banned in server code outside
+`logger.js` and tests; a source assertion in `logger.test.js`
+keeps it that way. dotenv loads with `quiet: true` in
+`index.js`/`database.js` so its tip lines do not break the
+one-JSON-object-per-line contract (verified by booting the
+backend and parsing every output line).
+
+### Request id and access line
+
+nginx generates `$request_id` and passes it as `X-Request-Id`
+on the `/api/` location only (`deploy/nginx/relay.conf`); the
+backend honors a well-formed incoming id (8-128 chars,
+`[A-Za-z0-9._-]`, starting alphanumeric — nginx ids are 32 hex,
+UUIDs 36) and otherwise generates a UUID, so direct-to-API
+requests and malformed/injection-shaped ids are covered. The id
+is echoed in the `X-Request-Id` response header and carried in
+`AsyncLocalStorage`, so every log line in the request includes
+it without threading parameters. The middleware mounts first in
+`server/index.js`, before CORS/body parsing/auth, so refusals
+and parse failures are covered too. One access line per request
+(`source: "http"`, `msg: "request"`): `method`, `path` (from
+`originalUrl` with the query string cut off — queries can carry
+tokens and are never logged), `status`, `duration_ms`,
+`request_id`.
+
+The nginx `/api/` location writes its own access log
+(`/var/log/nginx/relay-api.access.log`, format
+`relay_api_combined`: combined-like, but method + `$uri` path
+only instead of `$request`, ending `request_id=$request_id`).
+A location-level `access_log` replaces the inherited default
+for that location only; every other location/service keeps its
+existing logging (P3 territory). nginx's error log has no
+custom format, so error-log correlation is by time and request
+line only. Repo and live config must match (b6e3c619
+precedent); the live sync and the one-request-traced-across-
+both-logs check happen at deploy, with evidence in the ticket
+handoff — this ticket changes the repo config only.
+
+### What is never logged
+
+Query strings, headers, request bodies, SQL text or parameters,
+row data, API keys, passwords, session tokens. Error lines
+carry name/code and message only when the message cannot embed
+values: `errorFields(err)` drops the message for coded errors
+(pg SQLSTATE), because pg messages/details can embed row
+values (duplicate-key detail, constraint values), and the
+caller supplies a generic `msg`; uncoded errors keep name +
+message. Stack traces are never logged. The five migrated
+sites: database init success/failure, actor-context degraded
+fallback, `requireAdminSession` refusal (error code, path,
+actor id — the path fallback now also strips any query string),
+and the listen line (port as a field).
+
+### Database
+
+The pg pool sets `application_name: 'relay-api'`, so Relay's
+connections are identifiable in `pg_stat_activity` next to the
+other services sharing the cluster.
+
+### Tests
+
+`logger.test.js` (9): JSON line shape and required fields;
+allowlist/secret-pattern dropping with no secret value in the
+line; `request_id` null outside / set inside
+`AsyncLocalStorage`; id sanitization (nginx/UUID shapes
+honored, malformed/oversized/injection shapes rejected);
+`errorFields` pg rule (code only, no row values); middleware
+integration on a bare express app (incoming id honored and
+echoed, handler line carries the id, access line path has no
+query string and no query values anywhere; malformed id
+replaced by a UUID that matches the access line); zero
+`console.*` outside `logger.js`/tests; nginx conf assertions
+(format carries `$request_id`, `X-Request-Id` on exactly the
+`/api/` location, dedicated access log) and the pool
+`application_name`.

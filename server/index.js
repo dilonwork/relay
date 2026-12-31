@@ -1,4 +1,6 @@
-require('dotenv').config();
+// quiet: dotenv's tip lines are not JSON and would break the
+// one-JSON-object-per-line log contract (ticket a61209b4).
+require('dotenv').config({ quiet: true });
 process.env.TZ = process.env.TZ || 'America/Phoenix';
 const express = require('express');
 const cors = require('cors');
@@ -14,8 +16,17 @@ const workflows = require('./workflows');
 const workspaces = require('./workspaces');
 const auth = require('./auth');
 const admin = require('./admin');
+const { createLogger, requestContextMiddleware } = require('./logger');
+
+const log = createLogger('index');
 
 const app = express();
+// Structured logging + request id (ticket a61209b4): first, so
+// every request — including auth refusals and body-parse
+// failures downstream — gets an id (nginx $request_id honored,
+// UUID generated otherwise), an X-Request-Id response header and
+// one JSON access line. See server/logger.js.
+app.use(requestContextMiddleware);
 app.use(cors());
 // 2 MB, not the 100 KB default: the agent document upload carries its
 // file content base64-encoded in JSON (1 MiB decoded is ~1.4 MB on the
@@ -1533,7 +1544,7 @@ app.post('/api/admin/projects/:id/onboarding/:role/rotate-key', async (req, res)
 
 if (require.main === module) {
   const PORT = Number(process.env.BACKEND_PORT) || 8890;
-  app.listen(PORT, () => console.log(`Relay backend listening on port ${PORT}`));
+  app.listen(PORT, () => log.info('relay backend listening', { port: PORT }));
 }
 
 module.exports = app;
