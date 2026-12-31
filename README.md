@@ -298,7 +298,13 @@ and tests (a test asserts it).
   logging.
 - **Access line:** one per API request — `method`, `path` (path
   only, never the query string), `status`, `duration_ms`,
-  `request_id`.
+  `request_id`. Client-aborted requests are logged too (the line
+  fires on response finish or socket close, exactly once).
+- **Errors:** an Express error handler (after the JSON parser and
+  at the end of the app) answers malformed JSON with 400,
+  oversized bodies with 413 and anything else with 500 — always
+  JSON, never Express's default HTML stack page — and logs one
+  JSON error line (generic `msg` + error name/code).
 - **Never logged:** query strings, headers, request bodies, SQL
   text or parameters, row data, API keys, passwords or session
   tokens. Error lines carry the error name/code and, only when
@@ -410,7 +416,7 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-959 tests in total: state machine 26, tickets 131, tasks 13, projects 53, workspaces 44, onboarding 62, agent-readable operating rules 13, public base URL 5, logger 9, auth 44,
+961 tests in total: state machine 26, tickets 131, tasks 13, projects 53, workspaces 44, onboarding 62, agent-readable operating rules 13, public base URL 5, logger 11, auth 44,
 admin 11, API keys 14, monitor 23, workflows 47, quick-create builder 12, documents 43, document tickets 16, document render 18, gantt helpers 37, admin nav 5, view hash 9, migrations 66, role lists 7, title bar 11, dashboard redesign 22, ticket detail redesign 20, projects redesign 27, tickets list redesign 29, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 11, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 10, admin users redesign 11.
 
 ## Accounts & authentication

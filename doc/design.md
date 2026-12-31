@@ -4300,7 +4300,10 @@ and parse failures are covered too. One access line per request
 (`source: "http"`, `msg: "request"`): `method`, `path` (from
 `originalUrl` with the query string cut off — queries can carry
 tokens and are never logged), `status`, `duration_ms`,
-`request_id`.
+`request_id`. The line fires on response `finish` or socket
+`close` behind a once guard, so a client-aborted request still
+gets exactly one access line and a completed one never gets two
+(review fix on this ticket).
 
 The nginx `/api/` location writes its own access log
 (`/var/log/nginx/relay-api.access.log`, format
@@ -4324,7 +4327,16 @@ values: `errorFields(err)` drops the message for coded errors
 (pg SQLSTATE), because pg messages/details can embed row
 values (duplicate-key detail, constraint values), and the
 caller supplies a generic `msg`; uncoded errors keep name +
-message. Stack traces are never logged. The five migrated
+message. Stack traces are never logged. An Express error
+handler (`errorHandlerMiddleware`, mounted after the JSON body
+parser and again at the end of the app) keeps that true on the
+error path: without it, malformed JSON fell through to
+Express's default handler — an HTML stack page to the client
+and a stack trace on stderr. It logs a generic `msg` plus
+`errorFields` (body-parser errors are coded, so the message
+that can embed a body excerpt is dropped) and answers JSON,
+preserving 400 (parse failure) / 413 (too large), 500
+otherwise (review fix on this ticket). The five migrated
 sites: database init success/failure, actor-context degraded
 fallback, `requireAdminSession` refusal (error code, path,
 actor id — the path fallback now also strips any query string),
@@ -4338,7 +4350,7 @@ other services sharing the cluster.
 
 ### Tests
 
-`logger.test.js` (9): JSON line shape and required fields;
+`logger.test.js` (11): JSON line shape and required fields;
 allowlist/secret-pattern dropping with no secret value in the
 line; `request_id` null outside / set inside
 `AsyncLocalStorage`; id sanitization (nginx/UUID shapes
@@ -4347,7 +4359,12 @@ honored, malformed/oversized/injection shapes rejected);
 integration on a bare express app (incoming id honored and
 echoed, handler line carries the id, access line path has no
 query string and no query values anywhere; malformed id
-replaced by a UUID that matches the access line); zero
+replaced by a UUID that matches the access line); error
+handler (malformed JSON 400 / oversized 413 / route throw 500,
+JSON answers only, no body or stack in response or log, one
+JSON error line per failure); client abort still yields
+exactly one access line and a completed request exactly one;
+zero
 `console.*` outside `logger.js`/tests; nginx conf assertions
 (format carries `$request_id`, `X-Request-Id` on exactly the
 `/api/` location, dedicated access log) and the pool

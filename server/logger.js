@@ -157,7 +157,14 @@ function requestContextMiddleware(req, res, next) {
   res.setHeader('X-Request-Id', requestId);
   const startedAt = Date.now();
   const path = String(req.originalUrl || req.url || '').split('?')[0];
-  res.on('finish', () => {
+  // 'finish' fires on a completed response, 'close' also fires when
+  // the client aborts mid-request (and after finish on keep-alive
+  // teardown) — the once guard keeps exactly one access line either
+  // way, so aborted requests are logged too (ticket a61209b4 review).
+  let accessLogged = false;
+  const logAccess = () => {
+    if (accessLogged) return;
+    accessLogged = true;
     writeLine(
       'info',
       'http',
@@ -170,8 +177,49 @@ function requestContextMiddleware(req, res, next) {
       },
       requestId
     );
-  });
+  };
+  res.on('finish', logAccess);
+  res.on('close', logAccess);
   return runWithRequestId(requestId, () => next());
+}
+
+// Express error handler (mounted after the JSON body parser and at
+// the end of the app): without it, a malformed-JSON request falls
+// through to Express's default handler, which answers HTML with a
+// stack trace and prints the stack to stderr — breaking the
+// one-JSON-object-per-line contract and leaking internals. Logs a
+// generic msg plus errorFields (never the body, never a stack;
+// body-parser errors carry a code, so their message — which can
+// embed a body excerpt — is dropped by errorFields) and answers
+// JSON, preserving 400 (parse failure) / 413 (too large), 500 for
+// everything else.
+function errorHandlerMiddleware(err, req, res, next) {
+  const rawStatus = err && (err.status || err.statusCode);
+  const status = rawStatus === 400 || rawStatus === 413 ? rawStatus : 500;
+  const path = String(req.originalUrl || req.url || '').split('?')[0];
+  writeLine('error', 'http', 'request failed', {
+    method: req.method,
+    path,
+    status,
+    ...errorFields(err),
+  });
+  if (res.headersSent) {
+    if (!res.writableEnded) res.end();
+    return;
+  }
+  const error =
+    status === 400
+      ? 'invalid_request'
+      : status === 413
+        ? 'payload_too_large'
+        : 'internal_error';
+  const message =
+    status === 400
+      ? 'Request body is not valid JSON.'
+      : status === 413
+        ? 'Request body is too large.'
+        : 'Internal server error.';
+  res.status(status).json({ error, message });
 }
 
 module.exports = {
@@ -179,6 +227,7 @@ module.exports = {
   errorFields,
   sanitizeRequestId,
   requestContextMiddleware,
+  errorHandlerMiddleware,
   runWithRequestId,
   currentRequestId,
   setLogSink,

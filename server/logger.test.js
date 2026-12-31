@@ -11,6 +11,7 @@ const {
   errorFields,
   sanitizeRequestId,
   requestContextMiddleware,
+  errorHandlerMiddleware,
   runWithRequestId,
   setLogSink,
 } = require('./logger');
@@ -206,6 +207,87 @@ async function main() {
     const access = cap.lines().find((l) => l.msg === 'request');
     assert.equal(access.request_id, echoed, 'access line and response header agree');
     assert.ok(!cap.text().includes('injection'), 'the malformed id never reaches the log');
+  });
+
+  await ok('error handler: malformed JSON 400 / oversized 413 / route throw 500, JSON only, no stack or body in log', async () => {
+    const cap = capture();
+    const app = express();
+    app.use(requestContextMiddleware);
+    app.use(express.json({ limit: '1kb' }));
+    app.use(errorHandlerMiddleware);
+    app.post('/api/echo', (req, res) => res.json({ ok: true }));
+    app.get('/api/boom', () => { throw new Error('kaboom-internal-detail'); });
+    app.use(errorHandlerMiddleware);
+    const server = app.listen(0);
+    try {
+      const { port } = server.address();
+      const bad = await fetch(`http://127.0.0.1:${port}/api/echo`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{"title": "body-secret-value", broken',
+      });
+      assert.equal(bad.status, 400, 'malformed JSON keeps 400');
+      const badBody = await bad.json();
+      assert.equal(badBody.error, 'invalid_request');
+      assert.ok(!JSON.stringify(badBody).includes('body-secret-value'),
+        'error response never echoes the body');
+      assert.ok(!JSON.stringify(badBody).includes('SyntaxError'),
+        'error response carries no stack or error internals');
+
+      const big = await fetch(`http://127.0.0.1:${port}/api/echo`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'x'.repeat(4096) }),
+      });
+      assert.equal(big.status, 413, 'oversized body keeps 413');
+      assert.equal((await big.json()).error, 'payload_too_large');
+
+      const boom = await fetch(`http://127.0.0.1:${port}/api/boom`);
+      assert.equal(boom.status, 500, 'route throw is 500');
+      assert.equal((await boom.json()).error, 'internal_error');
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    } finally {
+      server.close();
+      cap.stop();
+    }
+    const failures = cap.lines().filter((l) => l.msg === 'request failed');
+    assert.deepEqual(failures.map((l) => l.status), [400, 413, 500],
+      'one JSON error line per failure with its status');
+    assert.ok(failures.every((l) => l.level === 'error' && l.request_id),
+      'error lines carry level and request_id');
+    assert.ok(!cap.text().includes('body-secret-value'), 'request body never logged');
+    assert.ok(!/\n\s+at /.test(cap.text()), 'no stack trace lines in the log');
+    // Every captured line parsed as JSON above (cap.lines throws
+    // otherwise) — the one-object-per-line contract holds on errors.
+  });
+
+  await ok('access line: client abort still logs exactly one line; normal request also exactly one', async () => {
+    const cap = capture();
+    const http = require('node:http');
+    const app = express();
+    app.use(requestContextMiddleware);
+    app.get('/api/slow', () => { /* never responds; client aborts */ });
+    app.get('/api/health', (req, res) => res.json({ status: 'ok' }));
+    const server = app.listen(0);
+    try {
+      const { port } = server.address();
+      await new Promise((resolve) => {
+        const req = http.get(`http://127.0.0.1:${port}/api/slow`, () => {});
+        req.on('error', () => {});
+        setTimeout(() => { req.destroy(); resolve(); }, 50);
+      });
+      const res = await fetch(`http://127.0.0.1:${port}/api/health`);
+      await res.text();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    } finally {
+      server.close();
+      cap.stop();
+    }
+    const access = cap.lines().filter((l) => l.msg === 'request');
+    assert.equal(access.filter((l) => l.path === '/api/slow').length, 1,
+      'aborted request gets exactly one access line (close event)');
+    assert.equal(access.filter((l) => l.path === '/api/health').length, 1,
+      'completed request gets exactly one access line (finish+close once guard)');
   });
 
   await ok('zero console.* in server code outside logger.js and tests', async () => {

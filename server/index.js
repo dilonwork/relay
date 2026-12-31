@@ -16,7 +16,7 @@ const workflows = require('./workflows');
 const workspaces = require('./workspaces');
 const auth = require('./auth');
 const admin = require('./admin');
-const { createLogger, requestContextMiddleware } = require('./logger');
+const { createLogger, requestContextMiddleware, errorHandlerMiddleware } = require('./logger');
 
 const log = createLogger('index');
 
@@ -34,6 +34,11 @@ app.use(cors());
 // route cannot raise its own limit. The service still caps decoded
 // content at 1 MiB — see MAX_AGENT_UPLOAD_BYTES in documents.js.
 app.use(express.json({ limit: '2mb' }));
+// Body-parse failures (malformed JSON 400, oversized 413) get a
+// JSON answer and a JSON log line instead of Express's default
+// HTML stack page (ticket a61209b4 review). The same handler is
+// mounted again at the end of the app for route errors.
+app.use(errorHandlerMiddleware);
 
 app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', service: 'relay' });
@@ -1541,6 +1546,12 @@ app.post('/api/admin/projects/:id/onboarding/:role/rotate-key', async (req, res)
     res.status(500).json({ error: err.message });
   }
 });
+
+// Last: any error escaping a route handler is logged as one JSON
+// line (generic msg + errorFields, never a stack) and answered
+// with JSON 500 instead of Express's default HTML stack page
+// (ticket a61209b4 review).
+app.use(errorHandlerMiddleware);
 
 if (require.main === module) {
   const PORT = Number(process.env.BACKEND_PORT) || 8890;
