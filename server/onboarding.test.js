@@ -2344,6 +2344,17 @@ async function main() {
     }
     assert.ok(!helper.includes('curl -k'), 'helper never skips TLS verification');
     assert.ok(!/echo.*\$KEY/.test(helper), 'helper never prints the key');
+    // Create guard in the script itself (ticket c9765876 review):
+    // parses the JSON and refuses missing project_id/workflow_id
+    // before sending, then read-back verifies the created ticket.
+    assert.ok(helper.includes('create refused: JSON must include project_id and workflow_id'),
+      'helper create refuses missing project_id/workflow_id');
+    assert.ok(helper.includes('d.get("project_id") and d.get("workflow_id")'),
+      'helper create checks both fields before posting');
+    assert.ok(helper.includes('"$BASE/api/tickets/$tid"'),
+      'helper create reads the created ticket back');
+    assert.ok(helper.includes('read-back verification failed'),
+      'helper create escalates an unreadable create instead of recreating');
   });
 
   // Manage key view data path matrix (ticket 1640fa7e): the admin

@@ -219,6 +219,10 @@ app.post('/api/tickets', async (req, res) => {
       // source ticket in the same Workspace this creation hands
       // off from (Topic Selection -> Video Production).
       handoffFromTicketId: req.body ? req.body.handoff_from_ticket_id : undefined,
+      // Assigned-project scope (ticket c9765876 review): the same
+      // assignment the detail route enforces, so create cannot
+      // mint a ticket its creator then gets 403 reading back.
+      assignedProjectId: req.user.project_id,
       actor: req.actor,
     });
     if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
