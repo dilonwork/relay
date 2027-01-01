@@ -729,8 +729,19 @@ async function checkScopedRole(db, actor, { workspaceId, workflowId, role }) {
 // degraded session or NULL-scope key has no anchor and fails
 // closed with the explicit 404 (never a 500, never legacy).
 // Legacy creation (no Project, no Workspace) needs no lookup and
-// is unchanged.
-async function resolveCreationWorkspace(db, actor, { projectId, workspaceId }) {
+// is unchanged — for documents. Ticket creation passes
+// requireProject (ticket c9765876): a create must name a
+// resolvable Project (explicit project_id, or a workspace_id that
+// names its Project) and land in a Workspace in the creator's
+// member/key scope, so it can never mint a ticket its creator
+// cannot read back (the 5caaea10 orphan). Missing both is 400
+// bad_request naming project_id, before any INSERT. Under a
+// degraded actor a workspace_id alone cannot name its Project
+// (no lookup is possible), so requireProject also demands the
+// explicit project_id there. Admin-session read oversight
+// (26fed9ef) grants no creation: membership is checked through
+// memberWorkspaceIds, never the read-widened set.
+async function resolveCreationWorkspace(db, actor, { projectId, workspaceId, requireProject = false }) {
   const cleanWorkspaceId = workspaceId === undefined || workspaceId === null || !String(workspaceId).trim()
     ? null
     : String(workspaceId).trim();
@@ -740,9 +751,17 @@ async function resolveCreationWorkspace(db, actor, { projectId, workspaceId }) {
   const notFound = {
     ok: false, status: 404, error: 'workspace_not_found', message: 'Workspace not found.',
   };
+  const projectRequired = {
+    ok: false, status: 400, error: 'bad_request',
+    message: 'project_id is required (or workspace_id naming its project): a ticket must be created in a project its creator can read back.',
+  };
+  if (requireProject && !cleanProjectId && !cleanWorkspaceId) {
+    return projectRequired;
+  }
   if (actor && actor.degraded) {
     if (cleanWorkspaceId) {
       if (actor.key_workspace_id && cleanWorkspaceId === actor.key_workspace_id) {
+        if (requireProject && !cleanProjectId) return projectRequired;
         return { ok: true, workspaceId: cleanWorkspaceId, projectId: cleanProjectId };
       }
       return notFound;

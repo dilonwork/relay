@@ -17,8 +17,8 @@
 // changes afterwards: moving a ticket between workflows would strand
 // it in states the new workflow does not know. A project with no
 // chosen workflow cannot take a ticket without an explicit workflow
-// (400 no_workflow); an uncategorized ticket follows the built-in
-// flow, as before.
+// (400 no_workflow). Creation requires a project (ticket c9765876);
+// pre-existing uncategorized tickets keep the built-in flow.
 const sm = require('./stateMachine');
 const workflows = require('./workflows');
 const onboarding = require('./onboarding');
@@ -703,9 +703,12 @@ async function createTicket(db, { actorId, actorRoles, title, description, sourc
   if (!cleanF.ok) {
     return { ok: false, status: 400, error: 'bad_request', message: cleanF.error };
   }
-  // A ticket may be created uncategorized (no projectId) — that is how
-  // tickets from before projects existed stay visible. When a project is
-  // given it must exist.
+  // A ticket must be created in a resolvable project (ticket
+  // c9765876): explicit project_id, or workspace_id naming its
+  // project. Uncategorized creation is closed — it minted orphans
+  // no scoped key could read back (5caaea10). Existing
+  // legacy-unscoped tickets keep today's visibility. When a
+  // project is given it must exist.
   let cleanProjectId = projectId === undefined || projectId === null || !String(projectId).trim()
     ? null
     : String(projectId).trim();
@@ -722,19 +725,30 @@ async function createTicket(db, { actorId, actorRoles, title, description, sourc
   }
   // Workspace resolution (ticket fdc8d948, S2, locked decision 1):
   // a ticket under a Project always lands in a Workspace — the
-  // explicit workspace_id validated against the actor's visible
+  // explicit workspace_id validated against the actor's member
   // set, or the Project's default Workspace when the actor belongs
   // to it. Creating in a Workspace the actor does not belong to
   // answers the same 404 as a Workspace that does not exist, so
   // neither existence nor membership leaks. An explicit
   // workspace_id also names its Project when no project_id is
-  // given. No Project and no Workspace is a legacy-unscoped ticket,
-  // as before.
+  // given. requireProject (ticket c9765876) closes the old
+  // no-Project/no-Workspace legacy path for new tickets: missing
+  // both is 400 naming project_id, and nothing is created.
   const resolvedWorkspace = await workspaces.resolveCreationWorkspace(db, actor, {
-    projectId: cleanProjectId, workspaceId,
+    projectId: cleanProjectId, workspaceId, requireProject: true,
   });
   if (!resolvedWorkspace.ok) return resolvedWorkspace;
   cleanProjectId = resolvedWorkspace.projectId;
+  // Read-back invariant (ticket c9765876), asserted before the
+  // INSERT: an enforcing actor's ticket lands in a Workspace in
+  // its member/key scope — never the admin-session read-widened
+  // set — so the creator can always GET what it just created.
+  // Resolution already guarantees this; the explicit check keeps
+  // a future resolution change from silently minting orphans.
+  if (actor && (!resolvedWorkspace.workspaceId
+    || !workspaces.memberWorkspaceIds(actor).has(resolvedWorkspace.workspaceId))) {
+    return { ok: false, status: 404, error: 'workspace_not_found', message: 'Workspace not found.' };
+  }
   if (cleanProjectId && !projectRow) {
     const { rows: projectRows } = await db.query(
       'SELECT * FROM projects WHERE id = $1',
@@ -760,8 +774,9 @@ async function createTicket(db, { actorId, actorRoles, title, description, sourc
   // explicit workflow wins; otherwise the ticket follows the
   // project's chosen workflow. A project with no chosen workflow
   // cannot take a ticket without an explicit workflow — there is no
-  // fallback to guess from. An uncategorized ticket (no project)
-  // follows the built-in 14-state development flow. A project
+  // fallback to guess from. (Creation requires a project since
+  // ticket c9765876; only pre-existing uncategorized tickets follow
+  // the built-in 14-state development flow.) A project
   // workflow only applies to its own project's tickets; a global
   // workflow (project_id NULL) applies anywhere. The ticket starts
   // in the workflow's start state.

@@ -81,6 +81,7 @@ Tickets carry project development work through a pipeline: the PM creates a requ
 59. Admin-Session Read-Only Workspace Oversight (ticket 26fed9ef)
 60. Structured JSON Logging with Request Id (ticket a61209b4)
 61. Interactive/UI Acceptance Gate: Real-Path Click Evidence (ticket ef4d2c6e)
+62. Ticket Create Guard: Project Required, Scope-Validated, No Orphans (ticket c9765876)
 - Appendix A State Code Reference
 - Appendix B Ticket Lifecycle Example
 
@@ -662,7 +663,7 @@ States: non-empty; code is lowercase snake_case and unique; label is non-empty; 
 
 ### Opening a ticket with a workflow
 
-- `POST /api/tickets` accepts `workflow_id`. Omitted, the ticket follows the project's chosen workflow; on a project with no chosen workflow and no explicit workflow the creation is refused (400 `no_workflow`) — nothing is silently fallen back to. An uncategorized ticket (no project) with no explicit workflow follows the built-in flow. An unknown workflow returns 404; a project workflow may only be used for tickets in its own project, otherwise 400 `workflow_project_mismatch`; a global workflow (`project_id` NULL) may be used for any project. A new ticket's state is that workflow's start state.
+- `POST /api/tickets` accepts `workflow_id`. Omitted, the ticket follows the project's chosen workflow; on a project with no chosen workflow and no explicit workflow the creation is refused (400 `no_workflow`) — nothing is silently fallen back to. An uncategorized ticket (no project) with no explicit workflow follows the built-in flow (creation now requires a project, ch. 62; this covers pre-existing rows). An unknown workflow returns 404; a project workflow may only be used for tickets in its own project, otherwise 400 `workflow_project_mismatch`; a global workflow (`project_id` NULL) may be used for any project. A new ticket's state is that workflow's start state.
 - `GET /api/meta/transitions?workflow_id=` returns that workflow's legal transitions (no parameter = the built-in table, unchanged).
 - The frontend New ticket form adds a workflow dropdown: the empty option reads "Use the project's default workflow" (ticket 31fccba3; it used to read "Project's chosen workflow" with a project selected and "Built-in flow (14 states)" without one). The rest are the usable workflows (that project's or global ones). The row named `Default` is an ordinary Global workflow now and appears in the list like any other.
 
@@ -1131,7 +1132,7 @@ Existing users, keys, and projects keep working through the defaults: existing a
 
 ### Ticket creation
 
-- Explicit `workflow_id` wins. Otherwise the ticket follows the project's chosen workflow (start state + definition + roles map from that workflow). On a project with no chosen workflow and no explicit workflow, creation is refused with 400 `no_workflow` ("This project has no workflow chosen — choose one for the ticket, or set the project's workflow first.") — nothing is silently fallen back to. An uncategorized ticket (no project) with no explicit workflow follows the built-in flow.
+- Explicit `workflow_id` wins. Otherwise the ticket follows the project's chosen workflow (start state + definition + roles map from that workflow). On a project with no chosen workflow and no explicit workflow, creation is refused with 400 `no_workflow` ("This project has no workflow chosen — choose one for the ticket, or set the project's workflow first.") — nothing is silently fallen back to. An uncategorized ticket (no project) with no explicit workflow follows the built-in flow (creation now requires a project, ch. 62; this covers pre-existing rows).
 - New error code: `no_workflow` (400).
 
 ### Delete and move guards (judgment calls)
@@ -4445,3 +4446,70 @@ in both rule sets with its key phrases, rendered in the
 onboarding document and the prompt bundle, every checklist
 line rendered in the bundle with all fields present, and the
 four Default responsibilities carrying the gate text.
+
+## 62. Ticket Create Guard: Project Required, Scope-Validated, No Orphans (ticket c9765876)
+
+A create must never produce a ticket its creator cannot read.
+Ticket 5caaea10 was created through the API without
+`project_id`, landed legacy-unscoped, and was out of scope for
+every scoped key — unreadable and uncancellable except through
+an admin session. Uncategorized creation was deliberate legacy
+behavior (`createTicket` accepted a null project and
+`resolveCreationWorkspace` returned a null Workspace); that
+path is now closed for tickets.
+
+### Guard
+
+`POST /api/tickets` requires a resolvable Project: explicit
+`project_id`, or explicit `workspace_id` naming its Project.
+Missing both answers `400 bad_request` naming `project_id`,
+before any INSERT — no ticket is created. The resolved target
+Workspace must be in the creator's member/key scope
+(`memberWorkspaceIds` semantics): out-of-scope creation answers
+the same existence-hiding `404 workspace_not_found` as before,
+and admin-session read oversight (ch. 59) grants no creation.
+Archived-Project `409 project_archived` and unknown-Project
+`400 unknown_project` are unchanged. Pre-existing
+legacy-unscoped tickets keep today's visibility; only new
+orphan creation closes (deleting/migrating legacy rows and the
+5caaea10 cleanup are out of scope).
+
+Implementation: `resolveCreationWorkspace` takes
+`requireProject` (ticket creation passes it; document filing
+keeps the legacy unassigned path). Under a degraded actor a
+`workspace_id` alone cannot name its Project (no lookup is
+possible), so `requireProject` demands the explicit
+`project_id` there too. `createTicket` then asserts the
+read-back invariant before the INSERT: an enforcing actor's
+ticket lands in a Workspace in its member/key scope, so the
+creator can always GET what it just created. The guard applies
+to every `createTicket` caller — the only production caller is
+the authenticated route, which always passes an actor; there
+is no silent internal bypass.
+
+### Client and helper rules
+
+The web client (`src/api.ts`) refuses to post a create with
+neither `project_id` nor `workspace_id`. Create-ticket helpers
+must require `project_id` and `workflow_id` and refuse to send
+without them, check the target is in scope before creating,
+read the ticket back after creating (project/workflow/status),
+and escalate immediately if the read-back fails instead of
+re-creating blindly. That rule text ships where agents read
+it: the partner operating guide in `server/onboarding.js`
+(prompt bundle and provisioning package) and the README API
+section; duty helpers live outside the repo and are updated by
+their owners.
+
+### Tests
+
+Negative first (`tickets.test.js`): scoped key with neither id
+(the 5caaea10 shape) is 400; scoped key into another Project's
+Workspace, session non-member, and non-member admin session
+are the identical 404; unknown Project 400 and archived 409
+unchanged — every rejection leaves the ticket count unchanged.
+Positive shapes read back through `getTicketDetail` as the
+creator: `workspace_id`-only resolving its Project, normal
+project create in two Projects, scoped key into its own
+Workspace. `workspaces.test.js` pins `requireProject` at the
+resolution layer, including the degraded-actor shapes.
