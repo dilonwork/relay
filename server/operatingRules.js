@@ -8,13 +8,14 @@
 // carries these rules; they are standing rules of the Relay duty
 // chats, not per-project data.
 //
-// WORK_MODE_RULES is the five bullets the per-role onboarding
-// document has carried since ticket 0f26169c — the wording is kept
-// byte-identical so the existing document does not change.
+// WORK_MODE_RULES is the bullets the per-role onboarding document
+// carries (five since ticket 0f26169c, plus the interactive-
+// evidence gate since ticket ef4d2c6e).
 // STANDING_RULES is the full set the project prompt bundle carries:
-// the five work-mode rules plus the rules that only make sense at
+// the work-mode rules plus the rules that only make sense at
 // project level (English-only, the 12-hour rules sync, and the
-// develop-branch rule).
+// develop-branch rule). It spreads WORK_MODE_RULES, so a work-mode
+// rule flows into the bundle automatically.
 // COMMUNICATION_RULES is the static half of the onboarding
 // document's "How agents communicate" section (ticket 38a0ed30):
 // how work passes between role agents. The dynamic half — your next
@@ -50,6 +51,14 @@ const WORK_MODE_RULES = [
   {
     id: 'key-handling',
     text: 'Your API key is read inside a helper script and never printed — not in logs, not in chat.',
+  },
+  {
+    // Interactive/UI acceptance gate (ticket ef4d2c6e): functional
+    // verification of an interactive feature means exercising it
+    // the way a user reaches it — a static check that code or
+    // markup exists proves nothing about the click path.
+    id: 'interactive-evidence',
+    text: 'Interactive/UI tickets require real-path evidence: a browser click-through on the actual served origin, including in-app/SPA navigation to the feature (not just a direct URL load), on the target device/browser where relevant, exercising clipboard/permission paths where the feature uses them. Static grep, build success, and HTML existence are never functional pass evidence. A known-unverified item is never presented to Dylan for first test — the tester verifies it first, or escalates the blocker with an alternative verification proposal. Missing real-path evidence means return the ticket; do not present it to Dylan.',
   },
 ];
 
@@ -96,8 +105,34 @@ const COMMUNICATION_RULES = [
   },
 ];
 
+// Tester acceptance checklist (ticket ef4d2c6e): fill-in text the
+// tester attaches to an interactive/UI ticket, rendered from here
+// into the tester onboarding document and the project prompt
+// bundle so the two surfaces cannot drift. The real-path evidence
+// fields are the gate: unverified items must be empty, or the
+// blocker escalated with an alternative verification proposal —
+// never handed to Dylan as first test.
+const TESTER_ACCEPTANCE_CHECKLIST = [
+  '## Tester acceptance checklist (interactive/UI tickets)',
+  '',
+  'Attach this checklist, filled in, to the ticket handoff. Static',
+  'grep, build success, and HTML existence are not functional pass',
+  'evidence — the feature must be exercised the way a user reaches',
+  'it. If any field cannot be filled in, return the ticket or',
+  'escalate the blocker with an alternative verification proposal;',
+  'do not present a known-unverified item to Dylan for first test.',
+  '',
+  '- **Path taken:** <served origin and how you reached the feature, including in-app/SPA navigation steps — not just a direct URL load>',
+  '- **Device/browser:** <target device and browser used>',
+  '- **Actions clicked:** <each control clicked/typed, in order, including clipboard/permission prompts where the feature uses them>',
+  '- **Observed result:** <what actually happened for each action>',
+  '- **Evidence:** <attachment or link — screenshot, recording, or pasted result>',
+  '- **Unverified items:** <must be empty, or each item escalated with its blocker and an alternative verification proposal>',
+];
+
 module.exports = {
   WORK_MODE_RULES,
   STANDING_RULES,
   COMMUNICATION_RULES,
+  TESTER_ACCEPTANCE_CHECKLIST,
 };

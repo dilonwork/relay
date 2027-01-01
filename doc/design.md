@@ -80,6 +80,7 @@ Tickets carry project development work through a pipeline: the PM creates a requ
 58. Required Prior Gate History: requiresHistory
 59. Admin-Session Read-Only Workspace Oversight (ticket 26fed9ef)
 60. Structured JSON Logging with Request Id (ticket a61209b4)
+61. Interactive/UI Acceptance Gate: Real-Path Click Evidence (ticket ef4d2c6e)
 - Appendix A State Code Reference
 - Appendix B Ticket Lifecycle Example
 
@@ -4369,3 +4370,78 @@ zero
 (format carries `$request_id`, `X-Request-Id` on exactly the
 `/api/` location, dedicated access log) and the pool
 `application_name`.
+
+## 61. Interactive/UI Acceptance Gate: Real-Path Click Evidence (ticket ef4d2c6e)
+
+Functional verification of an interactive feature means
+exercising it the way a user reaches it. A static check that
+code or markup exists — grep, a successful build, HTML
+presence — proves nothing about the click path, in particular
+not about in-app/SPA navigation to the feature, clipboard or
+permission prompts, or the target device/browser. This gate
+makes that a standing rule on every surface agents read, so a
+known-unverified item is never presented to Dylan for first
+test.
+
+### The rule
+
+`interactive-evidence` in `WORK_MODE_RULES`
+(`server/operatingRules.js`, the single source): interactive/UI
+tickets require real-path evidence — a browser click-through
+on the actual served origin, including in-app/SPA navigation
+to the feature (not just a direct URL load), on the target
+device/browser where relevant, exercising clipboard/permission
+paths where the feature uses them. Static grep, build success,
+and HTML existence are never functional pass evidence. The
+tester verifies a known-unverified item first, or escalates
+the blocker with an alternative verification proposal; missing
+evidence means return the ticket, with no presentation to
+Dylan. Because `STANDING_RULES` spreads `WORK_MODE_RULES`, the
+rule renders in both the per-role onboarding document ("Your
+work mode") and the project prompt bundle ("Standing
+operating rules") from the one definition, and is served by
+`GET /api/operating-rules` with the rest.
+
+### Flow responsibilities
+
+The Default flow's `BUILTIN_RESPONSIBILITIES`
+(`server/workflows.js`) carry the gate on both sides:
+`pending_review`/`in_review` require checking an
+interactive/UI ticket carries a real-path evidence plan or
+results and returning it when absent; `pending_test` requires
+planning the click-through; `in_test` requires performing it,
+attaching the filled tester acceptance checklist, returning
+the ticket when evidence is absent, and never presenting a
+known-unverified item to Dylan for first test. The live
+stored Default workflow definition is a database row, so the
+builtin text reaches live agents only when a new definition
+version is published through the admin path and Workspace
+pins are assessed (in-flight tickets keep their snapshots);
+that publish step and its read-back evidence are recorded on
+the ticket, not in code.
+
+### Tester acceptance checklist
+
+`TESTER_ACCEPTANCE_CHECKLIST` in `server/operatingRules.js`
+(single source) is fill-in text rendered into the tester
+role's onboarding document and the project prompt bundle.
+Fields: path taken (served origin and in-app/SPA navigation
+steps), device/browser, actions clicked (including
+clipboard/permission prompts), observed result, evidence
+attachment/link, and unverified items — which must be empty,
+or each escalated with its blocker and an alternative
+verification proposal.
+
+This is a process gate: no transition is blocked in code
+(`requiresHistory`, ch. 58, exists if hard enforcement is
+wanted later), and stricter per-series gates (e.g. the
+YouTube two-gate rules) are unchanged.
+
+### Tests
+
+`operatingRules.test.js` pins the rule counts/ids (work mode
+6, standing 10) and asserts the gate end to end: rule present
+in both rule sets with its key phrases, rendered in the
+onboarding document and the prompt bundle, every checklist
+line rendered in the bundle with all fields present, and the
+four Default responsibilities carrying the gate text.

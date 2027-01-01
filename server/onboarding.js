@@ -26,7 +26,7 @@
 // /api/admin); the service itself checks the project and the role.
 const crypto = require('node:crypto');
 const auth = require('./auth');
-const { WORK_MODE_RULES, STANDING_RULES, COMMUNICATION_RULES } = require('./operatingRules');
+const { WORK_MODE_RULES, STANDING_RULES, COMMUNICATION_RULES, TESTER_ACCEPTANCE_CHECKLIST } = require('./operatingRules');
 const { resolvePublicUrl } = require('./publicUrl');
 const workflows = require('./workflows');
 const workspaces = require('./workspaces');
@@ -639,6 +639,13 @@ async function buildOnboardingDocument(db, { projectId, role, workflowId, worksp
   // still appended at the end, so the one-agent document still
   // starts with the whole platform document.
   lines.push('', ...communicationSectionLines(definition, role));
+  // Tester acceptance checklist (ticket ef4d2c6e): the tester role
+  // document carries the fill-in real-path evidence template from
+  // operatingRules.js (single source; the prompt bundle renders
+  // the same lines).
+  if (role === 'tester') {
+    lines.push('', ...TESTER_ACCEPTANCE_CHECKLIST, '');
+  }
   lines.push(
     '## How to reach the team',
     '',
@@ -824,6 +831,11 @@ async function buildProjectPromptBundle(db, { projectId, baseUrl, origin, worksp
     // (it references the twelve-hour sync rule there) and before
     // "Connecting to the platform".
     ...communicationSectionStaticLines(),
+    // Tester acceptance checklist (ticket ef4d2c6e): same fill-in
+    // template the tester onboarding document renders, from the
+    // single source in operatingRules.js.
+    ...TESTER_ACCEPTANCE_CHECKLIST,
+    '',
     // The zero-basis operating guide (ticket 96e7d046): connecting,
     // claim/transition discipline, ticket creation and handoffs,
     // the duty loop, and the safety boundaries — shared verbatim
