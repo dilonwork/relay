@@ -808,8 +808,10 @@ admin 11, API keys 14, monitor 23, workflows 47, quick-create builder 12, docume
   blocker with an alternative verification proposal), and missing
   evidence means the ticket is returned. The Default workflow's
   `pending_review`/`in_review` responsibilities require checking
-  that evidence plan/results, `pending_test`/`in_test` require
-  performing and attaching it, and a tester acceptance checklist
+  that evidence plan/results, `pending_test` requires planning
+  the click-through (served origin, SPA navigation, target
+  device/browser, clipboard/permission paths), `in_test` requires
+  performing it and attaching the filled checklist, and a tester acceptance checklist
   template (path taken incl. SPA navigation, device/browser,
   actions clicked, observed result, evidence, unverified items)
   is rendered from `server/operatingRules.js` into the tester
