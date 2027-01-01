@@ -249,8 +249,11 @@ account or password anywhere in the code.
   (short-lived IP certificate). Since 2026-12-16 (ticket ff355427)
   443 is the single external entry: the VM's other services live
   behind nginx paths on the same listener — `/webtracker/`,
-  `/pgadmin/`, `/drydock/`, `/dashboard/`, `/atlas/` (plus the
-  earlier `/shop-admin/`, `/chargers/`, `/masks/`) — and their
+  `/pgadmin/`, `/drydock/`, `/dashboard/`, `/atlas/`,
+  `/tts-queue/` (the dylan-tts reverse-pull queue, proxied to
+  `127.0.0.1:8892`; token auth lives in the service itself,
+  ticket 61d163bd) (plus the earlier `/shop-admin/`,
+  `/chargers/`, `/masks/`) — and their
   direct ports (`3001`, `3002`, `3003`, `5050`, `8000`, `8080`)
   are closed externally (firewalld / localhost docker binds).
   SSH `:22` is the documented exception; see the design doc,
@@ -793,7 +796,24 @@ admin 11, API keys 14, monitor 23, workflows 47, quick-create builder 12, docume
   file lists do not overlap may run in parallel, overlapping ones must
   be sequential (the later one `depends_on` the earlier one). There is
   no new status: a blocked ticket stays in `pending_dev` and is simply
-  unclaimable. See the design doc, ch. 18.
+  unclaimable. See the design doc, ch. 18. Another is
+  `interactive-evidence` (ticket ef4d2c6e, ch. 61): interactive/UI
+  tickets require real-path click evidence — click-through on the
+  actual served origin including in-app/SPA navigation to the
+  feature, the target device/browser where relevant, and
+  clipboard/permission paths where the feature uses them. Static
+  grep, build success and HTML existence are never functional pass
+  evidence; a known-unverified item is never presented to Dylan
+  for first test (the tester verifies first, or escalates the
+  blocker with an alternative verification proposal), and missing
+  evidence means the ticket is returned. The Default workflow's
+  `pending_review`/`in_review` responsibilities require checking
+  that evidence plan/results, `pending_test`/`in_test` require
+  performing and attaching it, and a tester acceptance checklist
+  template (path taken incl. SPA navigation, device/browser,
+  actions clicked, observed result, evidence, unverified items)
+  is rendered from `server/operatingRules.js` into the tester
+  onboarding document and the project prompt bundle.
 
 ## Admin
 
@@ -1368,6 +1388,11 @@ c9765876): check the target project/Workspace is in the
 caller's scope before creating, read the ticket back after
 creating and verify project/workflow/status, and escalate
 immediately if the read-back fails — never re-create blindly.
+The bundled `relay-helper.sh` in the onboarding package enforces
+this itself: its create branch parses the JSON first and refuses
+missing `project_id`/`workflow_id` before sending, then reads
+the created ticket back and verifies project/workflow/status,
+escalating instead of blind-recreating on mismatch.
 
 | Method | Endpoint | Description |
 | --- | --- | --- |
@@ -1378,7 +1403,7 @@ immediately if the read-back fails — never re-create blindly.
 | `POST` | `/api/auth/logout` | Log out (revokes the session) |
 | `GET` | `/api/auth/me` | Current account and roles |
 | `GET` | `/api/meta/transitions` | Legal transition table (source of truth for the UI); `?workflow_id=` returns that workflow's table instead of the built-in one |
-| `POST` | `/api/tickets` | Create a ticket (PM role required; `project_id` required, or `workspace_id` naming its project — missing both is 400 naming `project_id` and creates nothing, ticket c9765876; the target Workspace must be in the creator's member/key scope, else the existence-hiding 404; optional `workflow_id`, defaulting to the project's chosen workflow; optional `depends_on` (UUID[] — ticket ids this ticket depends on) and `files` (TEXT[] — repo-relative paths this ticket will touch); entries are trimmed and de-duplicated, a non-UUID dependency or an empty file string is 400; both default to empty, so existing tickets carry no constraint) |
+| `POST` | `/api/tickets` | Create a ticket (PM role required; `project_id` required, or `workspace_id` naming its project — missing both is 400 naming `project_id` and creates nothing, ticket c9765876; the target Workspace must be in the creator's member/key scope, else the existence-hiding 404; a creator assigned to a different project is refused pre-INSERT with 403 `out_of_scope`, and a degraded scoped key's project/Workspace pairing is validated against the Workspace row (or the assigned project in the migration window), failing closed with the existence-hiding 404 — a create never mints a ticket its creator cannot read back; optional `workflow_id`, defaulting to the project's chosen workflow; optional `depends_on` (UUID[] — ticket ids this ticket depends on) and `files` (TEXT[] — repo-relative paths this ticket will touch); entries are trimmed and de-duplicated, a non-UUID dependency or an empty file string is 400; both default to empty, so existing tickets carry no constraint) |
 | `PATCH` | `/api/tickets/:id/plan` | Set or adjust a ticket's plan after creation (leader only; the ticket must exist and not be terminal — a terminal ticket's plan is history; a field left out keeps its current value, null clears it; no transition row is written, since this is not a state change; verified to work on an `in_dev` ticket as well, ticket a0767724) |
 | `GET` | `/api/tickets?status=<state>&project_id=<id\|none>&waiting_on=<agent\|dylan\|external\|none>` | List tickets, optionally filtered by state, project and waiting condition; `status=__terminal__` lists Done (any terminal state of each ticket's pinned workflow, ticket 9d47da27) and unions with plain states; `waiting_on=none` lists tickets with no waiting condition (ticket 8e8d615a); every row carries `is_terminal` and the `waiting_on`/`waiting_reason`/`waiting_since` fields; an assigned caller only sees their project's tickets |
 | `PATCH` | `/api/tickets/:id/waiting` | Set or clear a ticket's waiting condition (`{ waiting_on, reason }` with `waiting_on` one of `agent`/`dylan`/`external` and a required reason, or `waiting_on: null` to clear; ticket 8e8d615a); authorized for the assignee, the role owning the current state, the PM and the Leader, with the Workspace 404 for tickets the caller cannot see; every set/change/clear writes a history row with `result: 'waiting'` (audit, not a move — the stall monitor's clock ignores it); re-setting the identical condition is a no-op |
