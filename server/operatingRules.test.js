@@ -10,7 +10,7 @@
 const assert = require('node:assert/strict');
 const auth = require('./auth.js');
 const onboarding = require('./onboarding.js');
-const { WORK_MODE_RULES, STANDING_RULES, COMMUNICATION_RULES } = require('./operatingRules.js');
+const { WORK_MODE_RULES, STANDING_RULES, COMMUNICATION_RULES, TESTER_ACCEPTANCE_CHECKLIST } = require('./operatingRules.js');
 const workflows = require('./workflows.js');
 const sm = require('./stateMachine.js');
 
@@ -518,10 +518,10 @@ async function main() {
       assert.deepEqual(body.work_mode_rules, WORK_MODE_RULES);
       assert.deepEqual(body.standing_rules, STANDING_RULES);
       assert.deepEqual(body.communication_rules, COMMUNICATION_RULES);
-      assert.equal(body.work_mode_rules.length, 5);
-      assert.equal(body.standing_rules.length, 9);
+      assert.equal(body.work_mode_rules.length, 6);
+      assert.equal(body.standing_rules.length, 10);
       assert.equal(body.communication_rules.length, 5);
-      assert.deepEqual(body.work_mode_rules.map((r) => r.id), ['five-minute-check', 'one-ticket', 'clarify', 'verify-before-deliver', 'key-handling']);
+      assert.deepEqual(body.work_mode_rules.map((r) => r.id), ['five-minute-check', 'one-ticket', 'clarify', 'verify-before-deliver', 'key-handling', 'interactive-evidence']);
       assert.deepEqual(body.standing_rules.map((r) => r.id), [...body.work_mode_rules.map((r) => r.id), 'english-only', 'twelve-hour-sync', 'develop-branch', 'leader-decomposition-plan']);
       assert.deepEqual(body.communication_rules.map((r) => r.id), ['ticket-handoffs', 'pm-routing', 'who-to-ask', 'duty-chats', 'sync-reference']);
     });
@@ -679,6 +679,40 @@ async function main() {
       const blockedBody = await blocked.json();
       assert.equal(blockedBody.error, 'agent_not_found');
       assert.equal('key' in blockedBody, false, 'no key of any kind');
+    });
+
+    await ok('interactive-evidence gate (ticket ef4d2c6e): rule in both renderings, checklist in bundle, responsibilities carry the gate', async () => {
+      const rule = WORK_MODE_RULES.find((r) => r.id === 'interactive-evidence');
+      assert.ok(rule, 'rule exists in WORK_MODE_RULES');
+      assert.ok(STANDING_RULES.some((r) => r.id === 'interactive-evidence'),
+        'rule flows into STANDING_RULES');
+      for (const phrase of ['real-path evidence', 'SPA navigation', 'never functional pass evidence',
+        'never presented to Dylan for first test', 'return the ticket']) {
+        assert.ok(rule.text.includes(phrase), `rule text carries: ${phrase}`);
+      }
+      // Both surfaces agents actually read: per-role doc (work mode)
+      // and project prompt bundle (standing rules + checklist).
+      const res = await get(`/api/projects/${acme.id}/onboarding/pm`, pmKey.key.key);
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.ok(body.document.markdown.includes(rule.text), 'onboarding doc renders the rule');
+      assert.ok(body.prompt_bundle.markdown.includes(rule.text), 'prompt bundle renders the rule');
+      for (const line of TESTER_ACCEPTANCE_CHECKLIST) {
+        if (line) assert.ok(body.prompt_bundle.markdown.includes(line),
+          `bundle renders checklist line: ${line.slice(0, 60)}`);
+      }
+      const checklist = TESTER_ACCEPTANCE_CHECKLIST.join('\n');
+      for (const field of ['Path taken', 'SPA navigation', 'Device/browser', 'Actions clicked',
+        'Observed result', 'Evidence', 'Unverified items']) {
+        assert.ok(checklist.includes(field), `checklist field present: ${field}`);
+      }
+      // Default flow responsibilities carry the gate on both sides.
+      const resp = workflows.BUILTIN_WORKFLOW_ROLES;
+      assert.ok(resp.pending_review.responsibilities.includes('real-path evidence'));
+      assert.ok(resp.in_review.responsibilities.includes('real-path evidence'));
+      assert.ok(resp.pending_test.responsibilities.includes('real-path click-through'));
+      assert.ok(resp.in_test.responsibilities.includes('tester acceptance checklist'));
+      assert.ok(resp.in_test.responsibilities.includes('return the ticket'));
     });
 
     await ok('own onboarding without credentials is 401', async () => {
