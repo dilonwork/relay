@@ -673,7 +673,7 @@ async function getTicketTransitions(db, id, { actorId, actorRoles, assignedProje
   return { ok: true, status: 200, transitions };
 }
 
-async function createTicket(db, { actorId, actorRoles, title, description, source, reason, projectId, workflowId, documentId, dependsOn, files, actor, workspaceId, handoffFromTicketId }) {
+async function createTicket(db, { actorId, actorRoles, title, description, source, reason, projectId, workflowId, documentId, dependsOn, files, actor, workspaceId, handoffFromTicketId, assignedProjectId }) {
   if (!actorRoles || !actorRoles.includes('pm')) {
     return { ok: false, status: 403, error: 'wrong_role', message: 'Only the PM may create a ticket.' };
   }
@@ -748,6 +748,44 @@ async function createTicket(db, { actorId, actorRoles, title, description, sourc
   if (actor && (!resolvedWorkspace.workspaceId
     || !workspaces.memberWorkspaceIds(actor).has(resolvedWorkspace.workspaceId))) {
     return { ok: false, status: 404, error: 'workspace_not_found', message: 'Workspace not found.' };
+  }
+  // Assigned-project scope (ticket c9765876 review): the detail
+  // route answers 403 out_of_scope when the ticket's project is
+  // not the creator's assigned project, so create must refuse the
+  // same mismatch before the INSERT — membership in another
+  // project's Workspace does not widen the assignment. The 403
+  // mirrors the detail refusal; the creator named the project
+  // themselves, so nothing about other Workspaces leaks.
+  const assignedScope = sm.checkProjectScope(
+    { project_id: cleanProjectId }, actorRoles, assignedProjectId
+  );
+  if (!assignedScope.ok) {
+    return { ok: false, status: 403, error: assignedScope.error, message: assignedScope.message };
+  }
+  // Degraded scoped key (ticket c9765876 review): resolution
+  // trusts the caller's projectId because memberships are
+  // unknown, so a foreign project could land in the key
+  // Workspace. Validate the pairing against the Workspace row
+  // itself — the trusted source. When the lookup itself fails
+  // (the S2 migration window, Workspace tables missing), the
+  // creator's assigned project is the remaining trusted source:
+  // an assigned slot key keeps writing into its own project,
+  // anything unverifiable fails closed with the same
+  // existence-hiding 404.
+  if (actor && actor.degraded && resolvedWorkspace.workspaceId) {
+    let keyWorkspace = null;
+    let lookupFailed = false;
+    try {
+      keyWorkspace = await workspaces.getWorkspace(db, resolvedWorkspace.workspaceId);
+    } catch (err) {
+      lookupFailed = true;
+    }
+    const pairingOk = lookupFailed
+      ? Boolean(assignedProjectId) && assignedProjectId === cleanProjectId
+      : Boolean(keyWorkspace) && keyWorkspace.project_id === cleanProjectId;
+    if (!pairingOk) {
+      return { ok: false, status: 404, error: 'workspace_not_found', message: 'Workspace not found.' };
+    }
   }
   if (cleanProjectId && !projectRow) {
     const { rows: projectRows } = await db.query(

@@ -3703,6 +3703,95 @@ async function main() {
     await readBack(scopedKey, byKey.ticket.id);
   });
 
+  // Ticket c9765876 review: assigned-project scope on create, and
+  // degraded scoped keys fail closed on project/Workspace pairing.
+  await ok('create guard (c9765876 review): assigned-project mismatch refused; matching assignment reads back route-shaped', async () => {
+    const { db } = s2TwoWorkspaces();
+    db.seedActiveWorkflow('proj-1');
+    db.seedActiveWorkflow('proj-2');
+    const before = db.tickets.length;
+    // PM assigned to proj-1, member of both Workspaces: creating
+    // into proj-2 (by project or by its Workspace) is the detail
+    // route's 403 out_of_scope, refused before INSERT.
+    const assigned = s2Actor({ userId: 'pm-assigned', memberOf: ['ws-a', 'ws-b'] });
+    for (const extra of [{ projectId: 'proj-2' }, { workspaceId: 'ws-b' }]) {
+      const denied = await createTicket(db, {
+        actorId: 'pm-assigned', actorRoles: ['pm'], title: 'Foreign', description: 'd',
+        actor: assigned, assignedProjectId: 'proj-1', ...extra,
+      });
+      assert.deepEqual([denied.ok, denied.status, denied.error], [false, 403, 'out_of_scope'], JSON.stringify(extra));
+    }
+    assert.equal(db.tickets.length, before, 'assigned-project mismatch minted nothing');
+    // Matching assignment: create succeeds and the creator reads
+    // it back through the route shape (assignedProjectId passed).
+    const made = await createTicket(db, {
+      actorId: 'pm-assigned', actorRoles: ['pm'], title: 'Own', description: 'd',
+      projectId: 'proj-1', actor: assigned, assignedProjectId: 'proj-1',
+    });
+    assert.equal(made.ok, true, JSON.stringify(made));
+    const detail = await tickets.getTicketDetail(db, made.ticket.id, {
+      actorId: 'pm-assigned', actorRoles: ['pm'], assignedProjectId: 'proj-1', actor: assigned,
+    });
+    assert.equal(detail.ok, true, `route-shaped read-back: ${JSON.stringify(detail)}`);
+    assert.equal(detail.ticket.project_id, 'proj-1');
+  });
+
+  await ok('create guard (c9765876 review): degraded scoped key cannot mint project/Workspace mismatch', async () => {
+    const { db } = s2TwoWorkspaces();
+    db.seedActiveWorkflow('proj-1');
+    db.seedActiveWorkflow('proj-2');
+    const before = db.tickets.length;
+    const degradedKey = s2Actor({
+      userId: 'pm-degraded', memberOf: [], keyWorkspaceId: 'ws-a', authType: 'api_key', degraded: true,
+    });
+    // Foreign project into the key Workspace, with and without
+    // explicit workspace_id: existence-hiding 404, nothing made.
+    for (const extra of [
+      { projectId: 'proj-2', workspaceId: 'ws-a' },
+      { projectId: 'proj-2' },
+    ]) {
+      const denied = await createTicket(db, {
+        actorId: 'pm-degraded', actorRoles: ['pm'], title: 'Mismatch', description: 'd',
+        actor: degradedKey, ...extra,
+      });
+      assert.deepEqual([denied.ok, denied.status, denied.error], [false, 404, 'workspace_not_found'], JSON.stringify(extra));
+    }
+    assert.equal(db.tickets.length, before, 'degraded mismatch minted nothing');
+    // Migration window (Workspace tables missing): without an
+    // assigned project there is no trusted source for the
+    // pairing, so create fails closed instead of trusting the
+    // caller's projectId.
+    const originalQuery = db.query.bind(db);
+    db.query = async (text, params) => {
+      if (/FROM workspaces|workspace_members|workspace_role_assignments/.test(text)) {
+        throw new Error('relation "workspaces" does not exist');
+      }
+      return originalQuery(text, params);
+    };
+    try {
+      const unverifiable = await createTicket(db, {
+        actorId: 'pm-degraded', actorRoles: ['pm'], title: 'Window', description: 'd',
+        projectId: 'proj-2', actor: degradedKey,
+      });
+      assert.deepEqual([unverifiable.ok, unverifiable.status, unverifiable.error], [false, 404, 'workspace_not_found']);
+    } finally {
+      db.query = originalQuery;
+    }
+    assert.equal(db.tickets.length, before, 'unverifiable degraded create minted nothing');
+    // The key Workspace's own project still creates under
+    // degraded resolution and reads back for the key.
+    const made = await createTicket(db, {
+      actorId: 'pm-degraded', actorRoles: ['pm'], title: 'Own', description: 'd',
+      projectId: 'proj-1', actor: degradedKey,
+    });
+    assert.equal(made.ok, true, JSON.stringify(made));
+    assert.equal(made.ticket.workspace_id, 'ws-a');
+    const detail = await tickets.getTicketDetail(db, made.ticket.id, {
+      actorId: 'pm-degraded', actorRoles: ['pm'], actor: degradedKey,
+    });
+    assert.equal(detail.ok, true, `degraded creator reads back: ${JSON.stringify(detail)}`);
+  });
+
   await ok('S2: claim blocks redact blockers in other Workspaces — no id, status or files leak', async () => {
     const { db } = s2TwoWorkspaces();
     const memberA = s2Actor({ userId: 'eng-a', memberOf: ['ws-a'] });
@@ -3784,11 +3873,15 @@ async function main() {
     // pass); no 500.
     const claim = await tickets.claimTicket(db, inA.id, { actorId: 'eng-a', actorRoles: ['engineer'], actor: degradedKey });
     assert.equal(claim.ok, true, JSON.stringify(claim));
-    // Create under the Project lands in the key scope.
+    // Create under the Project lands in the key scope. The route
+    // always passes the creator's assigned project (ticket
+    // c9765876 review): with the Workspace tables missing it is
+    // the trusted source validating the project/Workspace
+    // pairing, so an assigned slot key keeps writing.
     const degradedPmKey = { ...degradedKey, user_id: 'pm-a' };
     const filed = await createTicket(db, {
       actorId: 'pm-a', actorRoles: ['pm'], title: 'During window', description: 'Goal, scope, acceptance.',
-      projectId: 'proj-1', actor: degradedPmKey,
+      projectId: 'proj-1', actor: degradedPmKey, assignedProjectId: 'proj-1',
     });
     assert.equal(filed.ok, true, JSON.stringify(filed));
     assert.equal(filed.ticket.workspace_id, 'ws-a');
