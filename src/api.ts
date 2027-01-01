@@ -608,8 +608,16 @@ export const api = {
     return request<Ticket[]>(qs ? `/api/tickets?${qs}` : '/api/tickets');
   },
   getTicket: (id: string) => request<TicketWithHistory>(`/api/tickets/${encodeURIComponent(id)}`),
-  createTicket: (payload: { title: string; description: string; source: string; project_id?: string | null; workflow_id?: string | null; workspace_id?: string | null; reason?: string; document_id?: string | null }) =>
-    request<Ticket>('/api/tickets', { method: 'POST', body: JSON.stringify(payload) }),
+  // Creation requires a resolvable project (ticket c9765876): the
+  // client refuses to post a project-less create at all — the
+  // server answers the same shape 400 naming project_id, and an
+  // uncategorized ticket could be unreadable to its creator.
+  createTicket: (payload: { title: string; description: string; source: string; project_id?: string | null; workflow_id?: string | null; workspace_id?: string | null; reason?: string; document_id?: string | null }) => {
+    if (!payload.project_id && !payload.workspace_id) {
+      return Promise.reject(new Error('Select a project before creating the ticket: project_id is required.'));
+    }
+    return request<Ticket>('/api/tickets', { method: 'POST', body: JSON.stringify(payload) });
+  },
   transitionTicket: (
     id: string,
     payload: { to_status: string; reason: string; handoff: string; artifacts: string[]; waiting_on?: WaitingOn | null; waiting_reason?: string }

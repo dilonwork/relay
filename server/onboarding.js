@@ -423,6 +423,8 @@ function partnerOperatingLines(base) {
     '',
     'Only the PM slot of a workflow creates tickets in that workflow — in a multi-workflow project the PMs are different agents per workflow and cannot act for each other. A project with more than one workflow requires an explicit `workflow_id` on creation; omitting it is rejected (`400 ambiguous_workflow`) rather than guessed. Set `depends_on` and `files` honestly: Relay blocks a claim while a dependency is unfinished or another in-progress ticket touches the same files.',
     '',
+    'Create-ticket helpers must require `project_id` and `workflow_id` and refuse to send without them — creation without a resolvable project is rejected (`400` naming `project_id`), and a ticket filed outside your Workspace scope would be unreadable to you. Before creating, check the target project/Workspace is in your scope; after creating, read the ticket back (`GET /api/tickets/:id`) and verify its project, workflow, and status. If the read-back fails or lands somewhere unexpected, escalate immediately — never re-create blindly, the first ticket may exist.',
+    '',
     'Cross-workflow handoff: when your workflow hands work to the next workflow of the same Workspace, create the linked ticket with `handoff_from_ticket_id` set to your ticket\'s id — that link is the one exception that lets the source workflow\'s PM file into the target workflow. Creating into another workflow WITHOUT the link is `403 wrong_role`. The source ticket must be in the same Workspace; then transition your own ticket to its handoff state and notify the next PM.',
     '',
     '## Duty loop and stalls',

@@ -780,9 +780,17 @@ async function main() {
     const scoped = actorCtx({ memberOf: ['ws-a', 'ws-b'], keyWorkspaceId: 'ws-a', authType: 'api_key' });
     assert.equal((await workspaces.resolveCreationWorkspace(db, scoped, { projectId: 'proj-b', workspaceId: null })).status, 404);
     assert.equal((await workspaces.resolveCreationWorkspace(db, scoped, { projectId: 'proj-a', workspaceId: null })).ok, true);
-    // Legacy creation (no Project, no Workspace) stays legacy.
+    // Legacy creation (no Project, no Workspace) stays legacy for
+    // documents; ticket creation passes requireProject and the
+    // same shape is 400 naming project_id (ticket c9765876).
     r = await workspaces.resolveCreationWorkspace(db, memberA, { projectId: null, workspaceId: null });
     assert.deepEqual([r.ok, r.workspaceId, r.projectId], [true, null, null]);
+    r = await workspaces.resolveCreationWorkspace(db, memberA, { projectId: null, workspaceId: null, requireProject: true });
+    assert.deepEqual([r.ok, r.status, r.error], [false, 400, 'bad_request']);
+    assert.match(r.message, /project_id/);
+    // requireProject with a workspace_id still resolves its Project.
+    r = await workspaces.resolveCreationWorkspace(db, memberA, { projectId: null, workspaceId: 'ws-a2', requireProject: true });
+    assert.deepEqual([r.ok, r.workspaceId, r.projectId], [true, 'ws-a2', 'proj-a']);
     // No actor (internal caller): bookkeeping only, default resolved.
     r = await workspaces.resolveCreationWorkspace(db, null, { projectId: 'proj-a', workspaceId: null });
     assert.deepEqual([r.ok, r.workspaceId], [true, 'ws-a']);
@@ -827,6 +835,16 @@ async function main() {
     // Legacy creation needs no lookup and is unchanged.
     r = await workspaces.resolveCreationWorkspace(missingTablesDb, degradedKey, { projectId: null, workspaceId: null });
     assert.deepEqual([r.ok, r.workspaceId, r.projectId], [true, null, null]);
+    // requireProject under a degraded actor (ticket c9765876):
+    // neither named is 400, and a workspace_id alone cannot name
+    // its Project without a lookup, so it is 400 too; naming the
+    // project explicitly still lands on the key scope.
+    r = await workspaces.resolveCreationWorkspace(missingTablesDb, degradedKey, { projectId: null, workspaceId: null, requireProject: true });
+    assert.deepEqual([r.ok, r.status, r.error], [false, 400, 'bad_request']);
+    r = await workspaces.resolveCreationWorkspace(missingTablesDb, degradedKey, { projectId: null, workspaceId: 'ws-a', requireProject: true });
+    assert.deepEqual([r.ok, r.status, r.error], [false, 400, 'bad_request']);
+    r = await workspaces.resolveCreationWorkspace(missingTablesDb, degradedKey, { projectId: 'proj-a', workspaceId: 'ws-a', requireProject: true });
+    assert.deepEqual([r.ok, r.workspaceId, r.projectId], [true, 'ws-a', 'proj-a']);
   });
 
 

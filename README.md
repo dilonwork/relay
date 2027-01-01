@@ -416,7 +416,7 @@ onboarding document regenerating from a live workflow edit, and the
 project prompt bundle (whole project context, base-URL resolution,
 no token in the bundle).
 
-962 tests in total: state machine 26, tickets 131, tasks 13, projects 53, workspaces 44, onboarding 62, agent-readable operating rules 14, public base URL 5, logger 11, auth 44,
+964 tests in total: state machine 26, tickets 133, tasks 13, projects 53, workspaces 44, onboarding 62, agent-readable operating rules 14, public base URL 5, logger 11, auth 44,
 admin 11, API keys 14, monitor 23, workflows 47, quick-create builder 12, documents 43, document tickets 16, document render 18, gantt helpers 37, admin nav 5, view hash 9, migrations 66, role lists 7, title bar 11, dashboard redesign 22, ticket detail redesign 20, projects redesign 27, tickets list redesign 29, workflows redesign 15, admin API keys redesign 12, documents redesign 23, workflow editor mobile redesign 17, workflow duplicate 12, repo guard 4, nginx allowlist 11, admin users 3, theme tints 12, new ticket redesign 12, admin overview redesign 10, admin users redesign 11.
 
 ## Accounts & authentication
@@ -1362,6 +1362,13 @@ authenticated user; the server derives the required role from the
 state machine and ignores any `actor_role` sent by the client. The audit
 log records the role actually exercised.
 
+Create-ticket helpers must require `project_id` and
+`workflow_id` and refuse to send without them (ticket
+c9765876): check the target project/Workspace is in the
+caller's scope before creating, read the ticket back after
+creating and verify project/workflow/status, and escalate
+immediately if the read-back fails — never re-create blindly.
+
 | Method | Endpoint | Description |
 | --- | --- | --- |
 | `GET` | `/api/health` | Server status (public) |
@@ -1371,7 +1378,7 @@ log records the role actually exercised.
 | `POST` | `/api/auth/logout` | Log out (revokes the session) |
 | `GET` | `/api/auth/me` | Current account and roles |
 | `GET` | `/api/meta/transitions` | Legal transition table (source of truth for the UI); `?workflow_id=` returns that workflow's table instead of the built-in one |
-| `POST` | `/api/tickets` | Create a ticket (PM role required; optional `project_id` and `workflow_id`, defaulting to the built-in flow; optional `depends_on` (UUID[] — ticket ids this ticket depends on) and `files` (TEXT[] — repo-relative paths this ticket will touch); entries are trimmed and de-duplicated, a non-UUID dependency or an empty file string is 400; both default to empty, so existing tickets carry no constraint) |
+| `POST` | `/api/tickets` | Create a ticket (PM role required; `project_id` required, or `workspace_id` naming its project — missing both is 400 naming `project_id` and creates nothing, ticket c9765876; the target Workspace must be in the creator's member/key scope, else the existence-hiding 404; optional `workflow_id`, defaulting to the project's chosen workflow; optional `depends_on` (UUID[] — ticket ids this ticket depends on) and `files` (TEXT[] — repo-relative paths this ticket will touch); entries are trimmed and de-duplicated, a non-UUID dependency or an empty file string is 400; both default to empty, so existing tickets carry no constraint) |
 | `PATCH` | `/api/tickets/:id/plan` | Set or adjust a ticket's plan after creation (leader only; the ticket must exist and not be terminal — a terminal ticket's plan is history; a field left out keeps its current value, null clears it; no transition row is written, since this is not a state change; verified to work on an `in_dev` ticket as well, ticket a0767724) |
 | `GET` | `/api/tickets?status=<state>&project_id=<id\|none>&waiting_on=<agent\|dylan\|external\|none>` | List tickets, optionally filtered by state, project and waiting condition; `status=__terminal__` lists Done (any terminal state of each ticket's pinned workflow, ticket 9d47da27) and unions with plain states; `waiting_on=none` lists tickets with no waiting condition (ticket 8e8d615a); every row carries `is_terminal` and the `waiting_on`/`waiting_reason`/`waiting_since` fields; an assigned caller only sees their project's tickets |
 | `PATCH` | `/api/tickets/:id/waiting` | Set or clear a ticket's waiting condition (`{ waiting_on, reason }` with `waiting_on` one of `agent`/`dylan`/`external` and a required reason, or `waiting_on: null` to clear; ticket 8e8d615a); authorized for the assignee, the role owning the current state, the PM and the Leader, with the Workspace 404 for tickets the caller cannot see; every set/change/clear writes a history row with `result: 'waiting'` (audit, not a move — the stall monitor's clock ignores it); re-setting the identical condition is a no-op |

@@ -92,10 +92,10 @@ class FakeDb {
   // ticket): only id and status matter to the duplicate check.
   // depends_on / files default to empty (ticket d9f355b4): a seeded
   // ticket carries no plan unless the test says so.
-  seedTicket({ id, status = 'requirement', depends_on = [], files = [], workflow_id = null, workflow_version_id = null, project_id = null, workspace_id = null, assignee_id = null, developer_id = null, waiting_on = null, waiting_reason = null, waiting_since = null }) {
+  seedTicket({ id, title = 'Seed ticket', status = 'requirement', depends_on = [], files = [], workflow_id = null, workflow_version_id = null, project_id = null, workspace_id = null, assignee_id = null, developer_id = null, waiting_on = null, waiting_reason = null, waiting_since = null }) {
     const row = {
       id: id || `ticket-${++this.seq}`,
-      title: 'Seed ticket',
+      title,
       source: 'project',
       status,
       creator_id: 'pm-1',
@@ -575,12 +575,27 @@ const REVIEW_FLOW = {
   },
 };
 
+// Creation requires a project since ticket c9765876. Tests whose
+// subject is not creation itself file into proj-1 (seeding its
+// built-in-shaped workflow once) through this helper; tests that
+// pass an actor, a project, or a Workspace go through untouched so
+// the real guard is what they exercise. Legacy-unscoped tickets
+// are seeded with db.seedTicket, never created.
+async function createTicket(db, args) {
+  if (!args.projectId && !args.workspaceId && !args.actor) {
+    const project = db.projects.find((p) => p.id === 'proj-1');
+    if (project && !project.workflow_id) db.seedActiveWorkflow('proj-1');
+    args = { ...args, projectId: 'proj-1' };
+  }
+  return tickets.createTicket(db, args);
+}
+
 async function main() {
   console.log('Relay ticket service tests:');
 
   await ok('PM creates a ticket; creation is audited', async () => {
     const db = new FakeDb();
-    const res = await tickets.createTicket(db, {
+    const res = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'],
       title: 'Add ticket search', description: 'Goal, scope and acceptance criteria.',
       source: 'project',
@@ -599,7 +614,7 @@ async function main() {
     const db = new FakeDb();
     db.seedActiveWorkflow('proj-1');
     const doc = db.seedDocument({});
-    const res = await tickets.createTicket(db, {
+    const res = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'],
       title: 'Implement Prototype: Seed prototype', description: 'Goal, scope and acceptance criteria.',
       source: 'project', projectId: 'proj-1', documentId: doc.id,
@@ -614,7 +629,7 @@ async function main() {
     db.seedActiveWorkflow('proj-1');
     const doing = db.seedTicket({ status: 'in_dev' });
     const docDoing = db.seedDocument({ implementation_ticket_id: doing.id });
-    const again = await tickets.createTicket(db, {
+    const again = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'],
       title: 'Implement Prototype: Seed prototype', description: 'Goal, scope and acceptance criteria.',
       source: 'project', projectId: 'proj-1', documentId: docDoing.id,
@@ -625,7 +640,7 @@ async function main() {
     assert.ok(again.message.includes(doing.id));
     const done = db.seedTicket({ status: 'delivered' });
     const docDone = db.seedDocument({ implementation_ticket_id: done.id });
-    const againDone = await tickets.createTicket(db, {
+    const againDone = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'],
       title: 'Implement Prototype: Seed prototype', description: 'Goal, scope and acceptance criteria.',
       source: 'project', projectId: 'proj-1', documentId: docDone.id,
@@ -640,7 +655,7 @@ async function main() {
     db.seedActiveWorkflow('proj-1');
     const dead = db.seedTicket({ status: 'cancelled' });
     const doc = db.seedDocument({ implementation_ticket_id: dead.id });
-    const res = await tickets.createTicket(db, {
+    const res = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'],
       title: 'Implement Prototype: Seed prototype', description: 'Goal, scope and acceptance criteria.',
       source: 'project', projectId: 'proj-1', documentId: doc.id,
@@ -655,7 +670,7 @@ async function main() {
     db.seedActiveWorkflow('proj-1');
     const proto = db.seedDocument({ id: 'doc-proto' });
     const plan = db.seedDocument({ id: 'doc-plan', parent_document_id: 'doc-proto' });
-    const res = await tickets.createTicket(db, {
+    const res = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'],
       title: 'Implement Prototype: Seed prototype', description: 'Goal, scope and acceptance criteria.',
       source: 'project', projectId: 'proj-1', documentId: plan.id,
@@ -677,13 +692,13 @@ async function main() {
       title: 'Implement Prototype: Seed prototype', description: 'Goal, scope and acceptance criteria.',
       source: 'project', projectId: 'proj-1',
     };
-    const first = await tickets.createTicket(db, { ...base, documentId: plan.id });
+    const first = await createTicket(db, { ...base, documentId: plan.id });
     assert.equal(first.ok, true);
-    const viaPlan = await tickets.createTicket(db, { ...base, documentId: plan.id });
+    const viaPlan = await createTicket(db, { ...base, documentId: plan.id });
     assert.equal(viaPlan.status, 409);
     assert.equal(viaPlan.error, 'duplicate_implementation');
     assert.ok(viaPlan.message.includes(first.ticket.id));
-    const viaProto = await tickets.createTicket(db, { ...base, documentId: proto.id });
+    const viaProto = await createTicket(db, { ...base, documentId: proto.id });
     assert.equal(viaProto.status, 409);
     assert.equal(viaProto.error, 'duplicate_implementation');
     assert.equal((await tickets.listTickets(db, null)).length, 1);
@@ -695,7 +710,7 @@ async function main() {
     const dead = db.seedTicket({ status: 'cancelled' });
     const proto = db.seedDocument({ id: 'doc-proto', implementation_ticket_id: dead.id });
     const plan = db.seedDocument({ id: 'doc-plan', parent_document_id: 'doc-proto' });
-    const res = await tickets.createTicket(db, {
+    const res = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'],
       title: 'Implement Prototype: Seed prototype', description: 'Goal, scope and acceptance criteria.',
       source: 'project', projectId: 'proj-1', documentId: plan.id,
@@ -711,7 +726,7 @@ async function main() {
     const db = new FakeDb();
     db.seedActiveWorkflow('proj-1');
     const plan = db.seedDocument({ id: 'doc-plan', parent_document_id: 'doc-gone' });
-    const res = await tickets.createTicket(db, {
+    const res = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'],
       title: 'Implement Prototype: Seed prototype', description: 'Goal, scope and acceptance criteria.',
       source: 'project', projectId: 'proj-1', documentId: plan.id,
@@ -730,15 +745,15 @@ async function main() {
       title: 'Implement Prototype: Seed prototype', description: 'Goal, scope and acceptance criteria.',
       source: 'project', projectId: 'proj-1',
     };
-    const unknown = await tickets.createTicket(db, { ...base, documentId: 'doc-nope' });
+    const unknown = await createTicket(db, { ...base, documentId: 'doc-nope' });
     assert.equal(unknown.status, 400);
     assert.equal(unknown.error, 'unknown_document');
     const plain = db.seedDocument({ category_id: 'cat-undef' });
-    const notProto = await tickets.createTicket(db, { ...base, documentId: plain.id });
+    const notProto = await createTicket(db, { ...base, documentId: plain.id });
     assert.equal(notProto.status, 400);
     assert.equal(notProto.error, 'not_a_prototype');
     const otherProject = db.seedDocument({ project_id: 'proj-2' });
-    const mismatch = await tickets.createTicket(db, { ...base, documentId: otherProject.id });
+    const mismatch = await createTicket(db, { ...base, documentId: otherProject.id });
     assert.equal(mismatch.status, 400);
     assert.equal(mismatch.error, 'document_project_mismatch');
     assert.equal((await tickets.listTickets(db, null)).length, 0);
@@ -746,17 +761,17 @@ async function main() {
 
   await ok('only the PM may create; bad input is rejected without a ticket', async () => {
     const db = new FakeDb();
-    const notPm = await tickets.createTicket(db, {
+    const notPm = await createTicket(db, {
       actorId: 'dev-1', actorRoles: ['engineer'], title: 'x', description: 'y',
     });
     assert.equal(notPm.ok, false);
     assert.equal(notPm.status, 403);
     assert.equal(notPm.error, 'wrong_role');
-    const noTitle = await tickets.createTicket(db, {
+    const noTitle = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: '  ', description: 'y',
     });
     assert.equal(noTitle.status, 400);
-    const badSource = await tickets.createTicket(db, {
+    const badSource = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 'x', description: 'y', source: 'email',
     });
     assert.equal(badSource.status, 400);
@@ -766,7 +781,7 @@ async function main() {
   await ok('guest is read-only: no create, no transition, reads work, queue is empty', async () => {
     const db = new FakeDb();
     // Create is PM only.
-    const notPm = await tickets.createTicket(db, {
+    const notPm = await createTicket(db, {
       actorId: 'guest-1', actorRoles: ['guest'], title: 'x', description: 'y',
     });
     assert.equal(notPm.ok, false);
@@ -774,7 +789,7 @@ async function main() {
     assert.equal(notPm.error, 'wrong_role');
     // A ticket driven to pending_dev by the real roles.
     const pm = { actorId: 'pm-1', actorRoles: ['pm'] };
-    const made = await tickets.createTicket(db, { ...pm, title: 't', description: 'd' });
+    const made = await createTicket(db, { ...pm, title: 't', description: 'd' });
     assert.equal(made.ok, true);
     const id = made.ticket.id;
     await tickets.transitionTicket(db, id, { actorId: 'leader-1', actorRoles: ['leader'], toStatus: 'decomposing', reason: '' });
@@ -812,7 +827,7 @@ async function main() {
 
   await ok('full lifecycle to delivered replays the design doc example', async () => {
     const db = new FakeDb();
-    const created = await tickets.createTicket(db, {
+    const created = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'],
       title: 'Add ticket search', description: 'Goal, scope and acceptance criteria.',
     });
@@ -848,7 +863,7 @@ async function main() {
 
   await ok('ownership: pickup assigns, handoff unassigns, return goes back to the developer', async () => {
     const db = new FakeDb();
-    const created = await tickets.createTicket(db, {
+    const created = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 't', description: 'd',
     });
     const id = created.ticket.id;
@@ -868,7 +883,7 @@ async function main() {
 
   await ok('artifacts: an artifact object survives the round-trip, not "[object Object]" (ticket 390f717f)', async () => {
     const db = new FakeDb();
-    const created = await tickets.createTicket(db, {
+    const created = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 't', description: 'd',
     });
     const id = created.ticket.id;
@@ -899,7 +914,7 @@ async function main() {
 
   await ok('ownership: acceptance-clarification round-trip stays with the tester', async () => {
     const db = new FakeDb();
-    const created = await tickets.createTicket(db, {
+    const created = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 't', description: 'd',
     });
     const id = created.ticket.id;
@@ -927,7 +942,7 @@ async function main() {
 
   await ok('illegal transitions are rejected, ticket unchanged, no history row written', async () => {
     const db = new FakeDb();
-    const created = await tickets.createTicket(db, {
+    const created = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 't', description: 'd',
     });
     const id = created.ticket.id;
@@ -950,7 +965,7 @@ async function main() {
 
   await ok('self-work is enforced through the service, and the rejection writes no history row', async () => {
     const db = new FakeDb();
-    const created = await tickets.createTicket(db, {
+    const created = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 't', description: 'd',
     });
     const id = created.ticket.id;
@@ -978,7 +993,7 @@ async function main() {
 
   await ok('a transition is rejected when the user lacks the required role', async () => {
     const db = new FakeDb();
-    const created = await tickets.createTicket(db, {
+    const created = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 't', description: 'd',
     });
     const id = created.ticket.id;
@@ -1005,7 +1020,7 @@ async function main() {
 
   await ok('reason-required transitions fail without a reason and pass with one', async () => {
     const db = new FakeDb();
-    const created = await tickets.createTicket(db, {
+    const created = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 't', description: 'd',
     });
     const id = created.ticket.id;
@@ -1026,7 +1041,7 @@ async function main() {
 
   await ok('cancel: PM only, reason required, terminal afterwards', async () => {
     const db = new FakeDb();
-    const created = await tickets.createTicket(db, {
+    const created = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 't', description: 'd',
     });
     const id = created.ticket.id;
@@ -1066,8 +1081,8 @@ async function main() {
 
   await ok('list filters by status', async () => {
     const db = new FakeDb();
-    const a = await tickets.createTicket(db, { actorId: 'pm-1', actorRoles: ['pm'], title: 'a', description: 'd' });
-    await tickets.createTicket(db, { actorId: 'pm-1', actorRoles: ['pm'], title: 'b', description: 'd' });
+    const a = await createTicket(db, { actorId: 'pm-1', actorRoles: ['pm'], title: 'a', description: 'd' });
+    await createTicket(db, { actorId: 'pm-1', actorRoles: ['pm'], title: 'b', description: 'd' });
     await tickets.transitionTicket(db, a.ticket.id, { actorId: 'leader-1', actorRoles: ['leader'], toStatus: 'decomposing', reason: '' });
     const decomposing = await tickets.listTickets(db, ['decomposing']);
     assert.equal(decomposing.length, 1);
@@ -1080,7 +1095,7 @@ async function main() {
 
   await ok('handoff is required on the two trial transitions, and stored when given', async () => {
     const db = new FakeDb();
-    const created = await tickets.createTicket(db, {
+    const created = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 't', description: 'd',
     });
     const id = created.ticket.id;
@@ -1123,7 +1138,7 @@ async function main() {
 
   await ok('handoff is optional on other transitions and stored when given', async () => {
     const db = new FakeDb();
-    const created = await tickets.createTicket(db, {
+    const created = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 't', description: 'd',
     });
     const id = created.ticket.id;
@@ -1142,9 +1157,9 @@ async function main() {
   await ok('queue returns only tickets the caller can claim, with the next transition', async () => {
     const db = new FakeDb();
     const pm = { actorId: 'pm-1', actorRoles: ['pm'] };
-    const a = await tickets.createTicket(db, { ...pm, title: 'a', description: 'd' });
-    const b = await tickets.createTicket(db, { ...pm, title: 'b', description: 'd' });
-    const c = await tickets.createTicket(db, { ...pm, title: 'c', description: 'd' });
+    const a = await createTicket(db, { ...pm, title: 'a', description: 'd' });
+    const b = await createTicket(db, { ...pm, title: 'b', description: 'd' });
+    const c = { ticket: db.seedTicket({ title: 'c' }) }; // legacy-unscoped, seeded (c9765876)
     // B waits for an engineer; C is already in progress with an engineer.
     await tickets.transitionTicket(db, b.ticket.id, { actorId: 'leader-1', actorRoles: ['leader'], toStatus: 'decomposing', reason: '' });
     await tickets.transitionTicket(db, b.ticket.id, {
@@ -1324,7 +1339,7 @@ async function main() {
   await ok('create (ticket d9f355b4): a ticket stores depends_on and files, trimmed and de-duplicated', async () => {
     const db = new FakeDb();
     const depId = '11111111-1111-4111-8111-111111111111';
-    const res = await tickets.createTicket(db, {
+    const res = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 'later', description: 'd',
       dependsOn: [depId, depId],
       files: ['src/index.css', ' src/TicketList.tsx ', 'src/index.css'],
@@ -1333,7 +1348,7 @@ async function main() {
     assert.deepEqual(res.ticket.depends_on, [depId]);
     assert.deepEqual(res.ticket.files, ['src/index.css', 'src/TicketList.tsx']);
     // No plan means empty lists, not null.
-    const plain = await tickets.createTicket(db, { actorId: 'pm-1', actorRoles: ['pm'], title: 'plain', description: 'd' });
+    const plain = await createTicket(db, { actorId: 'pm-1', actorRoles: ['pm'], title: 'plain', description: 'd' });
     assert.deepEqual(plain.ticket.depends_on, []);
     assert.deepEqual(plain.ticket.files, []);
   });
@@ -1341,16 +1356,16 @@ async function main() {
   await ok('create (ticket d9f355b4): a bad plan shape is a 400, not a database error', async () => {
     const db = new FakeDb();
     const pm = { actorId: 'pm-1', actorRoles: ['pm'], title: 'x', description: 'd' };
-    const notArray = await tickets.createTicket(db, { ...pm, dependsOn: 'not-an-array' });
+    const notArray = await createTicket(db, { ...pm, dependsOn: 'not-an-array' });
     assert.equal(notArray.ok, false);
     assert.equal(notArray.status, 400);
-    const badUuid = await tickets.createTicket(db, { ...pm, dependsOn: ['no-such-ticket'] });
+    const badUuid = await createTicket(db, { ...pm, dependsOn: ['no-such-ticket'] });
     assert.equal(badUuid.ok, false);
     assert.equal(badUuid.status, 400);
-    const badFiles = await tickets.createTicket(db, { ...pm, files: 'src/index.css' });
+    const badFiles = await createTicket(db, { ...pm, files: 'src/index.css' });
     assert.equal(badFiles.ok, false);
     assert.equal(badFiles.status, 400);
-    const emptyFile = await tickets.createTicket(db, { ...pm, files: ['src/index.css', '  '] });
+    const emptyFile = await createTicket(db, { ...pm, files: ['src/index.css', '  '] });
     assert.equal(emptyFile.ok, false);
     assert.equal(emptyFile.status, 400);
   });
@@ -1600,7 +1615,7 @@ async function main() {
 
   await ok('pickup via transitions (ticket 09495bf3): a legal pickup still works, for every pickup kind', async () => {
     const db = new FakeDb();
-    const made = await tickets.createTicket(db, {
+    const made = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 't', description: 'd',
     });
     const id = made.ticket.id;
@@ -1838,7 +1853,7 @@ async function main() {
 
   await ok('return to decomposing (ticket a0767724): leader sends a pending_dev ticket back, corrects it, and re-submits it; the history is a clean round trip', async () => {
     const db = new FakeDb();
-    const created = await tickets.createTicket(db, {
+    const created = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 't', description: 'd',
     });
     const id = created.ticket.id;
@@ -1902,7 +1917,7 @@ async function main() {
   await ok('return to pending_dev re-runs the claim-block checks (ticket a0767724)', async () => {
     const db = new FakeDb();
     const dep = db.seedTicket({ id: '44444444-4444-4444-8444-444444444444', status: 'in_review' });
-    const created = await tickets.createTicket(db, {
+    const created = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 't', description: 'd',
     });
     const id = created.ticket.id;
@@ -1957,7 +1972,7 @@ async function main() {
 
   await ok('plan PATCH works on an in_dev ticket (ticket a0767724)', async () => {
     const db = new FakeDb();
-    const created = await tickets.createTicket(db, {
+    const created = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 't', description: 'd',
     });
     const id = created.ticket.id;
@@ -1995,8 +2010,8 @@ async function main() {
   await ok('multi-role agent can claim tickets in each of its roles states (ticket bc283a0b)', async () => {
     const db = new FakeDb();
     const pm = { actorId: 'pm-1', actorRoles: ['pm'] };
-    const a = await tickets.createTicket(db, { ...pm, title: 'a', description: 'd' });
-    const b = await tickets.createTicket(db, { ...pm, title: 'b', description: 'd' });
+    const a = await createTicket(db, { ...pm, title: 'a', description: 'd' });
+    const b = await createTicket(db, { ...pm, title: 'b', description: 'd' });
     await tickets.transitionTicket(db, b.ticket.id, { actorId: 'leader-1', actorRoles: ['leader'], toStatus: 'decomposing', reason: '' });
     await tickets.transitionTicket(db, b.ticket.id, {
       actorId: 'leader-1', actorRoles: ['leader'], toStatus: 'pending_dev', reason: 'done', handoff: 'work list',
@@ -2015,8 +2030,8 @@ async function main() {
     db.seedActiveWorkflow('proj-1', { pending_dev: { role: 'tester' } });
     db.seedActiveWorkflow('proj-2');
     const pm = { actorId: 'pm-1', actorRoles: ['pm'] };
-    const a = await tickets.createTicket(db, { ...pm, title: 'a', description: 'd', projectId: 'proj-1' });
-    const b = await tickets.createTicket(db, { ...pm, title: 'b', description: 'd', projectId: 'proj-2' });
+    const a = await createTicket(db, { ...pm, title: 'a', description: 'd', projectId: 'proj-1' });
+    const b = await createTicket(db, { ...pm, title: 'b', description: 'd', projectId: 'proj-2' });
     for (const t of [a, b]) {
       await tickets.transitionTicket(db, t.ticket.id, { actorId: 'leader-1', actorRoles: ['leader'], toStatus: 'decomposing', reason: '' });
       await tickets.transitionTicket(db, t.ticket.id, {
@@ -2050,7 +2065,7 @@ async function main() {
     assert.equal(byEngineer.ok, true);
     // Engineer on the custom-workflow ticket would have been refused;
     // prove it on a fresh ticket in the same state.
-    const c = await tickets.createTicket(db, { ...pm, title: 'c', description: 'd', projectId: 'proj-1' });
+    const c = await createTicket(db, { ...pm, title: 'c', description: 'd', projectId: 'proj-1' });
     await tickets.transitionTicket(db, c.ticket.id, { actorId: 'leader-1', actorRoles: ['leader'], toStatus: 'decomposing', reason: '' });
     await tickets.transitionTicket(db, c.ticket.id, {
       actorId: 'leader-1', actorRoles: ['leader'], toStatus: 'pending_dev', reason: 'done', handoff: 'work list',
@@ -2067,32 +2082,36 @@ async function main() {
   await ok('create with a project stores it; unknown project is 400', async () => {
     const db = new FakeDb();
     db.seedActiveWorkflow('proj-1');
-    const withProject = await tickets.createTicket(db, {
+    const withProject = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'],
       title: 'in project', description: 'd', projectId: 'proj-1',
     });
     assert.equal(withProject.ok, true);
     assert.equal(withProject.ticket.project_id, 'proj-1');
+    // No project and no Workspace: rejected, nothing created
+    // (ticket c9765876 — uncategorized creation is closed).
     const uncategorized = await tickets.createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 'no project', description: 'd',
     });
-    assert.equal(uncategorized.ok, true);
-    assert.equal(uncategorized.ticket.project_id, null);
-    const unknown = await tickets.createTicket(db, {
+    assert.equal(uncategorized.ok, false);
+    assert.equal(uncategorized.status, 400);
+    assert.equal(uncategorized.error, 'bad_request');
+    assert.match(uncategorized.message, /project_id/);
+    const unknown = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'],
       title: 'bad project', description: 'd', projectId: 'no-such-project',
     });
     assert.equal(unknown.ok, false);
     assert.equal(unknown.status, 400);
     assert.equal(unknown.error, 'unknown_project');
-    assert.equal((await tickets.listTickets(db, null)).length, 2);
+    assert.equal((await tickets.listTickets(db, null)).length, 1);
   });
 
   await ok('create defaults to the project\'s chosen workflow', async () => {
     const db = new FakeDb();
     const wf = db.seedCustomWorkflow(examples.FLOW_INCIDENT, 'proj-1');
     db.projects.find((p) => p.id === 'proj-1').workflow_id = wf.id;
-    const res = await tickets.createTicket(db, {
+    const res = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'],
       title: 'Outage', description: 'API is down.', projectId: 'proj-1',
     });
@@ -2106,7 +2125,7 @@ async function main() {
 
   await ok('create without a workflow on a project with no chosen workflow is 400 no_workflow', async () => {
     const db = new FakeDb();
-    const res = await tickets.createTicket(db, {
+    const res = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'],
       title: 'No flow', description: 'd', projectId: 'proj-1',
     });
@@ -2116,14 +2135,20 @@ async function main() {
     assert.equal((await tickets.listTickets(db, null)).length, 0);
   });
 
-  await ok('create without a project and without a workflow follows the built-in flow', async () => {
+  await ok('create without a project is 400 naming project_id and creates nothing (ticket c9765876)', async () => {
     const db = new FakeDb();
     const res = await tickets.createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 'Uncategorized', description: 'd',
     });
-    assert.equal(res.ok, true, JSON.stringify(res));
-    assert.equal(res.ticket.workflow_id, null);
-    assert.equal(res.ticket.status, 'requirement');
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 400);
+    assert.equal(res.error, 'bad_request');
+    assert.match(res.message, /project_id/);
+    assert.equal(db.tickets.length, 0, 'rejected create mints no orphan');
+    // Pre-existing legacy-unscoped tickets keep the built-in flow.
+    const legacy = db.seedTicket({ title: 'Legacy' });
+    assert.equal(legacy.workflow_id, null);
+    assert.equal(legacy.status, 'requirement');
   });
 
   await ok('an explicit workflow wins over the project\'s chosen workflow', async () => {
@@ -2131,7 +2156,7 @@ async function main() {
     const chosen = db.seedCustomWorkflow(examples.FLOW_INCIDENT, 'proj-1');
     const explicit = db.seedCustomWorkflow(examples.FLOW_WITH_CONFIRMATION, 'proj-1');
     db.projects.find((p) => p.id === 'proj-1').workflow_id = chosen.id;
-    const res = await tickets.createTicket(db, {
+    const res = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'],
       title: 'Spec', description: 'd', projectId: 'proj-1', workflowId: explicit.id,
     });
@@ -2145,9 +2170,9 @@ async function main() {
     const pm = { actorId: 'pm-1', actorRoles: ['pm'] };
     db.seedActiveWorkflow('proj-1');
     db.seedActiveWorkflow('proj-2');
-    const a = await tickets.createTicket(db, { ...pm, title: 'a', description: 'd', projectId: 'proj-1' });
-    await tickets.createTicket(db, { ...pm, title: 'b', description: 'd', projectId: 'proj-2' });
-    await tickets.createTicket(db, { ...pm, title: 'c', description: 'd' });
+    const a = await createTicket(db, { ...pm, title: 'a', description: 'd', projectId: 'proj-1' });
+    await createTicket(db, { ...pm, title: 'b', description: 'd', projectId: 'proj-2' });
+    db.seedTicket({ title: 'c' }); // legacy-unscoped: seeded, creation is closed (c9765876)
     await tickets.transitionTicket(db, a.ticket.id, { actorId: 'leader-1', actorRoles: ['leader'], toStatus: 'decomposing', reason: '' });
     const inProj1 = await tickets.listTickets(db, null, 'proj-1');
     assert.equal(inProj1.length, 1);
@@ -2167,8 +2192,8 @@ async function main() {
     const pm = { actorId: 'pm-1', actorRoles: ['pm'] };
     db.seedActiveWorkflow('proj-1');
     db.seedActiveWorkflow('proj-2');
-    const a = await tickets.createTicket(db, { ...pm, title: 'a', description: 'd', projectId: 'proj-1' });
-    const b = await tickets.createTicket(db, { ...pm, title: 'b', description: 'd', projectId: 'proj-2' });
+    const a = await createTicket(db, { ...pm, title: 'a', description: 'd', projectId: 'proj-1' });
+    const b = await createTicket(db, { ...pm, title: 'b', description: 'd', projectId: 'proj-2' });
     for (const t of [a, b]) {
       await tickets.transitionTicket(db, t.ticket.id, { actorId: 'leader-1', actorRoles: ['leader'], toStatus: 'decomposing', reason: '' });
       await tickets.transitionTicket(db, t.ticket.id, {
@@ -2189,9 +2214,9 @@ async function main() {
     const pm = { actorId: 'pm-1', actorRoles: ['pm'] };
     db.seedActiveWorkflow('proj-1');
     db.seedActiveWorkflow('proj-2');
-    await tickets.createTicket(db, { ...pm, title: 'a', description: 'd', projectId: 'proj-1' });
-    await tickets.createTicket(db, { ...pm, title: 'b', description: 'd', projectId: 'proj-2' });
-    await tickets.createTicket(db, { ...pm, title: 'c', description: 'd' });
+    await createTicket(db, { ...pm, title: 'a', description: 'd', projectId: 'proj-1' });
+    await createTicket(db, { ...pm, title: 'b', description: 'd', projectId: 'proj-2' });
+    db.seedTicket({ title: 'c' }); // legacy-unscoped: seeded, creation is closed (c9765876)
     // Assigned to proj-1: only that project's tickets, whatever filter is passed.
     const onlyOwn = await tickets.listTickets(db, null, undefined, 'proj-1');
     assert.equal(onlyOwn.length, 1);
@@ -2212,8 +2237,8 @@ async function main() {
     const pm = { actorId: 'pm-1', actorRoles: ['pm'] };
     db.seedActiveWorkflow('proj-1');
     db.seedActiveWorkflow('proj-2');
-    const a = await tickets.createTicket(db, { ...pm, title: 'a', description: 'd', projectId: 'proj-1' });
-    const b = await tickets.createTicket(db, { ...pm, title: 'b', description: 'd', projectId: 'proj-2' });
+    const a = await createTicket(db, { ...pm, title: 'a', description: 'd', projectId: 'proj-1' });
+    const b = await createTicket(db, { ...pm, title: 'b', description: 'd', projectId: 'proj-2' });
     for (const t of [a, b]) {
       await tickets.transitionTicket(db, t.ticket.id, { actorId: 'leader-1', actorRoles: ['leader'], toStatus: 'decomposing', reason: '' });
       await tickets.transitionTicket(db, t.ticket.id, {
@@ -2235,8 +2260,8 @@ async function main() {
     const db = new FakeDb();
     const pm = { actorId: 'pm-1', actorRoles: ['pm'] };
     db.seedActiveWorkflow('proj-1');
-    const a = await tickets.createTicket(db, { ...pm, title: 'a', description: 'd', projectId: 'proj-1' });
-    const c = await tickets.createTicket(db, { ...pm, title: 'c', description: 'd' });
+    const a = await createTicket(db, { ...pm, title: 'a', description: 'd', projectId: 'proj-1' });
+    const c = { ticket: db.seedTicket({ title: 'c' }) }; // legacy-unscoped, seeded (c9765876)
     for (const t of [a, c]) {
       await tickets.transitionTicket(db, t.ticket.id, { actorId: 'leader-1', actorRoles: ['leader'], toStatus: 'decomposing', reason: '' });
       await tickets.transitionTicket(db, t.ticket.id, {
@@ -2281,9 +2306,9 @@ async function main() {
     const pm = { actorId: 'pm-1', actorRoles: ['pm'] };
     db.seedActiveWorkflow('proj-1');
     db.seedActiveWorkflow('proj-2');
-    const a = await tickets.createTicket(db, { ...pm, title: 'a', description: 'd', projectId: 'proj-1' });
-    const b = await tickets.createTicket(db, { ...pm, title: 'b', description: 'd', projectId: 'proj-2' });
-    const c = await tickets.createTicket(db, { ...pm, title: 'c', description: 'd' });
+    const a = await createTicket(db, { ...pm, title: 'a', description: 'd', projectId: 'proj-1' });
+    const b = await createTicket(db, { ...pm, title: 'b', description: 'd', projectId: 'proj-2' });
+    const c = { ticket: db.seedTicket({ title: 'c' }) }; // legacy-unscoped, seeded (c9765876)
     const dev = { actorId: 'dev-1', actorRoles: ['engineer'] };
     // Own project: 200, with the transition history attached.
     const own = await tickets.getTicketDetail(db, a.ticket.id, { ...dev, assignedProjectId: 'proj-1' });
@@ -2323,9 +2348,9 @@ async function main() {
     const pm = { actorId: 'pm-1', actorRoles: ['pm'] };
     db.seedActiveWorkflow('proj-1');
     db.seedActiveWorkflow('proj-2');
-    const a = await tickets.createTicket(db, { ...pm, title: 'a', description: 'd', projectId: 'proj-1' });
-    const b = await tickets.createTicket(db, { ...pm, title: 'b', description: 'd', projectId: 'proj-2' });
-    const c = await tickets.createTicket(db, { ...pm, title: 'c', description: 'd' });
+    const a = await createTicket(db, { ...pm, title: 'a', description: 'd', projectId: 'proj-1' });
+    const b = await createTicket(db, { ...pm, title: 'b', description: 'd', projectId: 'proj-2' });
+    const c = { ticket: db.seedTicket({ title: 'c' }) }; // legacy-unscoped, seeded (c9765876)
     const dev = { actorId: 'dev-1', actorRoles: ['engineer'] };
     // Own project: 200, history rows returned (creation row at least).
     const own = await tickets.getTicketTransitions(db, a.ticket.id, { ...dev, assignedProjectId: 'proj-1' });
@@ -2354,7 +2379,7 @@ async function main() {
   await ok('custom workflow: creating with a workflow starts in its start state, audited as such', async () => {
     const db = new FakeDb();
     const wf = db.seedCustomWorkflow(examples.FLOW_WITH_CONFIRMATION, 'proj-1');
-    const res = await tickets.createTicket(db, {
+    const res = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'],
       title: 'Spec for search', description: 'Goal, scope and acceptance criteria.',
       projectId: 'proj-1', workflowId: wf.id,
@@ -2371,13 +2396,13 @@ async function main() {
   await ok('custom workflow: unknown workflow is 404, another project\'s workflow is 400', async () => {
     const db = new FakeDb();
     const wf = db.seedCustomWorkflow(examples.FLOW_WITH_CONFIRMATION, 'proj-1');
-    const unknown = await tickets.createTicket(db, {
+    const unknown = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 'x', description: 'y',
       projectId: 'proj-1', workflowId: 'no-such-workflow',
     });
     assert.equal(unknown.ok, false);
     assert.equal(unknown.status, 404);
-    const mismatch = await tickets.createTicket(db, {
+    const mismatch = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 'x', description: 'y',
       projectId: 'proj-2', workflowId: wf.id,
     });
@@ -2390,7 +2415,7 @@ async function main() {
   await ok('flow A walks end to end, and confirmation can send the ticket back to planning', async () => {
     const db = new FakeDb();
     const wf = db.seedCustomWorkflow(examples.FLOW_WITH_CONFIRMATION, 'proj-1');
-    const created = await tickets.createTicket(db, {
+    const created = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 'Spec for search',
       description: 'Goal, scope and acceptance criteria.',
       projectId: 'proj-1', workflowId: wf.id,
@@ -2458,7 +2483,7 @@ async function main() {
   await ok('flow B walks end to end without a confirmation step', async () => {
     const db = new FakeDb();
     const wf = db.seedCustomWorkflow(examples.FLOW_WITHOUT_CONFIRMATION, 'proj-1');
-    const created = await tickets.createTicket(db, {
+    const created = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 'Spec for filters',
       description: 'Goal, scope and acceptance criteria.',
       projectId: 'proj-1', workflowId: wf.id,
@@ -2481,7 +2506,7 @@ async function main() {
   await ok('flow C walks end to end, and any non-terminal state can be cancelled by the PM', async () => {
     const db = new FakeDb();
     const wf = db.seedCustomWorkflow(examples.FLOW_INCIDENT, 'proj-1');
-    const created = await tickets.createTicket(db, {
+    const created = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 'Disk alert',
       description: 'Goal, scope and acceptance criteria.',
       projectId: 'proj-1', workflowId: wf.id,
@@ -2503,7 +2528,7 @@ async function main() {
     assert.equal(cancelled.ok, true);
     assert.equal(cancelled.ticket.status, 'cancelled');
     // A second ticket walks to closed instead.
-    const second = await tickets.createTicket(db, {
+    const second = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 'CPU alert',
       description: 'Goal, scope and acceptance criteria.',
       projectId: 'proj-1', workflowId: wf.id,
@@ -2518,7 +2543,7 @@ async function main() {
   await ok('queue: a custom ticket is claimable only from a pickup state and only by the state\'s role', async () => {
     const db = new FakeDb();
     const wf = db.seedCustomWorkflow(examples.FLOW_WITH_CONFIRMATION, 'proj-1');
-    const created = await tickets.createTicket(db, {
+    const created = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 'Spec for search',
       description: 'Goal, scope and acceptance criteria.',
       projectId: 'proj-1', workflowId: wf.id,
@@ -2546,7 +2571,7 @@ async function main() {
     // one explicitly (ticket 0dec4b81, S3: ambiguous creation is
     // rejected).
     const activeFlow = db.seedActiveWorkflow('proj-1');
-    const builtin = await tickets.createTicket(db, {
+    const builtin = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 'Built-in ticket',
       description: 'Goal, scope and acceptance criteria.',
       projectId: 'proj-1', workflowId: activeFlow.id,
@@ -2579,7 +2604,7 @@ async function main() {
       },
     };
     const wf = db.seedCustomWorkflow(prototypeFlow, 'proj-1');
-    const created = await tickets.createTicket(db, {
+    const created = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 'Search filters prototype',
       description: 'Prototype first, spec later.', projectId: 'proj-1', workflowId: wf.id,
     });
@@ -2642,7 +2667,7 @@ async function main() {
       },
     };
     const wf = db.seedCustomWorkflow(videoFlow, 'proj-1');
-    const created = await tickets.createTicket(db, {
+    const created = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 'Assemble the intro video',
       description: 'Images, assembly, subtitles.', projectId: 'proj-1', workflowId: wf.id,
     });
@@ -2714,7 +2739,7 @@ async function main() {
       }
     }
     async function make(title, steps) {
-      const t = await tickets.createTicket(db, { ...pm, title, description: 'd' });
+      const t = await createTicket(db, { ...pm, title, description: 'd' });
       await driveTo(t.ticket.id, steps);
       return t.ticket.id;
     }
@@ -2782,8 +2807,8 @@ async function main() {
   await ok('next step: clarify is the fallback when no forward step exists for the caller', async () => {
     const db = new FakeDb();
     const pm = { actorId: 'pm-1', actorRoles: ['pm'] };
-    const a = await tickets.createTicket(db, { ...pm, title: 'a', description: 'd' });
-    const b = await tickets.createTicket(db, { ...pm, title: 'b', description: 'd' });
+    const a = await createTicket(db, { ...pm, title: 'a', description: 'd' });
+    const b = await createTicket(db, { ...pm, title: 'b', description: 'd' });
     async function move(id, roles, toStatus, extra = {}) {
       const r = await tickets.transitionTicket(db, id, {
         actorId: `${roles[0]}-1`, actorRoles: roles, toStatus,
@@ -2824,8 +2849,8 @@ async function main() {
     db.seedActiveWorkflow('proj-1', { pending_dev: { role: 'tester' } });
     db.seedActiveWorkflow('proj-2');
     const pm = { actorId: 'pm-1', actorRoles: ['pm'] };
-    const a = await tickets.createTicket(db, { ...pm, title: 'a', description: 'd', projectId: 'proj-1' });
-    const b = await tickets.createTicket(db, { ...pm, title: 'b', description: 'd', projectId: 'proj-2' });
+    const a = await createTicket(db, { ...pm, title: 'a', description: 'd', projectId: 'proj-1' });
+    const b = await createTicket(db, { ...pm, title: 'b', description: 'd', projectId: 'proj-2' });
     for (const t of [a, b]) {
       await tickets.transitionTicket(db, t.ticket.id, { actorId: 'leader-1', actorRoles: ['leader'], toStatus: 'decomposing', reason: '' });
       await tickets.transitionTicket(db, t.ticket.id, {
@@ -2959,7 +2984,7 @@ async function main() {
       },
     };
     const pwf = db.seedCustomWorkflow(prototypeFlow, 'proj-1');
-    const created = await tickets.createTicket(db, {
+    const created = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 'Search filters prototype',
       description: 'Prototype first, spec later.', projectId: 'proj-1', workflowId: pwf.id,
     });
@@ -2974,7 +2999,7 @@ async function main() {
 
   await ok('self-check (ticket b6fdf0c2): the developer cannot claim or move into review/test/deploy on a Default ticket', async () => {
     const db = new FakeDb();
-    const created = await tickets.createTicket(db, {
+    const created = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'],
       title: 'Add ticket search', description: 'Goal, scope and acceptance criteria.',
     });
@@ -3023,7 +3048,7 @@ async function main() {
 
   await ok('return (ticket b6fdf0c2): a returned Default ticket goes back to its developer; a custom return is unassigned', async () => {
     const db = new FakeDb();
-    const created = await tickets.createTicket(db, {
+    const created = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'],
       title: 'Add ticket search', description: 'Goal, scope and acceptance criteria.',
     });
@@ -3413,7 +3438,7 @@ async function main() {
       actorId: 'dylan-admin', actorRoles: roles, waitingOn: 'dylan', reason: 'decision', actor: admin,
     });
     assert.deepEqual([waiting.ok, waiting.status, waiting.error], [false, 404, 'ticket_not_found']);
-    const created = await tickets.createTicket(db, {
+    const created = await createTicket(db, {
       actorId: 'dylan-admin', actorRoles: roles, title: 'Into partner', description: 'x',
       projectId: 'proj-2', workspaceId: 'ws-b', actor: admin,
     });
@@ -3528,12 +3553,12 @@ async function main() {
     })).ok, true);
     // Create: naming the other's workflow is refused; own workflow
     // files into the Workspace.
-    const crossCreate = await tickets.createTicket(db, {
+    const crossCreate = await createTicket(db, {
       actorId: 'pm-topic', actorRoles: ['pm'], title: 'Production ticket', description: 'Goal, scope, acceptance.',
       projectId: 'proj-1', workflowId: prodWf.id, actor: topicPm,
     });
     assert.deepEqual([crossCreate.ok, crossCreate.status, crossCreate.error], [false, 403, 'wrong_role']);
-    const ownCreate = await tickets.createTicket(db, {
+    const ownCreate = await createTicket(db, {
       actorId: 'pm-prod', actorRoles: ['pm'], title: 'Production ticket', description: 'Goal, scope, acceptance.',
       projectId: 'proj-1', workflowId: prodWf.id, actor: prodPm,
     });
@@ -3547,7 +3572,7 @@ async function main() {
     db.seedActiveWorkflow('proj-2');
     const memberA = s2Actor({ userId: 'pm-a', memberOf: ['ws-a'] });
     // Member filing under the Project lands in its default Workspace.
-    const filed = await tickets.createTicket(db, {
+    const filed = await createTicket(db, {
       actorId: 'pm-a', actorRoles: ['pm'], title: 'In A', description: 'Goal, scope, acceptance.', projectId: 'proj-1', actor: memberA,
     });
     assert.equal(filed.ok, true, JSON.stringify(filed));
@@ -3561,18 +3586,121 @@ async function main() {
       { projectId: 'proj-2', workspaceId: 'ws-a' },
     ];
     for (const extra of attempts) {
-      const denied = await tickets.createTicket(db, {
+      const denied = await createTicket(db, {
         actorId: 'pm-a', actorRoles: ['pm'], title: 'Nope', description: 'Goal, scope, acceptance.', actor: memberA, ...extra,
       });
       assert.deepEqual([denied.ok, denied.status, denied.error], [false, 404, 'workspace_not_found'], JSON.stringify(extra));
     }
     assert.equal(db.tickets.filter((t) => t.title === 'Nope').length, 0, 'nothing filed by a refused create');
-    // Legacy create (no Project) stays legacy and readable.
-    const legacyFiled = await tickets.createTicket(db, {
+    // No Project and no Workspace: 400 naming project_id, nothing
+    // filed (ticket c9765876 — the orphan path is closed even for
+    // a member actor).
+    const legacyFiled = await createTicket(db, {
       actorId: 'pm-a', actorRoles: ['pm'], title: 'Legacy', description: 'Goal, scope, acceptance.', actor: memberA,
     });
-    assert.equal(legacyFiled.ok, true, JSON.stringify(legacyFiled));
-    assert.equal(legacyFiled.ticket.workspace_id, null);
+    assert.deepEqual([legacyFiled.ok, legacyFiled.status, legacyFiled.error], [false, 400, 'bad_request']);
+    assert.match(legacyFiled.message, /project_id/);
+    assert.equal(db.tickets.filter((t) => t.title === 'Legacy').length, 0);
+  });
+
+  // Ticket c9765876: a create must never mint a ticket its creator
+  // cannot read. Negative shapes first — every rejection leaves
+  // the ticket count unchanged.
+  await ok('create guard (c9765876): missing/out-of-scope creates are rejected and create nothing', async () => {
+    const { db } = s2TwoWorkspaces();
+    db.seedActiveWorkflow('proj-1');
+    db.seedActiveWorkflow('proj-2');
+    const before = db.tickets.length;
+    const scopedKey = s2Actor({ userId: 'pm-key', memberOf: ['ws-a'], keyWorkspaceId: 'ws-a', authType: 'api_key' });
+    // Scoped key, neither project_id nor workspace_id: the exact
+    // 5caaea10 orphan shape.
+    const orphan = await createTicket(db, {
+      actorId: 'pm-key', actorRoles: ['pm'], title: 'Orphan', description: 'd', actor: scopedKey,
+    });
+    assert.deepEqual([orphan.ok, orphan.status, orphan.error], [false, 400, 'bad_request']);
+    assert.match(orphan.message, /project_id/);
+    // Scoped key into another project's Workspace (by project and
+    // by explicit Workspace): existence-hiding 404.
+    for (const extra of [{ projectId: 'proj-2' }, { workspaceId: 'ws-b' }, { projectId: 'proj-2', workspaceId: 'ws-b' }]) {
+      const denied = await createTicket(db, {
+        actorId: 'pm-key', actorRoles: ['pm'], title: 'Foreign', description: 'd', actor: scopedKey, ...extra,
+      });
+      assert.deepEqual([denied.ok, denied.status, denied.error], [false, 404, 'workspace_not_found'], JSON.stringify(extra));
+    }
+    // Session non-member: same 404.
+    const outsider = s2Actor({ userId: 'pm-out', memberOf: [] });
+    const nonMember = await createTicket(db, {
+      actorId: 'pm-out', actorRoles: ['pm'], title: 'Foreign', description: 'd', projectId: 'proj-1', actor: outsider,
+    });
+    assert.deepEqual([nonMember.ok, nonMember.status, nonMember.error], [false, 404, 'workspace_not_found']);
+    // Admin-session read oversight (26fed9ef) does not grant
+    // create: a non-member admin session is refused the same way.
+    const admin = s2Actor({
+      userId: 'dylan-admin', memberOf: [], adminSession: true,
+      allWorkspaces: [{ workspace_id: 'ws-a', project_id: 'proj-1' }, { workspace_id: 'ws-b', project_id: 'proj-2' }],
+    });
+    const adminCreate = await createTicket(db, {
+      actorId: 'dylan-admin', actorRoles: ['admin', 'pm'], title: 'Foreign', description: 'd', projectId: 'proj-1', actor: admin,
+    });
+    assert.deepEqual([adminCreate.ok, adminCreate.status, adminCreate.error], [false, 404, 'workspace_not_found']);
+    // Unknown project stays 400 unknown_project; archived stays
+    // 409 project_archived (unchanged by the guard).
+    const memberA = s2Actor({ userId: 'pm-a', memberOf: ['ws-a'] });
+    const unknown = await createTicket(db, {
+      actorId: 'pm-a', actorRoles: ['pm'], title: 'Bad', description: 'd', projectId: 'no-such-project', actor: memberA,
+    });
+    assert.deepEqual([unknown.ok, unknown.status, unknown.error], [false, 400, 'unknown_project']);
+    db.projects.push({
+      id: 'proj-arch', name: 'Archived', description: 'd', type: 'external',
+      workflow_id: db.projects.find((p) => p.id === 'proj-1').workflow_id,
+      archived_at: '2026-12-13T00:00:00.000Z', merged_into_project_id: 'proj-1',
+    });
+    db.seedWorkspace({ id: 'ws-arch', project_id: 'proj-arch' });
+    const memberArch = s2Actor({ userId: 'pm-arch', memberOf: ['ws-arch'] });
+    const archived = await createTicket(db, {
+      actorId: 'pm-arch', actorRoles: ['pm'], title: 'Bad', description: 'd', projectId: 'proj-arch', actor: memberArch,
+    });
+    assert.deepEqual([archived.ok, archived.status, archived.error], [false, 409, 'project_archived']);
+    assert.equal(db.tickets.length, before, 'no rejected create minted a ticket');
+  });
+
+  await ok('create guard (c9765876): accepted shapes resolve a project and read back for the creator', async () => {
+    const { db } = s2TwoWorkspaces();
+    db.seedActiveWorkflow('proj-1');
+    db.seedActiveWorkflow('proj-2');
+    const readBack = async (actor, id) => {
+      const detail = await tickets.getTicketDetail(db, id, { actorId: actor.user_id, actorRoles: ['pm'], actor });
+      assert.equal(detail.ok, true, `creator reads back ${id}: ${JSON.stringify(detail)}`);
+      return detail.ticket;
+    };
+    // workspace_id only: names its Project.
+    const memberA = s2Actor({ userId: 'pm-a', memberOf: ['ws-a'] });
+    const byWorkspace = await createTicket(db, {
+      actorId: 'pm-a', actorRoles: ['pm'], title: 'By workspace', description: 'd', workspaceId: 'ws-a', actor: memberA,
+    });
+    assert.equal(byWorkspace.ok, true, JSON.stringify(byWorkspace));
+    assert.equal(byWorkspace.ticket.project_id, 'proj-1');
+    assert.equal(byWorkspace.ticket.workspace_id, 'ws-a');
+    await readBack(memberA, byWorkspace.ticket.id);
+    // Normal project create, cross-project: a member of both
+    // files into each and reads both back.
+    const memberBoth = s2Actor({ userId: 'pm-both', memberOf: ['ws-a', 'ws-b'] });
+    for (const [projectId, workspaceId] of [['proj-1', 'ws-a'], ['proj-2', 'ws-b']]) {
+      const made = await createTicket(db, {
+        actorId: 'pm-both', actorRoles: ['pm'], title: `In ${projectId}`, description: 'd', projectId, actor: memberBoth,
+      });
+      assert.equal(made.ok, true, JSON.stringify(made));
+      assert.equal(made.ticket.project_id, projectId);
+      assert.equal(made.ticket.workspace_id, workspaceId);
+      await readBack(memberBoth, made.ticket.id);
+    }
+    // Scoped key into its own Workspace's project.
+    const scopedKey = s2Actor({ userId: 'pm-key', memberOf: ['ws-a'], keyWorkspaceId: 'ws-a', authType: 'api_key' });
+    const byKey = await createTicket(db, {
+      actorId: 'pm-key', actorRoles: ['pm'], title: 'By key', description: 'd', projectId: 'proj-1', actor: scopedKey,
+    });
+    assert.equal(byKey.ok, true, JSON.stringify(byKey));
+    await readBack(scopedKey, byKey.ticket.id);
   });
 
   await ok('S2: claim blocks redact blockers in other Workspaces — no id, status or files leak', async () => {
@@ -3617,7 +3745,7 @@ async function main() {
     const foreignLinked = db.seedDocument({
       id: 'doc-foreign-linked', project_id: 'proj-1', workspace_id: 'ws-a', implementation_ticket_id: 't-b-impl',
     });
-    const denied = await tickets.createTicket(db, {
+    const denied = await createTicket(db, {
       actorId: 'pm-a', actorRoles: ['pm'], title: 'Implement again', description: 'Goal, scope, acceptance.',
       projectId: 'proj-1', documentId: foreignLinked.id, actor: memberA,
     });
@@ -3628,7 +3756,7 @@ async function main() {
     const ownLinked = db.seedDocument({
       id: 'doc-own-linked', project_id: 'proj-1', workspace_id: 'ws-a', implementation_ticket_id: 't-a',
     });
-    const named = await tickets.createTicket(db, {
+    const named = await createTicket(db, {
       actorId: 'pm-a', actorRoles: ['pm'], title: 'Implement again', description: 'Goal, scope, acceptance.',
       projectId: 'proj-1', documentId: ownLinked.id, actor: memberA,
     });
@@ -3658,7 +3786,7 @@ async function main() {
     assert.equal(claim.ok, true, JSON.stringify(claim));
     // Create under the Project lands in the key scope.
     const degradedPmKey = { ...degradedKey, user_id: 'pm-a' };
-    const filed = await tickets.createTicket(db, {
+    const filed = await createTicket(db, {
       actorId: 'pm-a', actorRoles: ['pm'], title: 'During window', description: 'Goal, scope, acceptance.',
       projectId: 'proj-1', actor: degradedPmKey,
     });
@@ -3669,7 +3797,7 @@ async function main() {
       user_id: 'pm-a', memberships: [], role_assignments: [],
       key_workspace_id: null, auth_type: 'session', degraded: true,
     };
-    const denied = await tickets.createTicket(db, {
+    const denied = await createTicket(db, {
       actorId: 'pm-a', actorRoles: ['pm'], title: 'No anchor', description: 'Goal, scope, acceptance.',
       projectId: 'proj-1', actor: degradedSession,
     });
@@ -3680,7 +3808,7 @@ async function main() {
     const { db } = s2TwoWorkspaces();
     db.seedActiveWorkflow('proj-1');
     const scopedPm = s2Actor({ userId: 'pm-both', memberOf: ['ws-a', 'ws-b'], keyWorkspaceId: 'ws-a', authType: 'api_key' });
-    const filed = await tickets.createTicket(db, {
+    const filed = await createTicket(db, {
       actorId: 'pm-both', actorRoles: ['pm'], title: 'Scoped filing', description: 'Goal, scope, acceptance.',
       projectId: 'proj-1', actor: scopedPm,
     });
@@ -3714,7 +3842,7 @@ async function main() {
     const topic = db.seedCustomWorkflow(s3Flow('Topic Selection', 'worker'), 'proj-1');
     const prod = db.seedCustomWorkflow(s3Flow('Video Production', 'pm'), 'proj-1');
     db.projects.find((p) => p.id === 'proj-1').workflow_id = prod.id;
-    const ambiguous = await tickets.createTicket(db, {
+    const ambiguous = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 'Ambiguous', description: 'Goal.',
       projectId: 'proj-1',
     });
@@ -3726,7 +3854,7 @@ async function main() {
     await workspaces.ensureWorkspacePin(db, {
       workspaceId: 'ws-yt', workflowId: topic.id, workflowVersionId: v1.id,
     });
-    const explicit = await tickets.createTicket(db, {
+    const explicit = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 'Topic ticket', description: 'Goal.',
       projectId: 'proj-1', workflowId: topic.id,
     });
@@ -3741,7 +3869,7 @@ async function main() {
     const flow = db.seedCustomWorkflow(s3Flow('Only flow', 'pm'), 'proj-1');
     db.projects.find((p) => p.id === 'proj-1').workflow_id = flow.id;
     const v1 = await workspaces.ensureWorkflowVersion(db, flow, 'admin-1');
-    const created = await tickets.createTicket(db, {
+    const created = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 'Defaulted', description: 'Goal.',
       projectId: 'proj-1',
     });
@@ -3759,7 +3887,7 @@ async function main() {
     await workspaces.ensureWorkspacePin(db, {
       workspaceId: 'ws-1', workflowId: flow.id, workflowVersionId: v1.id,
     });
-    const before = await tickets.createTicket(db, {
+    const before = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 'Before', description: 'Goal.', projectId: 'proj-1',
     });
     assert.equal(before.ticket.workflow_version_id, v1.id);
@@ -3789,7 +3917,7 @@ async function main() {
     });
     assert.equal(Number(v2.version), 2);
     // New ticket still snapshots v1 and starts in v1's start state.
-    const afterPublish = await tickets.createTicket(db, {
+    const afterPublish = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 'After publish', description: 'Goal.', projectId: 'proj-1',
     });
     assert.equal(afterPublish.ok, true, JSON.stringify(afterPublish));
@@ -3810,7 +3938,7 @@ async function main() {
     });
     assert.equal(upgraded.ok, true, JSON.stringify(upgraded));
     assert.equal(upgraded.pin.version, 2);
-    const afterUpgrade = await tickets.createTicket(db, {
+    const afterUpgrade = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 'After upgrade', description: 'Goal.', projectId: 'proj-1',
     });
     assert.equal(afterUpgrade.ticket.workflow_version_id, v2.id);
@@ -3849,7 +3977,7 @@ async function main() {
       id: depId, status: 'work', project_id: 'proj-1', workspace_id: 'ws-1',
       workflow_id: flow.id, workflow_version_id: v1.id,
     });
-    const dependent = await tickets.createTicket(db, {
+    const dependent = await createTicket(db, {
       actorId: 'pm-1', actorRoles: ['pm'], title: 'Dependent', description: 'Goal.',
       projectId: 'proj-1', dependsOn: [depId],
     });
@@ -3928,7 +4056,7 @@ async function main() {
       userId: 'pm-topic', memberOf: ['ws-yt', 'ws-topic-old'],
       assignments: [{ workspace_id: 'ws-yt', workflow_id: topicWf.id, role: 'pm' }],
     });
-    const denied = await tickets.createTicket(db, {
+    const denied = await createTicket(db, {
       actorId: 'pm-topic', actorRoles: ['pm'], title: 'Late selection', description: 'Goal.',
       projectId: 'proj-topic-old', workflowId: topicWf.id, actor: archivedMember,
     });
@@ -3936,7 +4064,7 @@ async function main() {
     assert.match(denied.message, /proj-yt/, 'message names the canonical project');
     assert.equal(db.tickets.filter((t) => t.title === 'Late selection').length, 0, 'nothing created');
     // The canonical Project takes the same ticket in its Workspace.
-    const filed = await tickets.createTicket(db, {
+    const filed = await createTicket(db, {
       actorId: 'pm-topic', actorRoles: ['pm'], title: 'Selection', description: 'Goal.',
       projectId: 'proj-yt', workflowId: topicWf.id, actor: topicPm,
     });
@@ -3951,14 +4079,14 @@ async function main() {
       id: 't-selection', status: 'handoff', project_id: 'proj-yt', workspace_id: 'ws-yt', workflow_id: topicWf.id,
     });
     // Unlinked cross-workflow creation stays refused (S2 rule).
-    const unlinked = await tickets.createTicket(db, {
+    const unlinked = await createTicket(db, {
       actorId: 'pm-topic', actorRoles: ['pm'], title: 'Production', description: 'Goal.',
       projectId: 'proj-yt', workflowId: prodWf.id, actor: topicPm,
     });
     assert.deepEqual([unlinked.ok, unlinked.status, unlinked.error], [false, 403, 'wrong_role']);
     // Linked handoff creation succeeds, lands in the same
     // Workspace, and stores the link feedback reads back.
-    const handoff = await tickets.createTicket(db, {
+    const handoff = await createTicket(db, {
       actorId: 'pm-topic', actorRoles: ['pm'], title: 'Production', description: 'Goal.',
       projectId: 'proj-yt', workflowId: prodWf.id, handoffFromTicketId: selection.id, actor: topicPm,
     });
@@ -3989,7 +4117,7 @@ async function main() {
     // Source in a Workspace the actor cannot see: same answer as a
     // source that does not exist.
     for (const sourceId of ['t-foreign', 't-missing']) {
-      const denied = await tickets.createTicket(db, {
+      const denied = await createTicket(db, {
         actorId: 'pm-topic', actorRoles: ['pm'], title: 'Production', description: 'Goal.',
         projectId: 'proj-yt', workflowId: prodWf.id, handoffFromTicketId: sourceId, actor: topicPm,
       });
@@ -4001,7 +4129,7 @@ async function main() {
       userId: 'pm-topic', memberOf: ['ws-yt', 'ws-topic-old'],
       assignments: [{ workspace_id: 'ws-yt', workflow_id: topicWf.id, role: 'pm' }],
     });
-    const mismatch = await tickets.createTicket(db, {
+    const mismatch = await createTicket(db, {
       actorId: 'pm-topic', actorRoles: ['pm'], title: 'Production', description: 'Goal.',
       projectId: 'proj-yt', workflowId: prodWf.id, handoffFromTicketId: 't-foreign', actor: bothMember,
     });
@@ -4009,7 +4137,7 @@ async function main() {
     // A member with the pm account role but no source-workflow PM
     // slot cannot use the link as a skeleton key.
     const slotless = s2Actor({ userId: 'pm-other', memberOf: ['ws-yt'], assignments: [] });
-    const noSlot = await tickets.createTicket(db, {
+    const noSlot = await createTicket(db, {
       actorId: 'pm-other', actorRoles: ['pm'], title: 'Production', description: 'Goal.',
       projectId: 'proj-yt', workflowId: prodWf.id, handoffFromTicketId: selection.id, actor: slotless,
     });
@@ -4082,12 +4210,12 @@ async function main() {
 
     // PM creates: multi-workflow without workflow_id is refused
     // exactly as the package says; explicit workflow_id succeeds.
-    const ambiguous = await tickets.createTicket(db, {
+    const ambiguous = await createTicket(db, {
       actorId: 'pm-topic', actorRoles: ['pm'], title: 'Scan topics', description: 'Goal.',
       projectId: 'proj-yt', workspaceId: 'ws-partner', actor: topicPm,
     });
     assert.deepEqual([ambiguous.ok, ambiguous.status, ambiguous.error], [false, 400, 'ambiguous_workflow']);
-    const filed = await tickets.createTicket(db, {
+    const filed = await createTicket(db, {
       actorId: 'pm-topic', actorRoles: ['pm'], title: 'Scan topics', description: 'Goal.',
       projectId: 'proj-yt', workflowId: topicWf.id, workspaceId: 'ws-partner', actor: topicPm,
     });
@@ -4134,12 +4262,12 @@ async function main() {
 
     // Handoff: unlinked cross-workflow create is 403; the linked
     // create lands in the same Workspace; the production PM owns it.
-    const unlinked = await tickets.createTicket(db, {
+    const unlinked = await createTicket(db, {
       actorId: 'pm-topic', actorRoles: ['pm'], title: 'Produce', description: 'Goal.',
       projectId: 'proj-yt', workflowId: prodWf.id, workspaceId: 'ws-partner', actor: topicPm,
     });
     assert.deepEqual([unlinked.ok, unlinked.status, unlinked.error], [false, 403, 'wrong_role']);
-    const handoff = await tickets.createTicket(db, {
+    const handoff = await createTicket(db, {
       actorId: 'pm-topic', actorRoles: ['pm'], title: 'Produce', description: 'Goal.',
       projectId: 'proj-yt', workflowId: prodWf.id, workspaceId: 'ws-partner',
       handoffFromTicketId: filed.ticket.id, actor: topicPm,
